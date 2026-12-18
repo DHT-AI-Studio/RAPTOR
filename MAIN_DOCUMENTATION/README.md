@@ -14,4 +14,4 @@ This folder holds the project-wide version history. The main project page and th
 | Contributing, Code of Conduct, Security policy | [COMMUNITY_GUIDELINES/](../COMMUNITY_GUIDELINES/) |
 | Releases | [GitHub Releases](https://github.com/DHT-AI-Studio/RAPTOR/releases) |
 
-Documentation for earlier releases stays in its own folder under [`Aigle/`](../Aigle/) (`0.1` – `0.4`).
+Earlier releases (`0.1` – `0.4`) are no longer on `main`. Their source and documentation are kept as the tags `v0.1` – `v0.4`; see [Earlier Releases](../README.md#earlier-releases) in the root README.
