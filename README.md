@@ -315,9 +315,22 @@ For the complete endpoint list, request/response schemas, and Python client exam
 - 🔌 **[MCP Reference (0.5)](Aigle/0.5/docs/MCP_REFERENCE.md)** - Model Context Protocol tool catalog and client-authentication guide
 - 📋 **[Known Limitations (0.5)](Aigle/0.5/docs/CHANGELOG.md)** - Accepted gaps and incomplete coverage for this release
 - 🚀 **[Quick Start Guide](#quick-start)** - Get started in minutes
-- 📖 **[System Design & Architecture](Aigle/0.1/CIE_System_Design_and_Architecture_1.8.pdf)** - High-level system design
-- 🔧 **[Technical Implementation Guide](Aigle/0.1/doc/CIE_System_Technical_Implementation_1.2.pdf)** - Detailed implementation
+- 📖 **[System Design & Architecture](https://github.com/DHT-AI-Studio/RAPTOR/blob/aigle-0.1-0.4-archive/Aigle/0.1/CIE_System_Design_and_Architecture_1.8.pdf)** - High-level system design (Aigle 0.1)
+- 🔧 **[Technical Implementation Guide](https://github.com/DHT-AI-Studio/RAPTOR/blob/aigle-0.1-0.4-archive/Aigle/0.1/doc/CIE_System_Technical_Implementation_1.2.pdf)** - Detailed implementation (Aigle 0.1)
 - 📋 **[CHANGELOG](MAIN_DOCUMENTATION/CHANGELOG.md)** - Version history and updates
+
+### Earlier Releases
+
+`main` holds only the current release (`Aigle/0.5/`). Earlier releases are unsupported (see [SECURITY.md](COMMUNITY_GUIDELINES/SECURITY.md)) and are kept as tags:
+
+| Release | Tag |
+|---|---|
+| Aigle 0.1 | [`v0.1`](https://github.com/DHT-AI-Studio/RAPTOR/tree/v0.1/Aigle/0.1) |
+| Aigle 0.2 | [`v0.2`](https://github.com/DHT-AI-Studio/RAPTOR/tree/v0.2/Aigle/0.2) |
+| Aigle 0.3 | [`v0.3`](https://github.com/DHT-AI-Studio/RAPTOR/tree/v0.3/Aigle/0.3) |
+| Aigle 0.4 | [`v0.4`](https://github.com/DHT-AI-Studio/RAPTOR/tree/v0.4/Aigle/0.4) |
+
+Each tag is the release as published. Fixes made to the old folders after their release are in tag [`aigle-0.1-0.4-archive`](https://github.com/DHT-AI-Studio/RAPTOR/tree/aigle-0.1-0.4-archive/Aigle), the last state of `main` before the folders were removed.
 
 ### Additional Resources
 

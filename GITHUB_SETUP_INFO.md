@@ -252,6 +252,7 @@ Release checklist (see also `Aigle/<version>/docs/BUILD.md`, Source Maintenance 
 2. `MAIN_DOCUMENTATION/CHANGELOG.md` updated; README version badge, evaluation API, and Release Timeline updated
 3. Commit via a `release/*` branch, merge to `main`, push
 4. Annotated tag `vX.Y` on the merge commit; `gh release create vX.Y` from the changelog section
+5. In a follow-up PR, remove the previous release's `Aigle/<previous>/` folder so `main` holds only the current release; the previous release stays available through its tag. Update its links to tag URLs (README "Earlier Releases")
 
 ### Discussion Categories
 

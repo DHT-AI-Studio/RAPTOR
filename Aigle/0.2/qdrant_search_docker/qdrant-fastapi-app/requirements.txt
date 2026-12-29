@@ -1,7 +1,0 @@
-fastapi
-qdrant-client
-sentence-transformers
-uvicorn
-pydantic
-python-multipart
-```

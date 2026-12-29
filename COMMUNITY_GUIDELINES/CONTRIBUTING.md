@@ -97,10 +97,10 @@ git remote add upstream https://github.com/DHT-AI-Studio/RAPTOR.git
 
 ### 2. Find Your Way Around
 
-Each release lives in its own folder under `Aigle/`. **New contributions should target the latest release folder** (currently `Aigle/0.4/`) unless the issue says otherwise.
+`main` holds the current release, in `Aigle/0.5/`. **New contributions target that folder.** Earlier releases (0.1 – 0.4) are unsupported and kept only as tags (`v0.1` – `v0.4`); they don't take changes.
 
 ```
-Aigle/0.4/
+Aigle/0.5/
 ├── deploy.sh                  # deploy / stop / status helper
 ├── deployment/modules/
 │   ├── build.py               # module registry and build orchestration
@@ -110,16 +110,17 @@ Aigle/0.4/
 │       ├── Dockerfile
 │       ├── requirements.txt
 │       └── tests/unit/
-├── API_REFERENCE.md, MCP_REFERENCE.md, A2A_REFERENCE.md
-└── BUILD.md                   # full build and deployment guide
+└── docs/
+    ├── API_REFERENCE.md, MCP_REFERENCE.md, A2A_REFERENCE.md
+    └── BUILD.md               # full build and deployment guide
 ```
 
-See `Aigle/0.4/BUILD.md` for prerequisites (Docker, Docker Compose, NVIDIA drivers for GPU modules).
+See `Aigle/0.5/docs/BUILD.md` for prerequisites (Docker, Docker Compose, NVIDIA drivers for GPU modules).
 
 ### 3. Set Up a Module for Development
 
 ```bash
-cd Aigle/0.4/deployment/modules
+cd Aigle/0.5/deployment/modules
 cp .env.example .env                  # fill in your own local values — never commit .env
 
 # Work on one module in a virtual environment
@@ -152,7 +153,7 @@ Write your code following our [coding standards](#coding-standards) and the [mod
 
 ```bash
 # Unit tests for the module you changed
-cd Aigle/0.4/deployment/modules/<id>-<name>
+cd Aigle/0.5/deployment/modules/<id>-<name>
 python -m pytest tests/unit/ -v
 
 # Lint
@@ -225,16 +226,16 @@ Always use `--force-with-lease`, never `--force`, so you can't overwrite commits
 
 | Tag / folder | Meaning |
 |---|---|
-| `Aigle/0.x/` | Source for release 0.x |
+| `Aigle/0.x/` | Source of the current release (only one folder on `main`) |
 | `v0.x.0` | Final release |
 | `v0.x.0-rc.N` | Release candidate |
 | `v0.x.N` (N > 0) | Patch release for 0.x |
 
-Tags are created only by maintainers and are never moved or deleted.
+Tags are created only by maintainers and are never moved or deleted. When a new release replaces the folder on `main`, the previous release stays available through its tag.
 
 ### Module Conventions
 
-- Keep changes inside the module's own directory: `Aigle/0.4/deployment/modules/<id>-<name>/`.
+- Keep changes inside the module's own directory: `Aigle/0.5/deployment/modules/<id>-<name>/`.
 - Changes to shared files (`build.py`, `.env.example`, `deploy.sh`) affect every module — submit them as their own small PR and say so in the title.
 - **Adding a new module?** Open an issue first so maintainers can assign the module ID. A new module needs: a `build.py` entry, its variables in `.env.example`, a `README.md`, a `docker-compose.yml` that passes `docker compose config`, and a health endpoint.
 - Modules **17, 19 and 20** (OpenSearch hybrid search, Neo4j, graph service) are **retired since 0.4** and kept only for rollback. Don't add features or new dependencies on them — use Module 25 (`/personal/search/*`) instead.

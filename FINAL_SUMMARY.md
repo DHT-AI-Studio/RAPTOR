@@ -56,11 +56,7 @@ RAPTOR/
 │   ├── CONTRIBUTING.md · CODE_OF_CONDUCT.md · SECURITY.md
 ├── .github/                      Issue/PR templates, CI workflow
 └── Aigle/
-    ├── 0.1/                      First beta (raptor package + design PDFs)
-    ├── 0.2/                      Community Beta (Kafka pipelines, root docker-compose)
-    ├── 0.3/                      Prior release (kept in-tree, superseded)
-    ├── 0.4/                      Prior release (kept in-tree, superseded)
-    └── 0.5/                      Current release
+    └── 0.5/                      Current release (0.1 – 0.4 are kept as tags v0.1 – v0.4)
         ├── README.md             Module reference & deprecated modules
         ├── docs/
         │   ├── BUILD.md          Build, configuration & source-maintenance guide
