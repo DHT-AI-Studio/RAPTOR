@@ -5,7 +5,7 @@ import logging
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -106,10 +106,73 @@ class Settings(BaseSettings):
         le=64,
         description="Max concurrent Module 04 presign calls when adding face image URLs to one response.",
     )
+    # BF05-23 / VIE01-448: real sliding-window limits (app/core/rate_limiter.py). Every
+    # authenticated request counts against rate_limit_per_user_per_minute; a request to a
+    # GPU-backed route (rate_limit_gpu_routes) also counts against the much smaller GPU budget.
     rate_limit_per_user_per_minute: int = Field(
-        1000,
+        300,
         ge=1,
-        description="Per-user rate limit (requests/minute) enforced via Redis.",
+        description="Per-user limit for every authenticated route, in requests per rolling 60 s "
+                    "(sliding window, Redis). 429 with an exact Retry-After above it.",
+    )
+    rate_limit_gpu_per_user_per_minute: int = Field(
+        30,
+        ge=0,
+        description="Extra per-user limit for GPU-backed routes (rate_limit_gpu_routes), in "
+                    "requests per rolling 60 s. 0 turns the GPU budget off.",
+    )
+    rate_limit_gpu_routes: list[str] = Field(
+        [
+            "POST /inference/*",
+            "POST /chat/chat",
+            "POST /chat/completions",
+            "POST /a2a/query",
+            "POST /a2a/message",
+            "POST /a2a/jsonrpc",
+            "POST /a2a/agents/*/message",
+            "POST /search/*",
+            "POST /docagent/*",
+            "POST /training/submit",
+            "POST /processing/process-file",
+            "POST /temporal/parse",
+            "POST /temporal/verify",
+            "POST /temporal/ingest",
+            "POST /temporal/reason/*/recompute",
+            "POST /memory/compact/evaluate",
+        ],
+        description="Routes that count against the GPU budget: \"METHOD /path\" fnmatch patterns "
+                    "relative to /api/{version} (`*` also matches `/`). JSON list in "
+                    "GATEWAY_RATE_LIMIT_GPU_ROUTES.",
+    )
+    # What a limit check does when Redis is unreachable -- an explicit choice per budget.
+    # open: allow the request (WARNING log + gateway_rate_limit_redis_errors_total{outcome=
+    # "allowed"}); closed: refuse with 503 rate_limiter_unavailable. General routes default to
+    # open so a Redis blip doesn't take the API down; GPU routes default to closed so it can't
+    # turn into unlimited GPU use.
+    rate_limit_on_redis_failure: Literal["open", "closed"] = Field(
+        "open",
+        description="General per-user limit when Redis is unreachable: open (allow, logged and "
+                    "counted) or closed (503).",
+    )
+    rate_limit_gpu_on_redis_failure: Literal["open", "closed"] = Field(
+        "closed",
+        description="GPU-route limit when Redis is unreachable: closed (503, default) or open "
+                    "(allow, logged and counted).",
+    )
+
+    # BF05-7 / VIE01-432: model and dataset downloads (model-admin only) pull GBs onto this server,
+    # so each admin also gets an hourly budget -- a stolen admin token still can't fill the disk.
+    aiml_downloads_per_user_per_hour: int = Field(
+        10,
+        ge=0,
+        description="Model + dataset downloads allowed per user per hour (shared count) before 429. 0 turns the quota off.",
+    )
+    # BF05-7 / VIE01-432: every user may train their own jobs (VIE01-430), but each job holds a GPU
+    # for minutes to hours, so submits get an hourly budget per user.
+    training_submits_per_user_per_hour: int = Field(
+        5,
+        ge=0,
+        description="Training jobs a user may submit per hour before 429. 0 turns the quota off.",
     )
 
     # AI Lifecycle API 服務
@@ -122,6 +185,12 @@ class Settings(BaseSettings):
     training_service_url: str = Field(
         "http://raptor-training-service:8009/api/v1/training",
         description="Base URL of the training service."
+    )
+    training_internal_token: str = Field(
+        "",
+        description="Shared secret presented to Module 16 as X-Internal-Token, alongside the "
+                     "caller's branch_id as X-Branch-ID. Empty means training calls fail "
+                     "closed rather than silently unauthenticated."
     )
 
     # Benchmark Service (module 22)
@@ -156,12 +225,37 @@ class Settings(BaseSettings):
     # itself is configured with (see 06-authentication/docker-compose.yml).
     keycloak_public_url: str = Field(
         "http://localhost:8080",
-        description="Externally-reachable Keycloak base URL, for MCP OAuth discovery metadata. "
-                    "Must match this deployment's KC_HOSTNAME/HOST_IP, not the internal Docker hostname.",
+        description="Externally-reachable Keycloak base URL, for MCP OAuth discovery metadata and as the "
+                    "base of the expected JWT issuer (Keycloak signs tokens with iss built from its own "
+                    "KC_HOSTNAME, i.e. this same public URL, not the internal Docker hostname). "
+                    "Must match this deployment's KC_HOSTNAME/HOST_IP.",
     )
     keycloak_realm: str = Field(
         "dhtsolution",
-        description="Keycloak realm name, for MCP OAuth discovery metadata.",
+        description="The only realm this gateway trusts. Used to build the expected JWT issuer and the "
+                    "JWKS fetch URL -- never read from an incoming token's own iss claim. Also the realm "
+                    "/sso/login signs users into.",
+    )
+    keycloak_client_id: str = Field(
+        "raptor",
+        description="Expected JWT audience. Must match an audience mapper configured on this client in "
+                    "Keycloak (Keycloak's default token shape otherwise only carries aud=account). Also the "
+                    "client /sso/login signs users in through.",
+    )
+    # BF05-3 / VIE01-428: /sso/login no longer takes realm_name or client_id from the caller -- letting
+    # callers pick them told them which realms and clients exist and let them log in through any client.
+    # Only failed logins count, so normal logins and test scripts never hit these. Behind the TLS proxy
+    # every caller shares the proxy's IP (X-Forwarded-For is not trusted, see public_url), so the per-IP
+    # limit becomes one shared limit there -- set it to 0 (off) and rely on the per-username one.
+    sso_login_ip_failures_per_minute: int = Field(
+        20,
+        ge=0,
+        description="Failed logins allowed per client IP per minute before 429. 0 turns the limit off.",
+    )
+    sso_login_username_failures_per_minute: int = Field(
+        5,
+        ge=0,
+        description="Failed logins allowed per username per minute before 429. 0 turns the limit off.",
     )
     # The URL clients use to reach this gateway, when that is not what the gateway itself sees -- behind a
     # TLS-terminating proxy (CF-3a) the request arrives as plain http from the proxy, so request.base_url
@@ -171,7 +265,8 @@ class Settings(BaseSettings):
     public_url: str = Field(
         "",
         description="Externally-reachable base URL of this gateway (e.g. https://raptor.example:8443), for MCP "
-                    "OAuth discovery metadata. Empty: derived from the request, as before.",
+                    "OAuth discovery metadata and the A2A agent cards. Empty: derived from the request, as "
+                    "before (the gateway logs a warning at startup).",
     )
 
     # Vision Analysis Service
@@ -196,6 +291,24 @@ class Settings(BaseSettings):
         description="Shared secret presented to Module 33 as X-Internal-Token. "
                      "Empty means /gdpr/* calls fail closed rather than silently unauthenticated."
     )
+    # BF05-9: GET /gdpr/erasure/jobs/{job_id} needs no login (the job id is the credential), so it is
+    # rate-limited per client address instead. Keyed by the socket address, not X-Forwarded-For (see
+    # public_url below); counted in memory per gateway process.
+    gdpr_public_job_rate_limit: str = Field(
+        "30/minute",
+        description="slowapi limit for the public erasure-job status route, per client IP and gateway process. "
+                    "Behind a TLS-terminating proxy every client shares the proxy's address.",
+    )
+    # PRIV-X2: the signed authorization a CCPA authorized agent uploads (a PDF).
+    # Module 33 checks the same limit (GD_AGENT_DOCUMENT_MAX_BYTES); keep them equal.
+    gdpr_agent_document_max_bytes: int = Field(
+        10 * 1024 * 1024, ge=1,
+        description="Largest authorization PDF POST /gdpr/authorized-agent accepts, in bytes.",
+    )
+    gdpr_agent_rate_limit: str = Field(
+        "10/hour",
+        description="slowapi limit for POST /gdpr/authorized-agent, per client IP and gateway process.",
+    )
     # CM-7 / VIE01-410: GET /compliance/report waits for Module 33 to read five
     # tables for the whole period -- longer than an ordinary proxy call.
     compliance_report_timeout: float = Field(
@@ -208,10 +321,32 @@ class Settings(BaseSettings):
     # this token as X-Internal-Token, same pattern as Module 33's own admin
     # router. Called by host-level backup scripts (nfs-freeze-archive.sh),
     # not by any end user.
+    # BF05-6 / VIE01-431: the routes are off unless this is set, and the gateway refuses to start
+    # with them on and no secret -- an empty secret used to match an empty X-Internal-Token header.
+    maintenance_enabled: bool = Field(
+        False,
+        description="Turns on /admin/maintenance/* (the write-freeze used by Module 01's backup script). "
+                    "Off: those routes answer 404. On: internal_admin_token must be set.",
+    )
     internal_admin_token: str = Field(
         "",
-        description="Shared secret required as X-Internal-Token on /admin/maintenance/*. "
-                     "Empty means those routes fail closed rather than silently unauthenticated."
+        description="Shared secret required as X-Internal-Token on /admin/maintenance/*. Required when "
+                    "maintenance_enabled is true; an empty secret never matches any request.",
+    )
+
+    # BF05-10: Prometheus metrics are served on their own listener, never on the
+    # public API port (8012 is published to the host). The compose file does not
+    # publish this port, so only containers on the raptor network (Prometheus)
+    # can reach it.
+    metrics_port: int = Field(
+        9012,
+        ge=0,
+        le=65535,
+        description="Internal-only port for Prometheus /metrics (BF05-10). Never publish it. 0 disables the listener.",
+    )
+    metrics_bind: str = Field(
+        "0.0.0.0",
+        description="Address the internal metrics listener binds to inside the container.",
     )
 
     # Agent Protocol Service
@@ -248,7 +383,12 @@ class Settings(BaseSettings):
 
     inference_service_url: str = Field(
         "http://raptor-inference-service:8035",
-        description="Module 35 internal address, proxied at /api/0.5/inference.",
+        description="Module 35 internal address, proxied at /api/{api_version}/inference.",
+    )
+
+    realtime_audio_url: str = Field(
+        "http://raptor-realtime-audio:8034",
+        description="Module 34 internal address, proxied at /api/{api_version}/audio/stream (WebSocket).",
     )
 
     # Guardrail Service (module 23) — GB-4 policy checker used by GuardrailMiddleware
@@ -277,8 +417,42 @@ class Settings(BaseSettings):
         20.0,
         gt=0,
         validation_alias=AliasChoices("GUARDRAIL_TIMEOUT", "GATEWAY_GUARDRAIL_TIMEOUT"),
-        description="Timeout (seconds) for calls to the Guardrail Service. On timeout the "
-                    "check fails open (see app/middlewares/guardrail.py).",
+        description="Timeout (seconds) for calls to the Guardrail Service. What a timeout (or any "
+                    "other Guardrail Service failure) does is guardrail_on_failure below.",
+    )
+    # CF-3 / GRD-X2: this gateway's own service identity toward module 23 (same method as module 07,
+    # see app/services/service_identity.py). At startup the gateway creates the Keycloak client through
+    # raptor-keycloak-api (auth_service_url, POST /admin/keycloak/client), logging in with the platform
+    # admin account, and keeps the generated secret in service_auth_secret_file. GATEWAY_-prefixed on
+    # purpose: the shared .env's bare SERVICE_AUTH_CLIENT_ID is module 07's (svc-07-aiml).
+    service_auth_client_id: str = Field(
+        "svc-13-api-gateway",
+        description="Keycloak client id this gateway presents to module 23 (GATEWAY_SERVICE_AUTH_CLIENT_ID).",
+    )
+    service_auth_client_secret: str = Field(
+        "", repr=False,
+        description="Optional fixed client secret (GATEWAY_SERVICE_AUTH_CLIENT_SECRET). Empty: the stored "
+                    "file, else one is generated (openssl rand -hex 32) and stored there.",
+    )
+    service_auth_secret_file: str = Field(
+        "/app/service-auth/client-secret",
+        description="Where the generated client secret is kept (a persistent volume).",
+    )
+    permanent_master_admin_user: str = Field(
+        "",
+        validation_alias=AliasChoices("PERMANENT_MASTER_ADMIN_USER", "GATEWAY_PERMANENT_MASTER_ADMIN_USER"),
+        description="Keycloak master-realm admin, used only to create the service client. Empty: skip creation.",
+    )
+    permanent_admin_password: str = Field(
+        "", repr=False,
+        validation_alias=AliasChoices("PERMANENT_ADMIN_PASSWORD", "GATEWAY_PERMANENT_ADMIN_PASSWORD"),
+        description="Password of permanent_master_admin_user. Never logged.",
+    )
+    guardrail_log_level: str = Field(
+        "",
+        validation_alias=AliasChoices("GUARDRAIL_LOG_LEVEL", "GATEWAY_GUARDRAIL_LOG_LEVEL"),
+        description="Opt-in level (e.g. DEBUG) for the guardrail middleware and service-identity loggers "
+                    "only -- the same switch modules 07 and 23 use. Empty: follow log_level.",
     )
     # One shared on/off + strictness control for every input check below -- the three
     # original routes (chat/completions, a2a/query, chat/chat) used to always block
@@ -288,10 +462,35 @@ class Settings(BaseSettings):
     guardrail_mode: Literal["audit", "strict"] = Field(
         "strict",
         validation_alias=AliasChoices("GATEWAY_GUARDRAIL_MODE"),
-        description="audit: check in a background task, never wait or block, log unsafe content "
-                    "as WARNING. strict (default): wait for the check and answer 422 "
-                    "content_policy_violation on a block. Applies to every route in "
-                    "guardrail_routes below, including chat/completions, a2a/query and chat/chat.",
+        description="Input-check strictness for every route in guardrail_routes below, including "
+                    "chat/completions, a2a/query and chat/chat. audit: check in a background task, "
+                    "never wait or block, log unsafe content as WARNING. strict (default): wait for "
+                    "the check and answer 422 content_policy_violation on a block. The output "
+                    "checks (three chat routes) are not mode-aware: they enforce in either mode.",
+    )
+    # BF05-14 / VIE01-439: what a check does when the Guardrail Service can't give
+    # a usable decision (unreachable, timeout, non-2xx, malformed decision). Explicit, never
+    # implicit: "closed" refuses the request (503 guardrail_unavailable) -- the content was not
+    # screened, so it is not let through; routes listed in guardrail_fail_open_routes opt into a
+    # degraded mode instead (passes unscreened, logged at WARNING and counted in
+    # gateway_guardrail_checks_total{outcome="skipped_degraded"}).
+    guardrail_on_failure: Literal["closed", "open"] = Field(
+        "closed",
+        validation_alias=AliasChoices("GATEWAY_GUARDRAIL_ON_FAILURE"),
+        description="Outage policy for every strict-mode input check and for the output checks "
+                    "(not mode-aware -- they follow this policy in audit mode too). closed "
+                    "(default): answer 503 guardrail_unavailable when the Guardrail Service fails. "
+                    "open: every route runs in degraded mode (passes unscreened, logged + counted). "
+                    "Audit-mode input checks never block; their failed checks are counted as skipped_audit.",
+    )
+    guardrail_fail_open_routes: list[str] = Field(
+        [],
+        validation_alias=AliasChoices("GATEWAY_GUARDRAIL_FAIL_OPEN_ROUTES"),
+        description="guardrail_routes keys (e.g. [\"/search/bm25\"]) where availability is preferred: "
+                    "with guardrail_on_failure=closed these alone run in degraded mode (pass "
+                    "unscreened on a Guardrail Service failure, logged at WARNING and counted). "
+                    "Applies to that route's output check too. JSON list in "
+                    "GATEWAY_GUARDRAIL_FAIL_OPEN_ROUTES.",
     )
     guardrail_routes: dict[str, str] = Field(
         {
@@ -364,14 +563,25 @@ class Settings(BaseSettings):
         "Raptor Gateway Agent",
         description="Agent Card display name.",
     )
-    agent_endpoint: str = Field(
-        "http://raptor-api-gateway:8012",
-        description="Public URL of this gateway (used in AgentCard and A2A discovery).",
-    )
     doc_agent_url: str = Field(
         "http://raptor-doc-processing-agent:8290",
         description="Base URL of the DocAgent service (module 29).",
     )
+
+    @model_validator(mode="after")
+    def _maintenance_needs_a_secret(self) -> Settings:
+        if self.maintenance_enabled and not self.internal_admin_token.strip():
+            raise ValueError(
+                "GATEWAY_MAINTENANCE_ENABLED is true but GATEWAY_INTERNAL_ADMIN_TOKEN is empty -- set the "
+                "secret (NFS_BACKUP_GATEWAY_INTERNAL_TOKEN) or turn maintenance off"
+            )
+        return self
+
+
+def public_base_url(request_base_url: str, settings: Settings) -> str:
+    """The gateway's base URL as clients reach it, for the discovery documents (MCP OAuth metadata,
+    A2A agent cards): GATEWAY_PUBLIC_URL when set, else the request's own (BF05-12)."""
+    return (settings.public_url.strip() or str(request_base_url)).rstrip("/")
 
 
 @lru_cache

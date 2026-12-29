@@ -53,6 +53,7 @@ from keycloak.exceptions import KeycloakError
 from redis.asyncio import Redis
 
 from app.core.config import settings
+from app.models.ccpa import LIMITED_PURPOSES, SENSITIVE_LIMIT_ATTRIBUTE
 from app.models.consent import (
     CONSENT_VERSION_ATTRIBUTE,
     PURPOSES,
@@ -88,11 +89,20 @@ class ConsentStoreError(Exception):
     pass
 
 
+class SensitiveLimitActive(Exception):
+    """PRIV-X6: a grant of a purpose the user's CCPA sensitive-data limit withdrew."""
+
+
 def hash_ip(x_forwarded_for: str | None) -> str | None:
     """SHA-256 of the raw X-Forwarded-For value -- the IP itself is never stored."""
     if not x_forwarded_for or not x_forwarded_for.strip():
         return None
     return hashlib.sha256(x_forwarded_for.strip().encode("utf-8")).hexdigest()
+
+
+def _refuse_while_limited(user: dict[str, Any]) -> None:
+    if (user.get("attributes") or {}).get(SENSITIVE_LIMIT_ATTRIBUTE) == ["true"]:
+        raise SensitiveLimitActive()
 
 
 def parse_consent(user: dict[str, Any]) -> dict[ConsentPurposeId, bool | None]:
@@ -160,7 +170,9 @@ class ConsentStore:
         action = (ConsentAction.GRANT if granted else ConsentAction.WITHDRAW).value
         meta: dict[str, Any] = {"purpose": purpose.value, "policy_version": settings.consent_policy_version}
         try:
-            changed, _ = await self._write(user_id, {purpose: granted}, ConsentSource.USER, ip_hash=ip_hash)
+            guard = _refuse_while_limited if granted and purpose in LIMITED_PURPOSES else None
+            changed, _ = await self._write(user_id, {purpose: granted}, ConsentSource.USER, ip_hash=ip_hash,
+                                           guard=guard)
 
             await self._sync_voice_flag(user_id, purpose, granted)
 
@@ -168,7 +180,7 @@ class ConsentStore:
             store = PURPOSES[purpose].withdrawal_store
             if purpose in changed and not granted and store:
                 job_id = await self._enqueue_partial_erasure(user_id, purpose, store)
-        except UserNotFound:
+        except (UserNotFound, SensitiveLimitActive):
             raise
         except Exception:
             await self.audit.emit(privacy_event(
@@ -185,12 +197,68 @@ class ConsentStore:
         'objection', with the IP hash) and voice flag as a GD-5 withdrawal --
         but never the partial-erasure cascade: an objection stops future
         processing and leaves past data alone."""
-        await self._write(user_id, {purpose: False}, ConsentSource.OBJECTION, ip_hash=ip_hash)
-        await self._sync_voice_flag(user_id, purpose, False)
+        await self.withdraw_without_cascade(user_id, [purpose], ConsentSource.OBJECTION, ip_hash)
+
+    async def withdraw_without_cascade(
+        self, user_id: str, purposes: list[ConsentPurposeId], source: ConsentSource, ip_hash: str | None,
+    ) -> list[ConsentPurposeId]:
+        """Withdraw ``purposes`` in one Keycloak write, with history rows from
+        ``source`` and the voice flag, but no partial-erasure cascade. Returns
+        the purposes that were still granted."""
+        changed, _ = await self._write(user_id, dict.fromkeys(purposes, False), source, ip_hash=ip_hash)
+        for purpose in purposes:
+            await self._sync_voice_flag(user_id, purpose, False)
+        return [p for p in purposes if p in changed]
+
+    async def set_flag(
+        self, user_id: str, attribute: str, history_purpose: str, value: bool,
+        source: ConsentSource, ip_hash: str | None,
+    ) -> bool:
+        """PRIV-X6: a CCPA choice -- Keycloak attribute ``attribute`` ("true", or
+        removed for False) plus one gdpr_consent_history row (purpose
+        ``history_purpose``; withdraw = the restrictive choice, grant = lifting
+        it). Same guarantee as _write: the row commits only once Keycloak kept
+        the attribute. Returns False, writing nothing, when already so."""
+        async with self._lock(user_id):
+            user = await self._get_user(user_id)
+            attributes = dict(user.get("attributes") or {})
+            if (attributes.get(attribute) == ["true"]) == value:
+                return False
+            if value:
+                attributes[attribute] = ["true"]
+            else:
+                attributes.pop(attribute, None)
+            user["attributes"] = attributes
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.executemany(
+                        """
+                        INSERT INTO gdpr_consent_history
+                            (user_id, purpose, action, ip_hash, policy_version, source)
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        """,
+                        [(user_id, history_purpose,
+                          (ConsentAction.WITHDRAW if value else ConsentAction.GRANT).value,
+                          ip_hash, settings.consent_policy_version, source.value)],
+                    )
+                    await self.admin.a_update_user(user_id, user)
+                    kept = ((await self._get_user(user_id)).get("attributes") or {}).get(attribute) == ["true"]
+                    if kept != value:
+                        raise ConsentStoreError(
+                            f"Keycloak did not persist {attribute} -- the realm's 'Unmanaged attributes' "
+                            "policy must allow admin writes (see 06-authentication/README.md)"
+                        )
+            return True
 
     async def get_user(self, user_id: str) -> dict[str, Any]:
         """PRIV-X3 / VIE01-357: the full Keycloak user representation."""
         return await self._get_user(user_id)
+
+    async def find_user_id_by_email(self, email: str) -> str | None:
+        """PRIV-X2: the id of the one account with this email (case ignored), or None."""
+        users = await self.admin.a_get_users({"email": email, "exact": True})
+        matches = [u for u in users if (u.get("email") or "").strip().lower() == email.strip().lower()]
+        return matches[0]["id"] if len(matches) == 1 else None
 
     async def update_user(self, user_id: str, mutate: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
         """PRIV-X3 / VIE01-357: apply ``mutate`` to the full Keycloak user
@@ -251,14 +319,18 @@ class ConsentStore:
         ip_hash: str | None = None,
         only_if_unset: bool = False,
         stamp_version: bool = False,
+        guard: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[dict[ConsentPurposeId, bool], dict[ConsentPurposeId, bool | None]]:
         """Apply ``changes``; return ({purpose: granted} actually changed,
         resulting consent). The history rows are inserted in a transaction
         that only commits once Keycloak has accepted *and kept* the new
         attributes, so the legal record never claims a change Keycloak
-        didn't make."""
+        didn't make. ``guard`` sees the user under the same lock and may raise
+        to refuse the change."""
         async with self._lock(user_id):
             user = await self._get_user(user_id)
+            if guard:
+                guard(user)
             before = parse_consent(user)
             attributes = dict(user.get("attributes") or {})
 

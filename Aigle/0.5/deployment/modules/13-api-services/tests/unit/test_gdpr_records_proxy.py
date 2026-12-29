@@ -73,11 +73,11 @@ def test_records_is_gdpr_admin_only(fake, path):
     assert "X-Internal-Token" in call["headers"]
 
 
-def test_module_33_errors_pass_through(fake):
+def test_module_33_error_status_passes_through_without_its_text(fake):
     _user["realm_access"] = {"roles": ["gdpr-admin"]}
 
     async def reject(method, url, headers=None, timeout=None, json=None, **kwargs):
         return httpx.Response(503, json={"detail": "retention engine unavailable"}, request=httpx.Request(method, url))
     fake.request = reject
     r = client.get(f"{GDPR}/processing-records", headers=AUTH)
-    assert r.status_code == 503 and "retention engine unavailable" in r.text
+    assert r.status_code == 503 and "retention engine unavailable" not in r.text

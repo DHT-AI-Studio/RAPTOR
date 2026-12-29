@@ -14,6 +14,8 @@ services:
     container_name: raptor-privacy-compliance-service-${RAPTOR_VERSION}
     hostname: raptor-privacy-compliance-service
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       GD_INTERNAL_TOKEN: ${GD_INTERNAL_TOKEN:?set GD_INTERNAL_TOKEN in deployment/modules/.env}
       GD_DPO_EMAIL: ${GD_DPO_EMAIL:-}
       # GD-9: Article 30 RoPA controller name -- GET /gdpr/processing-records'
@@ -26,6 +28,10 @@ services:
       GD_SMTP_FROM: ${SMTP_FROM:-}
       GD_SMTP_USER: ${SMTP_USER:-}
       GD_SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      # PRIV-X2: signs the confirmation links of self-submitted erasure/export
+      # requests; empty (or no SMTP_HOST) = no email confirmation, as before.
+      GD_CONFIRMATION_SECRET: ${GD_CONFIRMATION_SECRET:-}
+      GD_CONFIRMATION_TTL_HOURS: ${GD_CONFIRMATION_TTL_HOURS:-24}
       GD_ERASURE_TIMEOUT_SECONDS: ${GD_ERASURE_TIMEOUT_SECONDS:-300}
       GD_ERASURE_MAX_ATTEMPTS: ${GD_ERASURE_MAX_ATTEMPTS:-3}
       GD_ERASURE_RETRY_DELAY_SECONDS: ${GD_ERASURE_RETRY_DELAY_SECONDS:-60}
@@ -65,6 +71,11 @@ services:
       GD_EXPORT_TTL_HOURS: ${GD_EXPORT_TTL_HOURS:-72}
       GD_EXPORT_MAX_ZIP_BYTES: ${GD_EXPORT_MAX_ZIP_BYTES:-524288000}
       GD_EXPORT_CLEANUP_INTERVAL_SECONDS: ${GD_EXPORT_CLEANUP_INTERVAL_SECONDS:-3600}
+      # PRIV-X2: CCPA authorized agents' signed authorizations -- own bucket, legal record.
+      GD_AGENT_DOCUMENT_BUCKET: ${GD_AGENT_DOCUMENT_BUCKET:-raptor-gdpr-agent-authorizations}
+      GD_AGENT_DOCUMENT_MAX_BYTES: ${GD_AGENT_DOCUMENT_MAX_BYTES:-10485760}
+      GD_AGENT_REVIEW_BUSINESS_DAYS: ${GD_AGENT_REVIEW_BUSINESS_DAYS:-10}
+      GD_AGENT_RECORD_RETENTION_DAYS: ${GD_AGENT_RECORD_RETENTION_DAYS:-1095}
       # GD-3 / VIE01-248: retention engine.
       GD_GUARDRAILS_POSTGRES_DB: guardrails
       GD_RETENTION_HOUR_UTC: ${GD_RETENTION_HOUR_UTC:-2}
@@ -88,6 +99,8 @@ services:
       # V05-10 / VIE01-364: how long this service's CF-4 audit events
       # (one per finished erasure job) are kept.
       GD_AUDIT_RETENTION_DAYS: ${GD_AUDIT_RETENTION_DAYS:-1095}
+      # PRIV-X5: the longest backup retention of modules 01/02/03/06/24.
+      GD_BACKUP_RETENTION_DAYS: ${GD_BACKUP_RETENTION_DAYS:-30}
       # CM-7 / VIE01-410: event rows per section of the compliance report
       GD_COMPLIANCE_REPORT_MAX_ROWS: ${GD_COMPLIANCE_REPORT_MAX_ROWS:-50000}
       TZ: ${TIMEZONE:-Asia/Taipei}

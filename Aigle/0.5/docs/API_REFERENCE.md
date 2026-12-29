@@ -4,6 +4,16 @@
 **API Version:** `0.5`  
 **Authentication:** Bearer Token (Keycloak JWT)  
 
+**版本號寫法：** 本專案同時出現幾種寫法，各有固定用途：
+
+| 寫法 | 範例 | 用在哪裡 |
+|------|------|----------|
+| API 版本 | `0.5` | 路徑 `/api/0.5/...`、`GET /health` 的 `version`（即 `GATEWAY_API_VERSION`） |
+| `v` + API 版本 | `v0.5` | OpenAPI / Swagger 文件的 `info.version`（`/docs`、`/openapi.json`） |
+| 發行版本（語意化版號） | `0.5.0`（git tag 為 `v0.5.0`） | CHANGELOG、agent card 與 agent-protocol 服務的 `version` |
+
+API 版本是發行版本的前兩段（發行版 `0.5.0` 對應 API `0.5`）。請求路徑只用 API 版本。  
+
 Swagger UI: `http://raptor_open_0_5_api.dhtsolution.com:8012/docs`
 
 ---
@@ -29,7 +39,9 @@ Swagger UI: `http://raptor_open_0_5_api.dhtsolution.com:8012/docs`
 - [模型訓練 (Training)](#training)
 - [人物身分 (Identity)](#identity)
 - [時序推理 (Temporal)](#temporal)
+- [健康檢查 (Health)](#health)
 - [回應欄位說明](#fields)
+- [錯誤格式](#errors)
 
 ---
 
@@ -43,6 +55,8 @@ Swagger UI: `http://raptor_open_0_5_api.dhtsolution.com:8012/docs`
 Authorization: Bearer <access_token>
 ```
 
+**請求頻率限制：** 每個使用者在任意連續 60 秒內最多 300 次認證請求（`GATEWAY_RATE_LIMIT_PER_USER_PER_MINUTE`）。會用到 GPU 的 API（推論、chat、A2A query/message、搜尋、DocAgent、訓練送出、`processing/process-file`、temporal parse/verify/ingest/recompute、memory compact）另外再受每 60 秒 30 次的限制（`GATEWAY_RATE_LIMIT_GPU_PER_USER_PER_MINUTE`）。超過時回 `429`，`Retry-After` 是要等的確切秒數。限流用的 Redis 無法連線時，一般 API 照常放行，GPU API 回 `503 {"error": "rate_limiter_unavailable"}`（可用 `GATEWAY_RATE_LIMIT_ON_REDIS_FAILURE` / `GATEWAY_RATE_LIMIT_GPU_ON_REDIS_FAILURE` 調整）。
+
 ---
 
 ### `POST /api/0.5/sso/login`
@@ -55,8 +69,8 @@ Authorization: Bearer <access_token>
 |------|------|------|------|
 | `username` | string | ✓ | 使用者帳號 |
 | `password` | string | ✓ | 密碼 |
-| `realm_name` | string | | Keycloak realm，預設 `dhtsolution` |
-| `client_id` | string | | OAuth client，預設 `raptor`（Query param） |
+
+Realm 和 client 由 gateway 設定決定（`GATEWAY_KEYCLOAK_REALM`、`GATEWAY_KEYCLOAK_CLIENT_ID`），呼叫端帶的 `realm_name`、`client_id` 會被忽略（舊客戶端還在送也不影響結果，不必為此修改）。官方的 `raptor_client.py` 與 demo 前端已不再送這兩個欄位。
 
 **Response：**
 
@@ -68,6 +82,10 @@ Authorization: Bearer <access_token>
 ```
 
 （這個端點不回傳 `refresh_token`——JWT 到期後要重新 `/sso/login`，不是 refresh。）
+
+登入不會設定任何 cookie：之後每個請求都在 header 帶 `Authorization: Bearer <access_token>`。
+
+**錯誤：** 登入失敗一律回 `401 {"detail": "Invalid credentials"}`（帳號不存在、密碼錯誤、帳號未完成設定都一樣，實際原因只記在 gateway log，用 `X-Request-ID` 查）。同一個 IP 或同一個帳號一分鐘內失敗太多次回 `429`，等 `Retry-After` 秒後再試。認證服務本身異常回 `503`。
 
 **curl：**
 
@@ -94,32 +112,27 @@ print("Token:", token[:40], "...")
 
 ### `POST /api/0.5/sso/logout`
 
-透過 Keycloak 登出目前 session。
+透過 Keycloak 登出目前 session。只需要 `Authorization` header，不需要 cookie（realm 由 gateway 驗證 token 後決定）。
 
-> **注意：** 此端點需要瀏覽器登入時設定的 `realm_name` cookie，純 API 程式呼叫（不帶 cookie）會回傳 `400 {"detail": "Missing realm_name cookie"}`。  
-> 帶正確 cookie 呼叫後（`200 {"message": "Logout successful, all cookies cleared"}`），同一顆 JWT access_token **立即**失效——後續任何帶這顆 token 的請求都會收到 `401 {"detail": "Session expired due to inactivity, please log in again (Invalid bearer token)"}`，不是等 `exp` 到期才失效。
+成功回 `200 {"message": "Logout successful, all cookies cleared"}`，同一顆 JWT access_token **立即**失效——後續任何帶這顆 token 的請求都會收到 `401`（`"detail": "Session expired or ended; please log in again"`），不是等 `exp` 到期才失效。token 無效或已過期回 `401`。
 
-**Headers：** `Authorization: Bearer <token>`  
-**Cookie：** `realm_name=dhtsolution`（瀏覽器登入後自動設定）
+**Headers：** `Authorization: Bearer <token>`
 
-**curl（帶 cookie）：**
+**curl：**
 
 ```bash
 curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/sso/logout \
-  -H "Authorization: Bearer <access_token>" \
-  -b "realm_name=dhtsolution"
+  -H "Authorization: Bearer <access_token>"
 ```
 
-**Python（帶 cookie）：**
+**Python：**
 
 ```python
 import requests
 
-headers = {"Authorization": f"Bearer {token}"}
 resp = requests.post(
     "http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/sso/logout",
-    headers=headers,
-    cookies={"realm_name": "dhtsolution"},
+    headers={"Authorization": f"Bearer {token}"},
 )
 print(resp.status_code, resp.json())
 ```
@@ -339,7 +352,7 @@ print("失敗:", result["upload_summary"]["failure_count"])
 
 | 參數 | 型別 | 說明 |
 |------|------|------|
-| `return_file_content` | bool | `true` 時直接回傳二進位內容（預設 `false`） |
+| `return_file_content` | bool | `true` 時每個檔案（含所有 associated file）多一個 `content` 欄位，為 base64 編碼的檔案內容；回應仍是下方的 JSON，不是檔案本身（預設 `false`） |
 
 **Response：**
 
@@ -368,6 +381,8 @@ print("失敗:", result["upload_summary"]["failure_count"])
   }
 }
 ```
+
+`return_file_content=true` 時，`primary_file` 與每個 `associated_file_N` 另有 `"content": "<base64>"`。base64 比原檔大約 33%，且整份回應都在記憶體中組成；影片或 frame 很多時，建議用預設的 `url` 直接下載。
 
 **curl：**
 
@@ -583,7 +598,7 @@ print(resp.json())
 
 刪除指定版本的資產（從 LakeFS 移除）。此操作不可逆。
 
-> **前提：** 資產必須先呼叫 `filearchive` 變成 `"archived"` 狀態才能刪除。對一個還是 `"active"`／`"uploaded"` 狀態的資產直接呼叫會回傳 `400 {"detail": "Asset service error: {\"detail\":\"Asset <path>/<version_id> is not archived\"}"}`。
+> **前提：** 資產必須先呼叫 `filearchive` 變成 `"archived"` 狀態才能刪除。對一個還是 `"active"`／`"uploaded"` 狀態的資產直接呼叫會回傳 `400`（`"detail": "An upstream service rejected the request"`，實際原因記在 gateway log，用 `request_id` 查）。
 
 **Headers：** `Authorization: Bearer <token>`
 
@@ -1116,6 +1131,18 @@ for e in data.get("matched_entities", [])[:5]:
 | `max_depth` | int | `2` | 子圖擴展深度（1–4） |
 | `limit` | int | `50` | 最多回傳節點數（1–200） |
 | `score_threshold` | float | `0.3` | 最低分數過濾（0–10） |
+| `entity` | string | null | 只取這個實體的事實（以及證據提到它的事實） |
+| `keywords` | string[] | null | 每個關鍵字都必須出現在事實或其來源段落中 |
+| `match` | string | null | 事實與時間區間的 Allen 關係：`inside`、`overlaps`（「2010 年在做什麼」）、`contains`、`any`。v1 不給時沿用包含判斷；v2 不給時為 `inside` |
+| `relations` | string[] | null | 直接指定 13 種 Allen 關係中的任意組合，優先於 `match` |
+| `certainty` | string | `possible` | `certain`：只留每一種可能關係都被接受的事實 |
+| `version` | int | null | `2`：整體排序後分頁、嚴格檢查欄位（不認得或未提供的功能回 400）。不給即 v1 |
+| `window` | object | null | v2：`{"start", "end"}`，任一邊可省略；與 `time_start`/`time_end` 不可同時給 |
+| `timezone` | string | 部署預設 | v2：解讀日曆日期用的時區（IANA） |
+| `sort` | string | `time` | v2：`time`（依起點時間，精確到毫秒；無日期的排最後）或 `relevance` |
+| `cursor` | string | null | v2：上一頁回應的 `cursor` |
+| `reference` / `reference_relations` | object / string[] | null | v2：相對某個事件查詢，見下方 |
+| `as_of` | string | 伺服器目前時間 | v2：提問的時間點（ISO 8601，只有日期時以 `timezone` 解讀）。只決定以哪個時間點來看，不是證據；回應會帶回實際使用的值。讀不出來回 400 `INVALID_AS_OF` |
 
 **curl：**
 
@@ -1205,11 +1232,21 @@ print("temporal_facts:", len(data.get("temporal_facts", [])))
   "sort": null,
   "cursor": null,
   "total": null,
-  "reference": null
+  "reference": null,
+  "invalid_facts": null,
+  "as_of": null
 }
 ```
 
-`sort`/`cursor`/`total`/`reference` 目前皆為 `null`——推測是保留給未來分頁功能的欄位，尚未啟用。
+- 有時間區間時，每筆事實另有 `allen: {"vs_window": [...], "certainty": "certain" | "possible"}`。
+- `sort`/`cursor`/`total`/`invalid_facts` 只在 v2（`"version": 2`）有值：`cursor` 不為 `null` 表示還有下一頁，`complete` 只在最後一頁為 `true`，`total` 為符合條件的總筆數。
+- v2 每次讀取最多取 `PD_TKG_CANDIDATE_BUDGET`（預設 2000）筆事實。候選更多時，該頁只涵蓋已讀到的部分：`complete: false`、`total: null`，用 `cursor` 繼續讀。`sort: "time"` 的分頁結果與沒有上限時相同；`sort: "relevance"` 則是每一段依序排序，只有候選一次讀得完時才是整體排序。
+- `invalid_facts`（v2，有時間區間或 `reference` 時）：符合查詢、但日期無法判斷關係的事實，`[{"fact_id", "reason"}]`，`reason` 為 `unreadable_dates`（日期讀不出來）或 `contradictory_dates`（結束早於開始）。這些事實不會被判為 `certain`，只有 `match: "any"` 時會出現在 `temporal_facts` 中（`allen` 為 `null`）。
+- `as_of`（v2）：這次查詢使用的時間點（ISO 8601 UTC），沒給時為伺服器目前時間。
+- v2 每筆事實另有：
+  - `interval`：`{timeline_id, extent, precision, start, end}`，起點與終點各為 `{"state": "known", "lo", "hi"}`（ISO UTC）、`{"state": "ongoing", "confirmed_active_at"}`（「自 2019 年起」這類持續中的事實，`confirmed_active_at` 為來源確認它仍成立的時間）或 `{"state": "unknown"}`。
+  - `provenance`：`{source_version_id, chunk_id, page, media_ms, anchor}`，影音來源的 `media_ms` 為 `[開始, 結束]` 毫秒，其他為 `null`。
+- `reference`（v2）：事件如何解析——`resolved`、`ambiguous`（附 `candidates`）、`not_found`、`undated`；不是 `resolved` 時不回傳任何事實。
 
 ---
 
@@ -1302,7 +1339,7 @@ for video in data["results"]:
 
 依姓名／別名搜尋人物，回傳這個人出現過的每一段連續片段（不是整部影片）。已 unregister 或封存的影片不會出現在結果裡。
 
-**需要 `face_detection` 的 GDPR 同意**（見 [GDPR / CCPA](#gdpr) 章節）——沒有同意會回 `403 {"error": "PERMISSION_DENIED", "message": "face_detection consent not granted"}`；同意狀態查不到時是 `503 CONSENT_CHECK_UNAVAILABLE`。
+**需要 `face_detection` 的 GDPR 同意**（見 [GDPR / CCPA](#gdpr) 章節）——沒有同意會回 `403`（`"type": "urn:raptor:error:PERMISSION_DENIED"`，`"detail": "face_detection consent not granted"`）；同意狀態查不到時是 `503`（`urn:raptor:error:CONSENT_CHECK_UNAVAILABLE`）。
 
 **Request Schema：** `query`（必填，人名或別名，整段或部分都可）、`limit`（預設 `50`，1–500，片段數上限）。
 
@@ -1706,12 +1743,11 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/chat/comple
   -d '{"model": "<已註冊的模型名稱>", "messages": [{"role": "user", "content": "你好"}]}'
 ```
 
-**常見錯誤（模型未註冊時，HTTP 404）：**
+**常見錯誤（模型未註冊時，HTTP 404）：** Module 07 的錯誤代碼放在 `type`，訊息本身只記在 log：
 
 ```json
-{
-  "detail": {"error": {"message": "model '<name>' not in MLflow registry", "type": "invalid_request_error", "code": "model_not_found"}}
-}
+{"type": "urn:raptor:error:model_not_found", "title": "Not Found", "status": 404,
+ "detail": "An upstream service rejected the request", "request_id": "..."}
 ```
 
 **呼叫未註冊的模型：** 帶上 `engine`（例如 `"engine": "ollama"`）可以繞過 MLflow registry 查詢，直接用該 runtime 上的原生 tag 名稱呼叫，不用先註冊：
@@ -1938,10 +1974,19 @@ GDPR 抹除：永久刪除目前使用者在 Module 26 的**所有**記憶（ses
 
 ### `GET /api/0.5/processing/cache/all`
 
-查詢目前登入使用者所有上傳任務的處理進度。  
+查詢目前登入使用者上傳任務的處理進度，**分頁回傳，最新的在前**。  
 只回傳屬於目前使用者（相同 `branch_id`）的資料。
 
 **Headers：** `Authorization: Bearer <token>`
+
+**Query 參數：**
+
+| 參數 | 說明 |
+|---|---|
+| `limit` | 每頁筆數，1–500，預設 100 |
+| `cursor` | 上一頁回應的 `next_cursor`；第一頁不用帶。`next_cursor` 為 `null` 表示已是最後一頁 |
+
+`count` 是本頁的筆數。翻頁期間有任務更新時，該任務會移到最前面，可能重複出現或略過一次；需要一致的結果時請從第一頁重新列。
 
 **curl：**
 
@@ -1956,15 +2001,20 @@ curl http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/processing/cache/al
 import requests
 
 headers = {"Authorization": f"Bearer {token}"}
-resp = requests.get(
-    "http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/processing/cache/all",
-    headers=headers,
-)
-resp.raise_for_status()
-data = resp.json()
-print(f"共 {data['count']} 個處理任務")
-for cache_key, info in data.get("data", {}).items():
-    print(f"  {cache_key}: step={info.get('step')}")
+cursor = None
+while True:
+    resp = requests.get(
+        "http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/processing/cache/all",
+        headers=headers,
+        params={"limit": 100, **({"cursor": cursor} if cursor else {})},
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    for cache_key, info in data.get("data", {}).items():
+        print(f"  {cache_key}: step={info.get('step')}")
+    cursor = data["next_cursor"]
+    if cursor is None:
+        break
 ```
 
 **Response 範例：**
@@ -1982,7 +2032,9 @@ for cache_key, info in data.get("data", {}).items():
       "step": "indexing",
       "summary": null
     }
-  }
+  },
+  "next_cursor": null,
+  "limit": 100
 }
 ```
 
@@ -2339,12 +2391,20 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 
 - `POST /api/0.5/gdpr/erasure` — 自助。無 body。30 天內刪除你在 RAPTOR 所有儲存系統裡的個人資料。對已抹除過的帳號再送一次會回原本那個 job，不會新建——**Response（repeat call）：** `{"job_id": "...", "status": "already_erased", "estimated_completion_at": null, "reason": null, "hold_until": null, "exception_fields": [...]}`，`exception_fields` 這時列的是依法必須永久保留的紀錄本身（job 記錄/同意歷史/存取稽核等），不是使用者資料。若帳號有法律保留(legal hold)，回應是 `{"status": "DEFERRED", "reason": ..., "hold_until": ...}`，回應也會列出 `exception_fields`（依法必須保留的資料跟保留依據）。
 - `POST /api/0.5/gdpr/erasure/{user_id}` — 管理員專用（`gdpr-admin`）。對已抹除過的使用者呼叫，行為跟上面自助版一樣回原本那個 job。
+- **Email 二次確認**：伺服器有設定寄信（`SMTP_HOST`）跟 `GD_CONFIRMATION_SECRET` 時，**自己**送出的抹除或匯出不會馬上執行，回應是 `{"job_id": "...", "status": "pending_confirmation", "confirmation_expires_at": "..."}`，系統寄一封信到帳號的 email，裡面有確認連結（24 小時內有效、只能用一次）。打開連結會看到確認頁，按下「Confirm」才開始執行；放著不按，24 小時後 job 變成 `expired`，什麼都不會刪。再送一次抹除會寄一封新連結（舊的失效）；再送一次匯出會建立新 job，取代還在等確認的那個。管理員替別人送出的請求不需要確認。沒設定寄信、或帳號沒有 email 時，照舊直接執行。錯誤：503（確認信寄不出去，或讀不到帳號的 email，請稍後再試）。
+- `GET /api/0.5/gdpr/{erasure|export}/confirm/{token}` — 信裡的確認連結，**不需要登入**。回一個 HTML 確認頁，只打開不會改變任何東西（信箱的連結掃描會先開連結）。
+- `POST /api/0.5/gdpr/{erasure|export}/confirm/{token}` — 確認並開始執行，**不需要登入**（只能用一次的 token 就是憑證）。回 JSON `{"job_id": "...", "job_type": "erasure", "status": "pending", "confirmed_at": "..."}`；瀏覽器表單送出則回 HTML 頁面。錯誤：404（連結無效）、409（已經用過，或被較新的請求取代）、410（已過期，請重新送出請求）、429（同一 IP 太頻繁，`GATEWAY_GDPR_PUBLIC_JOB_RATE_LIMIT`）、502（隱私服務無法使用）。
 - `GET /api/0.5/gdpr/erasure/jobs/{job_id}` — **完全不需要登入 token**（不帶 `Authorization` header 一樣 200），刻意設計：自助抹除流程的第二步就是把申請者的 session 失效，如果這條還要求有效 JWT，就永遠無法確認自己的抹除結果。`job_id`（送出時給一次的隨機 UUID）本身就是存取控制，跟包裹追蹤連結是同一個邏輯。
+  - `status` 為 `completed` 時另有 `evidence`（完成證據；其他狀態為 `null`）：
+    - `lakefs_gc_run_id`：一律 `null`——Module 04 抹除時已刪除使用者每個版本的檔案。舊 commit 仍記錄的路徑、大小與 MD5，以及以 user_id 命名的 LakeFS 分支，列在 `unresolvable_items`（`lakefs_commit_history`）。
+    - `mlflow_artifacts_deleted`：`"not_applicable"`——沒有任何 MLflow run 是用單一使用者的資料訓練的。
+    - `backup_expiry_date`：完成日加 `GD_BACKUP_RETENTION_DAYS`（預設 30）天，過了這天，完成前的輪替備份都已刪除。
+    - `unresolvable_items`：`[{"item": ..., "reason": ...}]`，抹除碰不到的副本：`lakefs_commit_history`、`seaweedfs_filer_backup`、`arcadedb_backups_volume`；Keycloak 帳號硬刪除失敗時另加 `keycloak_account`（帳號仍為停用）。
 - `POST /api/0.5/gdpr/erasure/jobs/{job_id}/retry` — 管理員專用，重試 `PARTIAL_FAILURE` 的 job。對一個卡在 `partial_failure`（某個 store 之前失敗）的 job 重試，失敗的 store 轉成 `deleted`、整個 job 的 `status` 變成 `completed`，`store_statuses` 準確反映每個 store 的最終結果。錯誤：409（使用者目前有法律保留——重試會刪到被保留的資料）。
 
 ### 匯出 / 可攜權（GDPR Art.20 / CCPA §1798.100）
 
-- `GET` / `POST /api/0.5/gdpr/export` — 自助，每次呼叫都開一個新 job（`GET` 是票面規定的方法，`POST` 是為了向後相容保留）。打包你在每個儲存系統裡的資料成 ZIP。Response：`{"job_id": "...", "status": "pending"}`。完成後 `GET .../jobs/{job_id}` 的 Response：`{"job_id": "...", "user_id": "...", "requested_at": "...", "requested_by": "...", "status": "completed", "notes": null, "completed_at": "...", "download_url": "https://...", "download_urls": ["https://..."]}`——`download_url` 是單一連結，`download_urls` 是陣列版本，兩個都會有。
+- `POST /api/0.5/gdpr/export` — 自助，每次呼叫都開一個新 job。`GET` 已移除（回 405）：curl、Swagger 和瀏覽器會在用戶端把 `GET .../export/jobs/..` 收合成 `GET .../export`，以前打錯的查詢會默默開一個新的匯出 job。打包你在每個儲存系統裡的資料成 ZIP。Response：`{"job_id": "...", "status": "pending"}`。完成後 `GET .../jobs/{job_id}`（`job_id` 必須是 UUID，否則 400 `Invalid export job id`）的 Response：`{"job_id": "...", "user_id": "...", "requested_at": "...", "requested_by": "...", "status": "completed", "notes": null, "completed_at": "...", "download_url": "https://...", "download_urls": ["https://..."]}`——`download_url` 是單一連結，`download_urls` 是陣列版本，兩個都會有。
 - `POST /api/0.5/gdpr/export/{user_id}` — 管理員專用。回應跟自助版同一個 `{"job_id": ..., "status": "pending"}` 形狀。
 - `GET /api/0.5/gdpr/export/jobs/{job_id}` — 自己或管理員；明確檢查擁有權（job 的 `user_id` 必須等於呼叫者，除非是 `gdpr-admin`），否則 403「屬於別的使用者」。匯出不會讓 session 失效，所以這條仍然要求 JWT。完成後回下載連結。
 
@@ -2359,7 +2419,7 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 ### 資料主體請求（DSAR，GDPR Art.15 / CCPA §1798.100）
 
 - `GET /api/0.5/gdpr/dsar` — 自助。你的資料結構化摘要（只有數量/分類，不含內容）。一般帳號直接 200 回報表；若索引項目超過一萬筆或組裝超時，回 202 `{"job_id": ..., "status": "pending"}`，用下面端點輪詢。**Response：** `{"user_id": "...", "generated_at": "...", "data_categories": {"identity": {...}, "uploaded_files": {...}, "indexed_content": {...}, "memory": {...}, "benchmark": {...}, "safety_violations": {...}}, "consent_status": {...}, "retention_summary": {...}, "ccpa_category": "...", "ccpa_source": "...", "ccpa_sells_data": false, "rights": {"erasure_endpoint": "...", "export_endpoint": "...", "consent_endpoint": "..."}, "unavailable_fields": {...}, "stores_failed": []}`。
-- `GET /api/0.5/gdpr/dsar/jobs/{job_id}` — 自己或管理員，擁有權檢查跟匯出的 job 輪詢一樣。只有在上面 `GET /gdpr/dsar` 回 202（索引量夠大或組裝逾時）時才會真的用到這條。
+- `GET /api/0.5/gdpr/dsar/jobs/{job_id}` — 自己或管理員，擁有權檢查跟匯出的 job 輪詢一樣。`job_id` 必須是 UUID，否則 400 `Invalid DSAR job id`。只有在上面 `GET /gdpr/dsar` 回 202（索引量夠大或組裝逾時）時才會真的用到這條。
 - `GET /api/0.5/gdpr/dsar/{user_id}` — 管理員專用。回應跟自助版同一個結構；對一個剛被完整抹除的使用者查，`identity`/`consent_status` 底下的欄位會變成 `null`，可以拿來當「抹除真的生效了」的獨立佐證。
 
 ### 同意管理（Consent，GDPR Art.7，僅自助，沒有管理員版本）
@@ -2393,14 +2453,39 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 ### 更正／限制／異議（Art.16/18/21）
 
 - `POST /api/0.5/gdpr/rectify` — 自助(Art.16)。Body `{"field": "email"|"firstName"|"lastName", "value": "..."}`(你的 Keycloak 個人資料，RAPTOR 本身不存這些欄位)。改 email 會標記未驗證；沒有 mail server 可寄驗證信時回 409。
-- `POST /api/0.5/gdpr/restrict` — 自助(Art.18)。Body `{"reason": "..."}`(選填)。限制期間，`/gdpr/*` 以外的任何寫入(上傳/對話/處理...)一律回 451 `{"reason": "processing_restricted"}`；讀取跟你的 GDPR 權利端點仍可用。只有 `gdpr-admin` 能解除。重複呼叫只會回已存在的限制。**Response：** `{"user_id": "...", "restricted": true, "restricted_at": "...", "lifted_at": null, "reason": "..."}`。
+- `POST /api/0.5/gdpr/restrict` — 自助(Art.18)。Body `{"reason": "..."}`(選填)。限制期間，`/gdpr/*` 以外的任何寫入(上傳/對話/處理...)一律回 451（`"type": "urn:raptor:error:processing_restricted"`，另有 `"reason": "processing_restricted"`）；讀取跟你的 GDPR 權利端點仍可用。只有 `gdpr-admin` 能解除。重複呼叫只會回已存在的限制。**Response：** `{"user_id": "...", "restricted": true, "restricted_at": "...", "lifted_at": null, "reason": "..."}`。
 - `POST /api/0.5/gdpr/restrict/lift` — 管理員專用。Body `{"user_id": "..."}`。該使用者沒被限制時回 404。**Response：** 同上，但 `restricted: false`、`lifted_at` 填上解除時間。
 - `POST /api/0.5/gdpr/object` — 自助(Art.21)。Body `{"processing_purpose": "..."}`(6 個同意目的之一)。只停止該用途「未來」的處理，**不刪除過去的資料**(跟 `PUT consent` 設 false 不同，那個會連帶抹除)。Response:`{"purposes_stopped": [...], "data_deleted": false}`。
+
+### CCPA 更正／限制敏感資料／拒絕出售（§1798.106/121/120，僅自助）
+
+每筆請求都會記錄 45 天的回覆期限（§1798.130）。
+
+- `POST /api/0.5/gdpr/ccpa/correct` — 規則同 `/gdpr/rectify`。Body `{"field": "email"|"firstName"|"lastName", "value": "..."}`。**Response：** `{"request_id": 1, "request_type": "correction", "status": "completed", "fields_corrected": ["lastName"], "requested_at": "...", "response_due_by": "...", "completed_at": "..."}`。
+- `POST /api/0.5/gdpr/ccpa/limit-sensitive` — Body `{"limit": true}`（預設；`false` 為解除）。關閉 `voice_recording`、`face_detection`、`voice_clone`、`benchmark` 四項同意，**不刪除過去的資料**。限制期間：這四項同意無法重新開啟（`PUT consent` 回 409）；benchmark 的上傳 schema、開始 run、建立／確認 optimize 回 403。解除後這四項仍維持關閉，需逐項自行開啟。**Response：** `{"sensitive_limit": true, "changed": true, "purposes_stopped": [...], "data_deleted": false, "categories": [...]}`（`categories`：敏感資料類別及處理方式——`limited` 可限制、`not_collected` 未收集、`necessary` 提供服務必要）。
+- `POST /api/0.5/gdpr/ccpa/opt-out-of-sale` — 無 Body。RAPTOR 不出售也不分享個人資料，此 API 記錄你的選擇；重複呼叫不會再記一次。**Response：** `{"opted_out": true, "changed": true, "sells_data": false, "shares_data_for_cross_context_behavioral_advertising": false}`。
+- `GET /api/0.5/gdpr/ccpa/privacy-rights` — 目前狀態：`opted_out_of_sale`、`sensitive_limit`、`limited_purposes`（四項同意目前的狀態）、`sensitive_categories`、`requests`（CCPA 請求及期限，最新在前）、`dsar_requests`（抹除／匯出／DSAR 工作）；兩個列表各最多回傳最新 100 筆。`requests[].status`：`completed`、`rejected`（不符規則，未變更）、`failed`、`partial`（中途失敗但部分已生效，例如同意已撤回、限制旗標未寫入）。
 
 ### 法律保留（Legal Hold，管理員專用）
 
 - `POST /api/0.5/gdpr/admin/legal-hold` — Body(全部必填):`user_id`、`reason`(如 `"regulatory_audit"`)、`hold_until`(未來日期，UTC)、`authority`(如 `"DPO"`)。保留期間內，該使用者的抹除請求會被延後，直到每日的到期排程自動解除。錯誤:409(該使用者已有保留中的 hold，或正在被抹除，或已被抹除)。**Response：** `{"id": 1, "user_id": "...", "reason": "...", "authority": "...", "placed_at": "...", "hold_until": "2026-11-21", "released_at": null}`。對一個有保留中 hold 的使用者呼叫 `POST /gdpr/erasure` 會回 `status: "DEFERRED"`，`reason: "legal_hold"`，並附 `hold_until` 跟 `exception_fields`（依法保留項目跟法條依據的清單）。
 - `GET /api/0.5/gdpr/admin/legal-holds` — 列出所有生效中的法律保留，依到期時間排序。**Response：** `{"holds": [...]}`；沒有任何生效中的保留時是 `{"holds": []}`。
+- **授權代理人（CCPA authorized agent）**：替別人（資料當事人）申請刪除或匯出。代理人用自己的帳號登入送出申請，附上當事人簽名的授權書（PDF）；`gdpr-admin` 要在 10 個工作天內審核。核准後系統會寄確認信給當事人，當事人按下確認才執行；管理員核准時勾 `power_of_attorney`（代理人持有授權委託書）則直接執行、不寄信。伺服器沒設定寄信時，代理申請**不會**略過確認直接執行（跟使用者自己的申請不同）：只能用 `power_of_attorney` 核准，否則回 409 `confirmation_unavailable`。代理人用自己的帳號就能查進度，匯出完成後也能下載。
+- `POST /api/0.5/gdpr/authorized-agent` — 任何登入使用者。`multipart/form-data`：`subject_email`（當事人帳號的 email）、`request_type`（`erasure` 或 `export`）、`document`（授權書 PDF，最大 10 MB，`GATEWAY_GDPR_AGENT_DOCUMENT_MAX_BYTES`）。回 **202** `{"request_id": "...", "request_type": "erasure", "subject_email": "...", "status": "pending_review", "submitted_at": "...", "review_due_at": "...", "reviewed_at": null, "job_id": null}`。不論 email 有沒有對應的帳號，回應都一樣（避免被拿來試探誰有帳號）。錯誤：400（不是 PDF、email 格式不對，或填的是自己的帳號——自己的請求請用 `POST /gdpr/erasure` / `POST /gdpr/export`）、413（檔案太大）、429（同一 IP 太頻繁，`GATEWAY_GDPR_AGENT_RATE_LIMIT`，預設 10/hour）、503（暫時無法儲存）。
+- `GET /api/0.5/gdpr/authorized-agent/requests` — 列出自己以代理人身分送出的申請（新的在前）。`GET /api/0.5/gdpr/authorized-agent/requests/{request_id}` — 查單一筆，不是自己的回 404。核准後 `job_id` 會有值：刪除用 `GET /gdpr/erasure/jobs/{job_id}` 查，匯出用 `GET /gdpr/export/jobs/{job_id}`（代理人可以讀，包含下載連結）。
+- `GET /api/0.5/gdpr/admin/authorized-agents` — 管理員專用。`status`：`pending_review`（預設，最快到期的在前）、`approved`、`rejected`、`all`；`limit` 預設 100。**Response：** `{"requests": [{"request_id": "...", "agent_id": "...", "subject_email": "...", "subject_user_id": "...", "subject_found": true, "request_type": "export", "status": "pending_review", "review_due_at": "...", "overdue": false, "document_bytes": 12345, "document_sha256": "...", "reviewed_by": null, "review_note": null, "power_of_attorney": false, "job_id": null, ...}]}`。`overdue` 表示已超過 10 個工作天的審核期限。
+- `GET /api/0.5/gdpr/admin/authorized-agents/{request_id}/document` — 管理員專用，下載授權書 PDF（以附件下載，不在瀏覽器內開啟）。
+- `POST /api/0.5/gdpr/admin/authorized-agents/{request_id}/approve` — 管理員專用。Body：`{"power_of_attorney": false, "note": "..."}`（都可省略）。**Response：** `{"request": {...}, "job_id": "...", "job_status": "pending_confirmation", "confirmation_expires_at": "..."}`。錯誤：409，`detail.error` 說明原因——`already_reviewed`（已審核過）、`no_matching_account`（email 沒有對應帳號，請改用 reject）、`own_request`（你自己就是這筆申請的代理人，要由另一位管理員審核）、`confirmation_unavailable`（伺服器沒設定寄信，或當事人帳號沒有 email，無法寄確認信：申請維持 `pending_review`，設好 SMTP 後再核准，或確認代理人持有授權委託書後帶 `power_of_attorney: true` 核准）；503（確認信寄不出去，申請維持 `pending_review`，可以再核准一次）。
+- `POST /api/0.5/gdpr/admin/authorized-agents/{request_id}/reject` — 管理員專用。Body：`{"note": "..."}`（必填，只有管理員看得到）。錯誤：409（`already_reviewed` 已審核過，或 `own_request` 你是這筆申請的代理人）。
+- 授權書存在獨立的 SeaweedFS bucket（`raptor-gdpr-agent-authorizations`），跟申請紀錄一起保存 3 年（`GD_AGENT_RECORD_RETENTION_DAYS`）後由每日排程刪除。
+- **通知**（有設定寄信時）：核准或駁回後，系統寄信告訴代理人結果（核准時會說明是否在等當事人確認）；信裡不會附管理員寫的原因或備註。有申請超過 10 個工作天還沒審核時，每天寄一封清單給 `GD_DPO_EMAIL`（只列申請 id、類型、到期日、逾期天數，不含任何 email），直到審核完成。
+
+### 備份還原後重新套用抹除（管理員專用）
+
+還原備份會把備份之後才抹除的使用者資料一起還原回來；還原 03 時連 `gdpr_erasure_jobs` 的抹除紀錄也會退回。流程（見 [restore-verify 的 After any restore](../deployment/tools/restore-verify/README.md#after-any-restore-re-apply-erasures)）：還原前先匯出紀錄，還原後再用它重新抹除。兩條都需要 `gdpr-admin`。
+
+- `GET /api/0.5/gdpr/admin/erasure/ledger?since=<ISO 8601>` — 所有已完成的抹除工作（有 `since` 時只列該時間之後完成的），最舊在前。**Response：** `{"exported_at": "...", "since": "...", "erasures": [{"job_id", "user_id", "requested_at", "requested_by", "completed_at", "store_statuses", "notes", "evidence"}]}`。內容含被抹除者的 user_id，用完即刪。
+- `POST /api/0.5/gdpr/admin/erasure/reapply` — Body 二選一：`{"erasures": [...]}`（還原前匯出的 `erasures`，每次最多 1000 筆）或 `{"since": "<ISO 8601>"}`（03 沒被還原時，直接用資料庫裡該時間之後完成的抹除）。紀錄中被還原弄丟的工作列會補回，每位使用者再建一個新的抹除工作，在背景逐一執行。**Response（202）：** `{"records_restored": 1, "jobs": [{"user_id", "job_id"}], "skipped": [{"user_id", "job_id", "reason"}]}`，`reason` 為 `erasure_running`（正在執行的抹除會處理）或 `legal_hold`（法律保留中）。**錯誤：** 403（缺角色）、422（兩者都給或都沒給、超過 1000 筆）、502（module 33 連不上）。
 
 ### 處理活動記錄（RoPA，GDPR Art.30，管理員專用，控制者層級，非個人資源）
 
@@ -2415,9 +2500,9 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 
 ### `GET`/`POST`/`PUT`/`PATCH`/`DELETE /api/0.5/docagent/{path}`
 
-通用的已認證反向代理，轉發到 Module 29(doc-processing-agent)自己的 `/api/v1/docagent/{path}`——方法、header(去掉 Host/Content-Length)、body、query 參數全部原樣轉發，回應(狀態碼/header/body)也原樣轉回。這層本身不檢查路徑或內容，只套用標準 Bearer 認證。實際的請求/回應格式完全看 `{path}` 對應到 module 29 自己定義的哪個端點。
+通用的已認證反向代理，轉發到 Module 29(doc-processing-agent)自己的 `/api/v1/docagent/{path}`——方法、header(去掉 Host/Content-Length)、body、query 參數全部原樣轉發，成功的回應狀態碼與 body 原樣轉回，header 也照轉，但不帶 `Content-Encoding`、`Content-Length` 與逐跳(hop-by-hop) header(gateway 已解壓 body，長度由 gateway 重新設定)。這層本身不檢查路徑或內容，只套用標準 Bearer 認證。實際的請求/回應格式完全看 `{path}` 對應到 module 29 自己定義的哪個端點。
 
-**錯誤：** 503 `{"error": "doc_agent_unavailable"}`——僅限 module 29 連不上時，其餘 4xx/5xx 都是 module 29 自己回的，原樣轉過來。
+**錯誤：** 跟其他代理一樣（見[錯誤格式](#errors)）：module 29 的 4xx 保留狀態碼，連不上 503、逾時 504；module 29 自己的錯誤訊息不會轉回。
 
 ---
 
@@ -2464,7 +2549,7 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 
 ## AI/ML 模型與資料集 (AIML)
 
-純代理，轉發到模型/資料集生命週期管理服務，方法/header(去 Host)/參數/body 原樣轉發，回應也原樣轉回(未定型的 passthrough)。
+純代理，轉發到模型/資料集生命週期管理服務，方法/header(去 Host)/參數/body 原樣轉發，成功的回應也原樣轉回(未定型的 passthrough)；錯誤見[錯誤格式](#errors)。
 
 | Method | Path | 說明 |
 |--------|------|------|
@@ -2481,7 +2566,7 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 
 ## 模型訓練 (Training)
 
-純代理，轉發到微調訓練服務，同樣的「原樣轉發」模式。
+代理到微調訓練服務(module 16)，但**不是單純原樣轉發**：gateway 會先剝掉呼叫者自己帶的 `X-Branch-ID`/`X-Internal-Token`，換成用已驗證的 JWT `sub` 當 `X-Branch-ID`、附上雙方約定好的內部 token 再轉發——訓練服務本身沒有自己的身份驗證，完全信任這兩個 header，所以沒有這層剝除/重寫，呼叫者能直接冒充任何人的 `X-Branch-ID`。每個工作在建立時會記住提交者的 `branch_id`，之後查詢/取消/刪除都會檢查擁有權，不是自己的工作一律視為不存在(`404`)，不會洩漏存在與否。
 
 ### `POST /api/0.5/training/submit`
 
@@ -2495,10 +2580,12 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 
 | Method | Path | 說明 |
 |--------|------|------|
-| `GET` | `/training/status/{job_id}` | 工作目前狀態(`queued`/`running`/`completed`/`failed`/`cancelled`)、進度指標、輸出路徑 |
-| `GET` | `/training/list` | 列出所有工作，可用 `status` 篩選 |
-| `POST` | `/training/cancel/{job_id}` | 中止執行中或排隊中的工作(已完成/失敗的無法取消) |
-| `DELETE` | `/training/delete/{job_id}` | 刪除工作紀錄跟它的 log/checkpoint，不可逆。Query `force`(預設 false，強制刪除即使還在執行) |
+| `GET` | `/training/status/{job_id}` | 工作目前狀態(`queued`/`running`/`completed`/`failed`/`cancelled`)、進度指標、輸出路徑。不是自己的工作回 404 |
+| `GET` | `/training/list` | 列出自己的所有工作，可用 `status` 篩選。只查自己名下的工作，不會掃到別人的 |
+| `POST` | `/training/cancel/{job_id}` | 中止自己執行中或排隊中的工作(已完成/失敗的無法取消) |
+| `DELETE` | `/training/delete/{job_id}` | 刪除自己的工作紀錄跟它的 log/checkpoint，不可逆。Query `force`(預設 false，強制刪除即使還在執行) |
+
+訓練完成後，模型會存在 `tmp/training_outputs/{branch_id}/...`(跟 module 07 共用的模型庫 `tmp/models/` 是同一個 NFS 上的獨立目錄，刻意不混在一起——那個模型庫是平台共用、沒有擁有權概念的，訓練產出在這裡預設是私有的，要共用得之後另外做「升級」動作搬過去)，也就是上面 response 裡的 `model_path`。訓練服務自己還有一些目前沒有經過這層 gateway 代理的端點(列出自己訓練產出的模型、直接跑推理)，見 module 16 自己的 README。
 
 ---
 
@@ -2586,7 +2673,7 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 
 - `contract_versions`：支援的 contract 版本列表（如 `[1, 2]`）
 - `temporal_v2`：bool，v2 功能是否真的對這個部署啟用
-- `tkg`：支援的比對模式(`match`)、Allen 關係(`relations`)、排序方式(`sort`)、分頁方式(`pagination`)、時區設定、`reference`（引用解析的狀態列舉）、`unsupported`（規格定義但這個部署沒提供的功能，用了會 400，目前是 `["as_of"]`）
+- `tkg`：支援的比對模式(`match`)、Allen 關係(`relations`)、排序方式(`sort`)、分頁方式(`pagination`)、時區設定、`reference`（引用解析的狀態列舉）、`unsupported`（規格定義但這個部署沒提供的功能，用了會 400，目前是 `[]`）
 - `operations`：操作名稱對應的路由模板
 - `extraction`：目前萃取流程用的模型(`model`)、萃取器/正規化/文法版本、支援的語言(`languages`)、支援的媒體類型
 - `ingest`：目前實際支援的內容類型(`inline_content_types`)/副檔名(`asset_extensions`)/保留天數(`inline_retention_days`)/大小上限(`max_inline_bytes`)
@@ -2646,6 +2733,48 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 
 ---
 
+<a id="health"></a>
+
+## 健康檢查 (Health)
+
+全部**不需要認證**，不在 `/api/0.5` 前綴下的路徑（`/health…`）與帶前綴的路徑（`/api/0.5/health…`）行為相同。存活（liveness）與就緒（readiness）是分開的兩件事：
+
+| 路徑 | 用途 | 會檢查什麼 |
+|---|---|---|
+| `GET /health/live`、`GET /api/0.5/health/live` | 存活：這個行程還活著 | 不做任何 I/O，只要行程在回應就是 200 |
+| `GET /health`、`GET /api/0.5/health` | 同上，另外回報這個 gateway 是從哪個版本 build 的 | 同上 |
+| `GET /health/ready`、`GET /api/0.5/health/ready` | 就緒：現在能不能正常服務 | Keycloak、Redis、Kafka producer |
+
+**Liveness 範例（200）：** `{"version":"0.5","status":"alive"}`。
+
+**`GET /health` 範例（200）：**
+
+```json
+{"version":"0.5","status":"ok","git_sha":"4362fb01623c2a0caac486c38c85b07478908053","git_describe":"v0.5.1","build_time":"2026-12-27T08:00:00Z"}
+```
+
+| 欄位 | 說明 |
+|------|------|
+| `git_sha` | build 時 checkout 的完整 commit |
+| `git_describe` | `git describe --tags --always --dirty`：從 tag 部署時就是 tag 名稱（`v0.5.1`）；`v0.5.1-3-g4362fb01` 表示在 tag 之後第 3 個 commit，結尾 `-dirty` 表示 build 時有未 commit 的修改 |
+| `build_time` | image build 的時間（UTC） |
+
+三個值都是 `build.py` build image 時帶入的；不是經由 `build.py` build 的 image 會回 `"unknown"`。
+
+**Readiness：** 三項檢查平行執行，各自限時約 2 秒，結果快取約 5 秒。全部正常回 `200`，任何一項失敗回 `503`，`checks` 指出是哪一項；回應只有 `ok` / `down`，不會帶錯誤內容、主機名稱或帳密（原因只寫在 gateway 日誌）。
+
+```json
+{"status":"not_ready","checks":{"keycloak":"ok","redis":"ok","kafka":"down"}}
+```
+
+- `keycloak`：能取得 realm 的 `.well-known/openid-configuration`（登入與 token 驗證需要）。
+- `redis`：`PING` 成功（限流、處理進度快取需要）。
+- `kafka`：啟動時 producer 成功啟動，且目前仍連得到 broker（上傳需要）。Kafka 啟動失敗時 gateway 仍會啟動，但 readiness 會回 503。
+
+**`GET /`**：回 `307`，`Location: /docs`（瀏覽器開啟 gateway 網址會進入 Swagger）。它不是健康檢查，探針請用上面的 `/health/live` 與 `/health/ready`。
+
+---
+
 <a id="fields"></a>
 
 ## 回應欄位說明
@@ -2665,17 +2794,37 @@ curl -X POST http://raptor_open_0_5_api.dhtsolution.com:8012/api/0.5/benchmark/r
 | `text` | 四路文字：`contextual`（上下文摘要）、`ocr`（畫面文字）、`asr`（語音轉文字）、`lvlm`（視覺語言模型描述） |
 | `asset_url` | Presigned 下載 URL（24 小時有效） |
 
+<a id="errors"></a>
+
+### 錯誤格式
+
+閘道回的所有錯誤都是同一種格式（RFC 9457 problem document，`Content-Type: application/problem+json`）：
+
+```json
+{"type": "about:blank", "title": "Not Found", "status": 404,
+ "detail": "Not Found", "request_id": "3f2b..."}
+```
+
+- `type`：一般錯誤是 `about:blank`；有固定代碼時是 `urn:raptor:error:<code>`（例如 `content_policy_violation`、`guardrail_unavailable`、`quota_exceeded`、`validation_error`），程式請判斷這個欄位，不要比對 `detail` 文字。
+- `detail`：一句給人看的說明，一定是字串。
+- `request_id`：跟回應 header `X-Request-ID` 相同（請求有帶就沿用）。回報問題時附上它，就能在 gateway log 找到這次請求。
+- 錯誤本身帶的其他欄位放在最外層，例如 `policy_id`、`limit_per_hour`、`reason`；`422` 另有 `errors`（哪個欄位、什麼問題，不含送出的值）。
+- 後端服務的錯誤內容只記在 gateway log，不會回給呼叫者；後端若帶機器代碼（例如 `consent_required`、`model_not_found`）且狀態碼沒有被改寫，代碼會放進 `type`。
+
 ### 常見 HTTP 狀態碼
 
 | 狀態碼 | 說明 |
 |--------|------|
 | `200` | 成功 |
-| `401` | 未認證（Token 無效或已過期） |
+| `401` | 未登入、Token 無效或 session 已結束：請重新登入 |
+| `403` | 已登入，但沒有這個操作的權限（重新登入也沒用） |
 | `404` | 資源不存在 |
 | `422` | 請求參數格式錯誤 |
-| `429` | 請求頻率超限（Rate Limit） |
-| `502` | 下游服務無法連線 |
-| `504` | 下游服務回應逾時 |
+| `429` | 請求頻率超限（Rate Limit），等 `Retry-After` 秒後再試 |
+| `500` | 閘道內部錯誤 |
+| `502` | 後端服務回了錯誤 |
+| `503` | 後端服務暫時無法使用 |
+| `504` | 後端服務回應逾時 |
 
 ### Rate Limits
 

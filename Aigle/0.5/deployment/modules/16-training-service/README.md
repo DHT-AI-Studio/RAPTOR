@@ -1,6 +1,6 @@
 # RAPTOR Training Service
 
-AI Model Training and Fine-tuning Service for Aigle Platform v0.2
+AI Model Training and Fine-tuning Service for the RAPTOR Platform
 
 ## Overview
 
@@ -76,9 +76,12 @@ raptor-training-service/
 │   ├── main.py                       # FastAPI application entry point
 │   ├── api/                          # API endpoints
 │   │   ├── __init__.py
-│   │   └── training_api.py           # Training job management APIs
+│   │   ├── training_api.py           # Training job management APIs
+│   │   └── inference_api.py          # Local inference on a caller's own trained model
 │   ├── core/                         # Core business logic
 │   │   ├── __init__.py
+│   │   ├── internal_auth.py          # X-Internal-Token/X-Branch-ID caller-identity dependency
+│   │   ├── model_paths.py            # tmp/training_outputs/{branch_id}/ root + disk scan for GET /training/outputs
 │   │   ├── gpu_manager.py            # GPU resource scheduling and monitoring
 │   │   ├── training_entrypoint.py    # Standalone training script entry point
 │   │   ├── training_job_manager.py   # Job lifecycle management (Redis-backed)
@@ -120,6 +123,9 @@ raptor-training-service/
 | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | [`src/main.py`](src/main.py)                                                                             | FastAPI application entry point with health checks and API documentation                    |
 | [`src/api/training_api.py`](src/api/training_api.py)                                                     | REST API endpoints for training job submission, status tracking, cancellation, and deletion |
+| [`src/api/inference_api.py`](src/api/inference_api.py)                                                   | Local inference against a caller's own `tmp/training_outputs/{branch_id}/` model |
+| [`src/core/internal_auth.py`](src/core/internal_auth.py)                                                 | `X-Internal-Token`/`X-Branch-ID` caller-identity dependency shared by both API modules |
+| [`src/core/model_paths.py`](src/core/model_paths.py)                                                     | Training output root (`tmp/training_outputs/`) and the disk scan behind `GET /training/outputs` |
 | [`src/core/gpu_manager.py`](src/core/gpu_manager.py)                                                     | GPU resource manager with NVML-based monitoring and intelligent allocation strategies       |
 | [`src/core/training_job_manager.py`](src/core/training_job_manager.py)                                   | Job lifecycle management using Redis for state persistence and async scheduling             |
 | [`src/core/training_worker.py`](src/core/training_worker.py)                                             | Subprocess execution with CUDA isolation for training workloads                             |
@@ -196,17 +202,27 @@ MLFLOW_TRACKING_URI=http://mlflow:5000
 PORT_FASTAPI=8009
 CUDA_VISIBLE_DEVICES=  # Optional, defaults to all available GPUs
 NFS_SERVER=nfs-server-address  # For shared storage volumes
+TRAINING_INTERNAL_TOKEN=a_long_random_shared_secret  # Must match the gateway's GATEWAY_TRAINING_INTERNAL_TOKEN
 ```
 
 ## Training API Usage
 
 ### API Endpoints
 
+Every endpoint below (training and inference alike) requires `X-Internal-Token`
+(must match `TRAINING_INTERNAL_TOKEN`) plus `X-Branch-ID`, since this service has
+no session/JWT verification of its own and trusts the branch identity it's given
+— the gateway (Module 13) is what actually authenticates the end user and sets
+these from the verified caller before forwarding. Jobs and their output are
+scoped per `branch_id`: a job created under one branch is invisible (404) to a
+different `X-Branch-ID`.
+
 | Method     | Endpoint                             | Description                                        |
 | ---------- | ------------------------------------ | -------------------------------------------------- |
 | `POST`   | `/api/v1/training/submit`          | Submit a new training job                          |
 | `GET`    | `/api/v1/training/status/{job_id}` | Get detailed job status and real-time progress     |
-| `GET`    | `/api/v1/training/list`            | List all training jobs (optional filter by status) |
+| `GET`    | `/api/v1/training/list`            | List your own training jobs (optional filter by status) |
+| `GET`    | `/api/v1/training/outputs`         | List your own trained models directly from disk (`tmp/training_outputs/{branch_id}/`) — unlike `/list`, not tied to the Redis job record's `job_ttl` expiry |
 | `POST`   | `/api/v1/training/cancel/{job_id}` | Cancel a running or queued job                     |
 | `DELETE` | `/api/v1/training/delete/{job_id}` | Delete job records and associated files            |
 
@@ -223,7 +239,9 @@ NFS_SERVER=nfs-server-address  # For shared storage volumes
 Separate from the training job API above — runs a fine-tuned model directly
 (typically its own `final_model_path`) in-process, for quick checks without going
 through Module 07/35. A 1-slot model cache: loading a different `model_path` evicts
-whatever was resident.
+whatever was resident. `model_path` must resolve inside the caller's own
+`tmp/training_outputs/{branch_id}/` — the same directory `/training/outputs` above
+lists — or the request is rejected (`403`).
 
 | Method | Endpoint | Description |
 | ------ | -------- | ----------- |
@@ -235,7 +253,7 @@ whatever was resident.
 
 ```json
 {
-  "model_path": "/app/tmp/models/gemma_squad_finetune_ab12",
+  "model_path": "/app/tmp/training_outputs/<branch_id>/gemma_squad_finetune_ab12",
   "inputs": "Prompt text",
   "max_new_tokens": 256,
   "temperature": 0.7
@@ -265,6 +283,13 @@ TRAINING_BASE_URL = "http://your-training-service:8009"
 MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 DATASET_NAME = "yentinglin/TaiwanChat"
 EXPERIMENT_NAME = "qwen2.5-chatbot"
+
+# Every /api/v1/training/* and /api/v1/inference/* call needs these two headers --
+# the service has no session verification of its own and trusts them as-is.
+TRAINING_HEADERS = {
+    "X-Internal-Token": "your-training-internal-token",
+    "X-Branch-ID": "your-branch-id",
+}
 
 # Step 1: Download model from HuggingFace via AIML API
 def download_model():
@@ -359,7 +384,8 @@ def submit_training_job(model_path: str, dataset_path: str):
 
     response = requests.post(
         f"{TRAINING_BASE_URL}/api/v1/training/submit",
-        json=submission
+        json=submission,
+        headers=TRAINING_HEADERS,
     )
     response.raise_for_status()
     result = response.json()
@@ -368,7 +394,7 @@ def submit_training_job(model_path: str, dataset_path: str):
 # Step 4: Monitor training progress
 def monitor_training(job_id: str):
     while True:
-        response = requests.get(f"{TRAINING_BASE_URL}/api/v1/training/status/{job_id}")
+        response = requests.get(f"{TRAINING_BASE_URL}/api/v1/training/status/{job_id}", headers=TRAINING_HEADERS)
         response.raise_for_status()
         status = response.json()
     
@@ -792,7 +818,8 @@ For a custom dataset with instruction/output format:
 ### Real-time Progress Query
 
 ```bash
-curl http://localhost:8009/api/v1/training/status/{job_id}
+curl http://localhost:8009/api/v1/training/status/{job_id} \
+  -H "X-Internal-Token: $TRAINING_INTERNAL_TOKEN" -H "X-Branch-ID: your-branch-id"
 ```
 
 Response includes real-time metrics from MLflow:
@@ -877,7 +904,7 @@ graph TB
 3. **Redis Persistence**: Job state saved to Redis for durability and async processing
 4. **Training Execution**: Training runs in isolated subprocess with CUDA isolation
 5. **Progress Tracking**: MLflow logs metrics and progress in real-time
-6. **Model Saving**: Final model saved after training completion
+6. **Model Saving**: Final model saved under `tmp/training_outputs/{branch_id}/...`, private to the submitting branch until explicitly promoted elsewhere
 
 ### GPU Scheduling Algorithm
 

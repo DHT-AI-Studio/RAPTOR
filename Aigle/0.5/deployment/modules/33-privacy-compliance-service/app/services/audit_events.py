@@ -64,6 +64,8 @@ def erasure_event(
 PrivacyEventType = Literal[
     "gdpr.export", "gdpr.access", "gdpr.rectification", "gdpr.restriction",
     "gdpr.objection", "gdpr.consent", "gdpr.legal_hold",
+    # PRIV-X6: CCPA requests.
+    "ccpa.correction", "ccpa.limit_sensitive", "ccpa.opt_out",
 ]
 
 

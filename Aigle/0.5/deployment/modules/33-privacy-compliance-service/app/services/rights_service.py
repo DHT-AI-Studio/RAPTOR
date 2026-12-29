@@ -65,9 +65,13 @@ class RightsService:
 
     # ── Rectification (Art. 16) ─────────────────────────────────────────────
 
-    async def rectify(self, user_id: str, field: RectifiableField, value: str) -> RectifyResponse:
+    async def rectify(self, user_id: str, field: RectifiableField, value: str,
+                      event_type: PrivacyEventType = "gdpr.rectification") -> RectifyResponse:
+        """event_type: PRIV-X6's CCPA correction records its own ccpa.correction instead."""
         key = RECTIFIABLE_FIELDS[field.value]
         value = value.strip()
+        if not value:  # min_length counts the spaces; never blank a profile field
+            raise RightsError(422, "value must not be empty")
         if field == RectifiableField.EMAIL and not _looks_like_email(value):
             raise RightsError(422, "value is not a valid email address")
         if field == RectifiableField.EMAIL:
@@ -86,9 +90,9 @@ class RightsService:
             if same(stored.get(key) or "") != same(value):
                 raise ConsentStoreError(f"Keycloak did not persist {key}")
         except Exception:
-            await self._audit("gdpr.rectification", user_id, "rectify", False, **audit)
+            await self._audit(event_type, user_id, "rectify", False, **audit)
             raise
-        await self._audit("gdpr.rectification", user_id, "rectify", True, **audit)
+        await self._audit(event_type, user_id, "rectify", True, **audit)
         return RectifyResponse(fields_updated=[f"keycloak.{key}"], propagation_status="complete")
 
     async def _check_email_can_be_verified(self) -> None:

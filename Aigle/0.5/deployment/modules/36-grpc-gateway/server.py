@@ -10,6 +10,7 @@ JobSession are real, backed by shared services copied in from module 13's
 REST app (see the Dockerfile). AnalyzeStream's chunk-forwarding-to-Kafka
 half is real too, but it always ends in UNIMPLEMENTED once the client's
 send side closes -- see media_stream_service.py's module docstring for why.
+Chat is real too (whole-reply, screened both ways, see chat_service.py).
 Every other RPC still returns UNIMPLEMENTED; later feature phases build on
 this same interceptor chain without reworking it.
 """
@@ -27,6 +28,7 @@ from aiokafka import AIOKafkaProducer
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 from grpc_reflection.v1alpha import reflection
 from prometheus_client import start_http_server
+from raptor_tracing import init_grpc_tracing
 from redis.asyncio import Redis
 
 sys.path.insert(0, str(Path(__file__).parent / "generated"))
@@ -55,6 +57,7 @@ from services import asset_service as asset_handlers
 from services import job_service as job_handlers
 from services import media_stream_service as media_stream_handlers
 from services import search_service as search_handlers
+from services.chat_service import ChatService
 from services.media_probe import DurationProbe, make_duration_probe
 
 SERVICE_NAME = "raptor.v1.RaptorService"
@@ -84,8 +87,8 @@ class RaptorServiceServicer(raptor_pb2_grpc.RaptorServiceServicer):
     SubmitJob, GetJob, WatchJob, StreamVideoSegment (asset branch only --
     its video_id branch is UNIMPLEMENTED, see media_stream_service.py) and
     JobSession (subscribe direction only -- cancel/control are intent-only,
-    see job_service.py) are real; every other RPC returns UNIMPLEMENTED in
-    this phase."""
+    see job_service.py) and Chat (whole-reply, see chat_service.py) are real;
+    every other RPC returns UNIMPLEMENTED in this phase."""
 
     def __init__(
         self,
@@ -97,7 +100,9 @@ class RaptorServiceServicer(raptor_pb2_grpc.RaptorServiceServicer):
         duration_probe: DurationProbe | None = None,
         personal_db: PersonalDBService | None = None,
         analyze_stream_enabled: bool | None = None,
+        chat_service: ChatService | None = None,
     ):
+        self._chat_service = chat_service
         self._duration_probe = duration_probe
         self._personal_db = personal_db
         self._video_search_service = video_search_service
@@ -174,7 +179,7 @@ class RaptorServiceServicer(raptor_pb2_grpc.RaptorServiceServicer):
             await agen.aclose()
 
     async def GetAsset(self, request, context):
-        await context.abort(grpc.StatusCode.UNIMPLEMENTED, "GetAsset not implemented in this phase.")
+        return await asset_handlers.get_asset(self._storage_service, self._http_client, request, user_var.get())
 
     async def UploadAsset(self, request_iterator, context):
         return await asset_handlers.upload_asset(
@@ -189,17 +194,8 @@ class RaptorServiceServicer(raptor_pb2_grpc.RaptorServiceServicer):
         )
 
     async def Chat(self, request, context):
-        await context.abort(grpc.StatusCode.UNIMPLEMENTED, "Chat not implemented in this phase.")
-        return
-        yield  # pragma: no cover - keeps this an async generator matching the streaming RPC shape
-
-    async def GetJobStatus(self, request, context):
-        await context.abort(grpc.StatusCode.UNIMPLEMENTED, "GetJobStatus not implemented in this phase.")
-
-    async def StreamVideo(self, request, context):
-        await context.abort(grpc.StatusCode.UNIMPLEMENTED, "StreamVideo not implemented in this phase.")
-        return
-        yield  # pragma: no cover - keeps this an async generator matching the streaming RPC shape
+        async for token in self._stream(self._chat_service.chat(request, user_var.get())):
+            yield token
 
     async def DownloadAsset(self, request, context):
         agen = asset_handlers.download_asset(
@@ -332,6 +328,8 @@ def build_server(
     personal_db: PersonalDBService | None = None,
     guardrail_interceptor: grpc.aio.ServerInterceptor | None = None,
     analyze_stream_enabled: bool | None = None,
+    chat_service: ChatService | None = None,
+    tracing_interceptor: grpc.aio.ServerInterceptor | None = None,
 ) -> grpc.aio.Server:
     """Constructs the grpc.aio server with the full interceptor chain and health service.
 
@@ -366,7 +364,8 @@ def build_server(
     # Staying None means UploadAsset's Kafka publish step no-ops (logged),
     # which is what existing tests that don't care about Kafka rely on.
 
-    interceptors = [
+    interceptors = [tracing_interceptor] if tracing_interceptor is not None else []  # first: its span covers auth too
+    interceptors += [
         AuthenticationInterceptor(),
         IdentityInterceptor(http_client=identity_http_client or http_client, dev_fallback=identity_dev_fallback),
         AuthorizationInterceptor(http_client=authz_http_client or http_client),
@@ -375,6 +374,7 @@ def build_server(
         MetricsInterceptor(),
         StreamLimitInterceptor(redis_client, max_streams_per_user or get_settings().max_streams_per_user),
     ]
+    guardrail_url: str | None = None
     if guardrail_interceptor is None:
         guardrail_url = _screening_guardrail_url(get_settings())
         if guardrail_url:
@@ -384,12 +384,24 @@ def build_server(
     if guardrail_interceptor is not None:
         interceptors.append(guardrail_interceptor)
     interceptors.append(ExceptionMappingInterceptor())
+    if chat_service is None:
+        settings = get_settings()
+        # The reply is screened exactly when the request is (same switch, same URL): take the URL
+        # from whichever interceptor screens the request, including one the caller supplied.
+        screening_url = getattr(guardrail_interceptor, "guardrail_url", "")
+        chat_service = ChatService(
+            http_client,
+            settings.chat_service_url,
+            settings.chat_timeout,
+            screening_url,
+            settings.guardrail_timeout_ms / 1000,
+        )
     server = grpc.aio.server(interceptors=interceptors)
 
     raptor_pb2_grpc.add_RaptorServiceServicer_to_server(
         RaptorServiceServicer(
             video_search_service, storage_service, http_client, redis_client, kafka_producer, duration_probe,
-            personal_db, analyze_stream_enabled,
+            personal_db, analyze_stream_enabled, chat_service,
         ),
         server,
     )
@@ -487,6 +499,7 @@ async def _register_guardrail_coverage(settings, redis_client) -> None:
 async def serve() -> None:
     settings = get_settings()
     logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO))
+    tracing_interceptor = init_grpc_tracing("grpc-gateway")
 
     start_http_server(settings.metrics_port)
     _logger.info("Prometheus metrics listening on :%d/metrics", settings.metrics_port)
@@ -504,6 +517,7 @@ async def serve() -> None:
         redis_client=redis_client,
         kafka_producer=kafka_producer,
         duration_probe=make_duration_probe(settings),
+        tracing_interceptor=tracing_interceptor,
     )
     bind_address = f"0.0.0.0:{settings.grpc_port}"
     if settings.grpc_secure:

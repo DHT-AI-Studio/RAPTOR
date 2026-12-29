@@ -5,8 +5,8 @@
 -- placeholder (id BIGSERIAL, user_id, action, timestamp) that nothing ever
 -- wrote to, so it's replaced rather than altered -- but only while it is
 -- still that empty placeholder: a placeholder holding rows aborts here
--- instead of losing them. Idempotent. Apply manually:
--- `psql -h $POSTGRES_HOST -U $POSTGRES_USER -f 007_gdpr_access_log.sql`
+-- instead of losing them.
+-- Applied on a fresh volume and again on every deploy (postgres-migrate); keep every statement re-runnable.
 
 \connect privacy_compliance
 

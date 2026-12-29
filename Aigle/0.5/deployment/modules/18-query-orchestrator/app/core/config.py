@@ -44,6 +44,10 @@ class Settings(BaseSettings):
         False,
         description="Ollama 'thinking' mode for _call_llm_rerank's LLM re-rank call",
     )
+    inference_num_ctx: int = Field(
+        262144,
+        description="Ollama num_ctx for _call_llm_rerank; same value as every other caller of this model",
+    )
 
     # ── Time windows ─────────────────────────────────────────────────
     timezone: str = Field(
@@ -130,13 +134,6 @@ class Settings(BaseSettings):
         False,
         description="Set True to enable LLM re-rank tier",
     )
-    # ── Guardrail (GB-22) ─────────────────────────────────────────────────────
-    guardrail_url: str = Field(
-        "",
-        validation_alias=AliasChoices("QO_GUARDRAIL_URL", "GUARDRAIL_URL"),
-        description="Module 23 base URL. When set, registers mcp_tool_calls in the "
-                    "GB-22 coverage matrix at startup.",
-    )
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
          # Lazy init for list default value
@@ -169,6 +166,10 @@ class Settings(BaseSettings):
     @property
     def INFERENCE_THINK(self) -> bool:
         return self.inference_think
+
+    @property
+    def INFERENCE_NUM_CTX(self) -> int:
+        return self.inference_num_ctx
 
     @property
     def MODEL_NAME(self) -> str:

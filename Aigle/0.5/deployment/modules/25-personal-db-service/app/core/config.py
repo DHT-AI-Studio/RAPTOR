@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     # the backfill (temporal_backfill.py) do not depend on it: both apply with it off,
     # and the v1 time_start / time_end projections are always written.
     temporal_v2: bool = False
+    # P08 (temporal plan §5.9): the most TemporalFact rows one v2 TKG read takes. Past it the page
+    # covers only what was read, says `complete: false`, and its `cursor` continues the read.
+    tkg_candidate_budget: int = 2000
     # P12 (temporal plan §5.7): durable per-source temporal jobs. Every indexed source -- any
     # medium -- gets one job; it runs the rules + LLM extractor (app/temporal/extract.py) segment
     # by segment, storing each segment's result, so a restart resumes where it stopped.
@@ -78,6 +81,9 @@ class Settings(BaseSettings):
     moderation_flag_consumer_enabled: bool = True
     moderation_flag_topic: str = "moderation.flagged"
     moderation_flag_group_id: str = "personal-db-service-moderation"
+    # GB-6: a flag can arrive before the indexer writes the Chunk/Source it refers to -- distinct from kafka_max_attempts (transient errors, no sleep), this waits for eventual consistency.
+    moderation_flag_wait_attempts: int = 10
+    moderation_flag_wait_interval_seconds: float = 6.0
 
     # Redis (Module 02) — version_id deduplication
     redis_url: str = "redis://raptor-redis:6379"
@@ -121,6 +127,7 @@ class Settings(BaseSettings):
     # the commented-out fallback path in graph_extractor.py's _call_llm().
     inference_url: str = "http://raptor-ai-lifecycle-api:8010"
     inference_think: bool = False  # gemma4-family "thinking" mode for _call_llm_raw's calls via module 07
+    inference_num_ctx: int = 262144  # Ollama num_ctx; keep equal to every other caller of the same model
     # Extraction runs as a background task, not awaited inline by the Kafka
     # consumer loop (see kafka_consumer.py's _run_graph_extraction) -- this
     # bounds how many videos' worth of LLM calls run at once, so a burst of
@@ -138,6 +145,9 @@ class Settings(BaseSettings):
     # would fire a large video's ~85 batches all at once, which is exactly
     # the kind of burst this is trying to avoid, not help with.
     graph_extraction_batch_concurrency: int = 2
+    # A moment batch waits behind guardrail and other jobs on a shared Ollama; 120 s timed out on long videos.
+    graph_extraction_batch_timeout: float = 300.0
+    graph_extraction_batch_retries: int = 1
 
     # GD-1 / VIE01-246: shared secret Module 33 (the GDPR erasure
     # orchestrator) presents as X-Internal-Token on DELETE /internal/gdpr/

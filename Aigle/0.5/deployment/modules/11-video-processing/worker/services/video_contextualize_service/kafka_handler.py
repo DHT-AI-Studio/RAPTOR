@@ -17,12 +17,15 @@ KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
 
 from config import (
     KAFKA_GROUP_ID,
+    KAFKA_MAX_REQUEST_SIZE,
     KAFKA_TOPIC_DLQ,
     KAFKA_TOPIC_REQUEST,
     KAFKA_TOPIC_RESULT,
+    TEMP_FILE_DIR,
 )
 from contextualize import generate_contextual_prefixes
 from message_utils import MessageBuilder
+from raptor_tracing import consume
 
 logger = logging.getLogger(__name__)
 
@@ -39,10 +42,12 @@ class VideoContextualizeKafkaHandler:
             bootstrap_servers=self.bootstrap_servers,
             group_id=KAFKA_GROUP_ID,
             value_deserializer=lambda x: json.loads(x.decode("utf-8")),
+            max_partition_fetch_bytes=KAFKA_MAX_REQUEST_SIZE,
         )
         producer = AIOKafkaProducer(
             bootstrap_servers=self.bootstrap_servers,
             value_serializer=lambda x: json.dumps(x, ensure_ascii=False).encode("utf-8"),
+            max_request_size=KAFKA_MAX_REQUEST_SIZE,
         )
 
         await consumer.start()
@@ -51,7 +56,7 @@ class VideoContextualizeKafkaHandler:
 
         try:
             async for message in consumer:
-                asyncio.create_task(self.process_message(message.value, producer))
+                asyncio.create_task(consume(message, self.process_message(message.value, producer)))
         finally:
             await consumer.stop()
             await producer.stop()
@@ -96,23 +101,43 @@ class VideoContextualizeKafkaHandler:
         parameters = message["payload"].get("parameters", {})
         video_id = parameters.get("video_id", "unknown")
         global_summary = parameters.get("global_summary", "")
-        moments = parameters.get("moments", [])
+        request_id = message["payload"].get("request_id")
+
+        # VIE01: the orchestrator writes the per-moment list to a file rather than
+        # embedding it inline -- a long video's moment list can exceed Kafka's
+        # max_request_size. Left on disk (not deleted here): this consumer's
+        # auto-commit isn't tied to processing success, so a redelivery after a
+        # crash needs the file to still be there -- the video-cleanup cron
+        # (05-kafka-cluster sibling, see video_processing's own docker-compose)
+        # sweeps anything under this directory after 24h either way.
+        moments_path = parameters.get("moments_path")
+        moments: list[dict[str, Any]] = []
+        if moments_path:
+            try:
+                moments = await asyncio.to_thread(self._load_json, moments_path)
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.error("Failed to read moments_path %s: %s", moments_path, exc)
 
         logger.info("Contextualizing video_id=%s with %d moments", video_id, len(moments))
 
         try:
-            enriched_moments = await generate_contextual_prefixes(global_summary, moments)
+            enriched_moments, flagged_moment_texts = await generate_contextual_prefixes(global_summary, moments)
         except (httpx.HTTPError, ValueError, AttributeError) as exc:
             logger.error("Contextualization failed for video_id=%s: %s", video_id, exc)
             enriched_moments = [{**m, "contextual_prefix": ""} for m in moments]
+            flagged_moment_texts = []
+
+        result_moments_path = await asyncio.to_thread(
+            self._write_json, enriched_moments, f"{request_id}_moments.json")
 
         return {
-            "request_id": message["payload"].get("request_id"),
+            "request_id": request_id,
             "action": "video_contextualize",
             "status": "success",
             "parameters": {
                 "video_id": video_id,
-                "moments": enriched_moments,
+                "moments_path": result_moments_path,
+                "moderation_flagged_moment_texts": flagged_moment_texts,  # CM-4 parity: flagged instead of silently discarded
                 # Passthrough: orchestrator forwards these to indexer unchanged
                 "summary_result_path": parameters.get("summary_result_path"),
                 "video_analysis_path": parameters.get("video_analysis_path"),
@@ -123,6 +148,19 @@ class VideoContextualizeKafkaHandler:
                 "filename": parameters.get("filename"),
             },
         }
+
+    @staticmethod
+    def _load_json(path: str) -> Any:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    @staticmethod
+    def _write_json(data: Any, filename: str) -> str:
+        os.makedirs(TEMP_FILE_DIR, exist_ok=True)
+        path = os.path.join(TEMP_FILE_DIR, filename)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        return path
 
     def _validate_message(self, message: dict[str, Any]) -> bool:
         if not all(k in message for k in ("message_id", "target_service", "payload")):

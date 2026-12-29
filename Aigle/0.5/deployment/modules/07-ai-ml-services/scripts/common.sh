@@ -33,7 +33,7 @@ api_get() {  # api_get <path>
 api_post() {  # api_post <path> <json-body>
   local out
   out=$(curl -s -X POST "$API_BASE$1" -H 'Content-Type: application/json' -d "$2")
-  if printf '%s' "$out" | grep -q '"detail"'; then
+  if grep -q '"detail"' <<< "$out"; then
     printf '%s\n' "$out" | pretty >&2
     die "POST $1 failed"
   fi

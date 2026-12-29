@@ -27,3 +27,10 @@ pymupdf>=1.24
 # ── Utilities ──────────────────────────────────────────────────────────────────
 python-dotenv>=1.0
 opencc-python-reimplemented>=0.1.6
+
+# ── Tracing (TRACING_ENABLED); same versions as the other traced modules ───────
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1

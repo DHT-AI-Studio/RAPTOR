@@ -27,6 +27,7 @@ from app.models.consent import (
 from app.services.consent_store import (
     ConsentStore,
     ConsentStoreError,
+    SensitiveLimitActive,
     UserNotFound,
     hash_ip,
 )
@@ -50,6 +51,9 @@ async def _call(coro):
         return await coro
     except UserNotFound:
         raise HTTPException(status_code=404, detail="User not found in Keycloak")
+    except SensitiveLimitActive:
+        raise HTTPException(status_code=409, detail="This purpose is off under your CCPA limit on sensitive "
+                                                    "personal information; lift the limit first")
     except ConsentStoreError as exc:
         logger.error("consent write not persisted: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))

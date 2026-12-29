@@ -211,6 +211,12 @@ class TextInference:
                 raise await model_not_found(self._resolver.registry, TEXT_TASK, entry.name, exc.message) from exc
             raise
 
+    def _with_num_ctx(self, entry: ModelEntry, options: dict[str, Any]) -> dict[str, Any]:
+        num_ctx = self._settings.default_text_num_ctx
+        if num_ctx and entry.name == self._settings.default_models.get("text"):
+            return {**options, "num_ctx": num_ctx}
+        return options
+
     async def _generate(
         self,
         entry: ModelEntry,
@@ -218,6 +224,7 @@ class TextInference:
         user_text: str,
         options: dict[str, Any],
     ) -> tuple[str, dict[str, int] | None]:
+        options = self._with_num_ctx(entry, options)
         if self._guardrail:
             user_text = await self._screen_input(system_prompt, user_text)
         messages = []
@@ -432,7 +439,8 @@ class TextInference:
         # _call() wraps model_not_found registry refresh logic
         response = await self._call(
             entry,
-            self._client.infer_stream(entry.name, entry.version, entry.engine, messages, forward),
+            self._client.infer_stream(entry.name, entry.version, entry.engine, messages,
+                                      self._with_num_ctx(entry, forward)),
         )
 
         # ── Steps 4-6: consume JSONL stream, yield SSE events ──

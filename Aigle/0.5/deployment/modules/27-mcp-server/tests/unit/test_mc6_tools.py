@@ -93,6 +93,29 @@ async def test_tkg_query_sort_or_cursor_asks_for_v2_and_reports_the_page(mock_cl
 
 
 @pytest.mark.asyncio
+async def test_tkg_query_v2_reports_facts_whose_dates_cannot_be_placed(mock_client, mock_ctx, tools):
+    invalid = [{"fact_id": "f9", "reason": "contradictory_dates"}]
+    mock_client.post_json.return_value = {"matched_entities": [], "temporal_facts": [], "version": 2,
+                                          "complete": True, "total": 0, "cursor": None, "invalid_facts": invalid}
+    out = json.loads(await tools["raptor_tkg_query"](query="Android", sort="time", ctx=mock_ctx))
+    assert out["invalid_facts"] == invalid
+    mock_client.post_json.return_value = {**mock_client.post_json.return_value, "invalid_facts": []}
+    out = json.loads(await tools["raptor_tkg_query"](query="Android", sort="time", ctx=mock_ctx))
+    assert "invalid_facts" not in out
+
+
+@pytest.mark.asyncio
+async def test_tkg_query_as_of_asks_for_v2_and_is_returned(mock_client, mock_ctx, tools):
+    mock_client.post_json.return_value = {"matched_entities": [], "temporal_facts": [], "version": 2,
+                                          "complete": True, "total": 0, "cursor": None,
+                                          "as_of": "2026-09-23T00:00:00.000Z"}
+    out = json.loads(await tools["raptor_tkg_query"](query="Android", as_of="2026-09-23", ctx=mock_ctx))
+    body = mock_client.post_json.call_args[0][1]
+    assert (body["version"], body["as_of"]) == (2, "2026-09-23")
+    assert out["as_of"] == "2026-09-23T00:00:00.000Z"
+
+
+@pytest.mark.asyncio
 async def test_tkg_query_without_sort_or_cursor_stays_v1(mock_client, mock_ctx, tools):
     mock_client.post_json.return_value = {"matched_entities": [], "temporal_facts": []}
     out = json.loads(await tools["raptor_tkg_query"](query="Android", ctx=mock_ctx))
@@ -219,9 +242,35 @@ async def test_check_status_normalises_complete(mock_client, mock_ctx, tools):
 
 @pytest.mark.asyncio
 async def test_check_status_not_found(mock_client, mock_ctx, tools):
-    mock_client.get_json.return_value = {"data": {}}
+    mock_client.get_json.side_effect = MCPToolError("Downstream service error (404)", status_code=404)
     with pytest.raises(MCPToolError, match="not found"):
         await tools["raptor_check_status"](correlation_id="nope", ctx=mock_ctx)
+    assert [c[0][0] for c in mock_client.get_json.call_args_list] == [
+        f"/processing/cache/{m}/nope" for m in ("document", "video", "image", "audio")]
+
+
+@pytest.mark.asyncio
+async def test_check_status_without_m_type_probes_single_job_routes(mock_client, mock_ctx, tools):
+    """BF05-23: /processing/cache/all is paginated, so auto-detect never lists it --
+    it tries the bounded single-job route per media type and stops at the first hit."""
+    hit = {"key": "image_orchestrator:c1", "m_type": "image", "value": {"step": "indexing", "branch_id": "b"}}
+    mock_client.get_json.side_effect = [
+        MCPToolError("Downstream service error (404)", status_code=404),
+        MCPToolError("Downstream service error (404)", status_code=404),
+        hit,
+    ]
+    out = json.loads(await tools["raptor_check_status"](correlation_id="c1", ctx=mock_ctx))
+    assert out["status"] == "indexing"
+    assert [c[0][0] for c in mock_client.get_json.call_args_list] == [
+        "/processing/cache/document/c1", "/processing/cache/video/c1", "/processing/cache/image/c1"]
+
+
+@pytest.mark.asyncio
+async def test_check_status_auto_detect_surfaces_a_real_error(mock_client, mock_ctx, tools):
+    mock_client.get_json.side_effect = MCPToolError("Downstream service error (500) after 3 attempts", status_code=500)
+    with pytest.raises(MCPToolError, match="500"):
+        await tools["raptor_check_status"](correlation_id="c1", ctx=mock_ctx)
+    assert mock_client.get_json.call_count == 1
 
 
 # ── raptor_query_orchestrate ──────────────────────────────────────────────────

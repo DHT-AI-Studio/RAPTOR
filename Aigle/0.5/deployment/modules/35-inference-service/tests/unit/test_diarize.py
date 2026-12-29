@@ -113,7 +113,7 @@ def test_transcribe_detects_language_on_arm64_when_none_is_requested(monkeypatch
 
 
 def test_detect_language_reads_whispers_own_language_id_forward_pass():
-    import torch
+    torch = pytest.importorskip("torch", reason="torch is in requirements-voice.txt, not requirements.txt")
 
     backend = object.__new__(PyannoteWhisperX)
 

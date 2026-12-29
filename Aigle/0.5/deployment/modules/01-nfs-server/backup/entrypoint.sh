@@ -22,7 +22,7 @@ env | grep -E '^(NFS_|BACKUP_|AGE_PUBLIC_KEYS=|TZ=)' >> "$CRONTAB" || true
 echo "${NFS_SYNC_CRON:-0 * * * *} /scripts/nfs-sync-live.sh >>/proc/1/fd/1 2>>/proc/1/fd/2" >> "$CRONTAB"
 echo "${NFS_BACKUP_CRON:-0 3 * * *} /scripts/nfs-freeze-archive.sh >>/proc/1/fd/1 2>>/proc/1/fd/2" >> "$CRONTAB"
 
-echo "nfs-backup sidecar starting, crontab:"
-cat "$CRONTAB"
+echo "nfs-backup sidecar starting, crontab (secret values masked):"
+sed -E 's/^([A-Z0-9_]*(TOKEN|PASSWORD|SECRET|KEY)[A-Z0-9_]*=).+/\1***/' "$CRONTAB"
 
 exec crond -f -d 8

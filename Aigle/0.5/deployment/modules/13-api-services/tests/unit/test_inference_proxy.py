@@ -51,7 +51,9 @@ def test_authenticated_proxy_preserves_bytes_and_identity(monkeypatch, method, p
     monkeypatch.setattr(inference.httpx, "AsyncClient", lambda **kw: original(
         transport=httpx.MockTransport(handle), **kw
     ))
-    app.dependency_overrides[get_current_user] = lambda: {"sub": "verified"}
+    # POST models/default needs model-admin (BF05-7 / VIE01-432; see test_model_admin.py).
+    app.dependency_overrides[get_current_user] = lambda: {"sub": "verified",
+                                                          "realm_access": {"roles": ["model-admin"]}}
     try:
         response = TestClient(app).request(
             method, f"/api/0.5/inference/{path}?a=1&a=2", content=b"original body",

@@ -77,7 +77,34 @@
       {
         "id": "f3b1e8a4-6c2d-4a7e-9f0b-1d8c5e3a7b92",
         "name": "guardrail-admin",
-        "description": "Guardrail policy CRUD and system enable/disable, /guardrail/* (Module 13 guardrail.py's _is_guardrail_admin)",
+        "description": "Guardrail policy CRUD and system enable/disable, /guardrail/* (Module 13 guardrail.py's _is_guardrail_admin; re-checked by Module 23 app/core/user_auth.py from X-User-Authorization)",
+        "composite": false,
+        "clientRole": false,
+        "containerId": "5146525b-5146-437a-a1bf-2dce3f7dc0dc",
+        "attributes": {}
+      },
+      {
+        "id": "a976ea8f-b3f8-47f0-b80d-1e905153813b",
+        "name": "a2a-admin",
+        "description": "Register and manage A2A peer agents, /a2a/agents/* writes (Module 13 agent_protocol.py's require_a2a_admin)",
+        "composite": false,
+        "clientRole": false,
+        "containerId": "5146525b-5146-437a-a1bf-2dce3f7dc0dc",
+        "attributes": {}
+      },
+      {
+        "id": "c7b370d8-8f43-4dbb-8c85-4876c59ab1df",
+        "name": "training-admin",
+        "description": "VIE01-430 admin override: act on another branch_id's training job via target_branch_id (Module 13 training.py's _is_training_admin)",
+        "composite": false,
+        "clientRole": false,
+        "containerId": "5146525b-5146-437a-a1bf-2dce3f7dc0dc",
+        "attributes": {}
+      },
+      {
+        "id": "316c3bdc-0689-46da-8796-f5c5871aa0dd",
+        "name": "model-admin",
+        "description": "Set the platform-wide default model and download models/datasets (Module 13 app/api/dependencies.py require_model_admin, BF05-7 / VIE01-432)",
         "composite": false,
         "clientRole": false,
         "containerId": "5146525b-5146-437a-a1bf-2dce3f7dc0dc",
@@ -655,6 +682,12 @@
       "requiredActions": [],
       "realmRoles": [
         "Developer",
+        "guardrail-admin",
+        "a2a-admin",
+        "training-admin",
+        "model-admin",
+        "gdpr-admin",
+        "moderation-admin",
         "default-roles-dhtsolution"
       ],
       "notBefore": 0,
@@ -718,21 +751,6 @@
     }
   ],
   "clientScopeMappings": {
-    "raptor": [
-      {
-        "clientScope": "inference",
-        "roles": [
-          "user_basic",
-          "user_standard"
-        ]
-      },
-      {
-        "clientScope": "finetune",
-        "roles": [
-          "user_standard"
-        ]
-      }
-    ],
     "account": [
       {
         "client": "account-console",
@@ -1006,10 +1024,21 @@
         "basic",
         "email"
       ],
+      "protocolMappers": [
+        {
+          "name": "raptor-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "raptor",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ],
       "optionalClientScopes": [
-        "finetune",
         "address",
-        "inference",
         "phone",
         "organization",
         "offline_access",
@@ -1025,9 +1054,7 @@
             "displayName": "raptor fine-tuning resource",
             "attributes": {},
             "uris": [
-              "/API/finetune/*",
-              "/api/0.4/aiml/*",
-              "/api/0.4/training/*"
+              "/API/finetune/*"
             ],
             "icon_uri": ""
           },
@@ -1037,18 +1064,7 @@
             "displayName": "raptor inference acess resource",
             "attributes": {},
             "uris": [
-              "/api/0.4/search/*",
-              "/api/0.4/asset/*",
-              "/api/0.4/processing/*",
-              "/api/0.4/chat/*",
-              "/api/0.4/document/*",
-              "/API/inference/*",
-              "/api/0.4/sync/*",
-              "/api/0.4/a2a/*",
-              "/api/0.4/memory/*",
-              "/api/0.4/personal-db/*",
-              "/api/0.4/identity/*",
-              "/api/0.4/temporal/*"
+              "/API/inference/*"
             ],
             "icon_uri": ""
           }
@@ -1930,32 +1946,6 @@
           }
         }
       ]
-    },
-    {
-      "id": "dd5329f7-41a8-4c23-b60a-9a3a06b09d9c",
-      "name": "inference",
-      "description": "使用raptor進行推理",
-      "protocol": "openid-connect",
-      "attributes": {
-        "include.in.token.scope": "true",
-        "display.on.consent.screen": "false",
-        "gui.order": "",
-        "consent.screen.text": "",
-        "include.in.openid.provider.metadata": "true"
-      }
-    },
-    {
-      "id": "51d139ff-c4ee-4970-8f70-3aeb7038747b",
-      "name": "finetune",
-      "description": "對raptor微調",
-      "protocol": "openid-connect",
-      "attributes": {
-        "include.in.token.scope": "true",
-        "display.on.consent.screen": "false",
-        "gui.order": "",
-        "consent.screen.text": "",
-        "include.in.openid.provider.metadata": "true"
-      }
     },
     {
       "id": "97c97657-15cc-4018-8ac3-d1a50fcc1af8",

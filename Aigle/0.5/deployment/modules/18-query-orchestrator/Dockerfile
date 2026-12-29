@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
+COPY 18-query-orchestrator/requirements.txt .
 # sentence-transformers pulls in torch with no pin of its own -- PyPI's
 # default wheel bundles a CUDA runtime newer than this deployment's host
 # driver supports, so torch.cuda.is_available() silently comes back False
@@ -25,6 +25,9 @@ RUN pip install --no-cache-dir "torch==2.7.1" --index-url https://download.pytor
 # just this file removed (IndexFlatIP add/search both still pass).
 RUN find /usr/local/lib -name '_swigfaiss_avx512*.so' -delete
 
-COPY app/ ./app/
+COPY 18-query-orchestrator/app/ ./app/
+# Shared tracing helper; outside /app so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

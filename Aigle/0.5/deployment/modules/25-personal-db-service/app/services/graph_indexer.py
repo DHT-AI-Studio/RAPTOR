@@ -18,7 +18,13 @@ from app.models.graph_index import (
 )
 from app.services.arcadedb_client import ArcadeDBClient, db_name_for
 from app.services.indexer import DatabaseNotInitializedError
-from app.services.temporal_normalize import normalize_fact_dates
+from app.services.temporal_normalize import (
+    DateParseError,
+    normalize_fact_dates,
+    parse_bound,
+    with_ongoing_end,
+)
+from app.temporal import reference
 
 logger = logging.getLogger("personal_db.graph_indexer")
 
@@ -172,6 +178,29 @@ async def index_co_occurrence(client: ArcadeDBClient, branch_id: str,
     return _rid(await client.command(db, sql, params={"a": a, "b": b}))
 
 
+def fact_dates(time_start: str | None, time_end: str | None, end_state: str | None, confirmed: str | None,
+               tz: str) -> dict:
+    """Every date property a writer stores: normalize_fact_dates(), and -- always written, so re-indexing
+    never leaves a stale one -- the ongoing end and its confirmation (with_ongoing_end). The confirmation
+    is a range like any date ("2026-06" is a whole month): confirmed_active_at is its start, the bound
+    reasoning uses, and confirmed_active_hi its end, kept so it is stated at the precision it was given."""
+    dates = normalize_fact_dates(time_start, time_end, tz)
+    if end_state != "ongoing":
+        return {**dates, "confirmed_active_at": None, "confirmed_active_hi": None}
+    try:
+        bound = parse_bound(confirmed, tz) if confirmed else None
+    except DateParseError:
+        bound = None                         # unreadable: no confirmed bound, never a guessed one
+    out = with_ongoing_end(dates, bound.lo_ms if bound else None)
+    kept = bound is not None and out["e_state"] == "ongoing" and out["confirmed_active_at"] is not None
+    return {**out, "confirmed_active_hi": bound.hi_ms if kept else None}
+
+
+async def _stored_sentence(client: ArcadeDBClient, db: str, fact_id: str) -> str | None:
+    rows = await client.query(db, "SELECT source_sentence FROM TemporalFact WHERE fact_id = :f", params={"f": fact_id})
+    return rows[0].get("source_sentence") if rows else None
+
+
 async def index_temporal_fact(client: ArcadeDBClient, branch_id: str,
                               req: TemporalFactIndexRequest) -> str:
     db = await _ensure_ready(client, branch_id)
@@ -195,10 +224,15 @@ async def index_temporal_fact(client: ArcadeDBClient, branch_id: str,
     # TMP-3: every write path (LLM extraction, Kafka, HTTP) lands here, so dates are
     # normalised once, for all of them. All date properties are written every time
     # -- including NULLs -- so re-indexing a fact never leaves a stale range behind.
-    for field, val in normalize_fact_dates(req.time_start, req.time_end,
-                                           settings.temporal_default_timezone).items():
+    for field, val in fact_dates(req.time_start, req.time_end, req.end_state, req.confirmed_active_at,
+                                 settings.temporal_default_timezone).items():
         sets.append(f"{field}=:{field}")
         params[field] = val
+    # P16: the keys a reference word finds the fact by, from the sentence as it will be stored
+    sentence = params["source_sentence"] if "source_sentence" in params else await _stored_sentence(client, db, req.fact_id)
+    sets.append("ref_terms=:ref_terms")
+    params["ref_terms"] = reference.fact_keys({"entity": req.entity, "relation": req.relation, "value": req.value,
+                                               "source_sentence": sentence})
     sql = f"UPDATE TemporalFact SET {', '.join(sets)} UPSERT RETURN AFTER @rid WHERE fact_id=:fid"  # nosec B608 -- field is one of normalize_fact_dates()'s fixed, documented output keys, not request-derived
     rid = _rid(await client.command(db, sql, params=params))
 

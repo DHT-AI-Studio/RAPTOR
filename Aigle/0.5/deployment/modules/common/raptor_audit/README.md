@@ -12,7 +12,7 @@ guardrail、GDPR/CCPA、gRPC、audio 這幾個 initiative 共用同一份正規�
 | `timestamp` | ISO-8601（UTC） |
 | `source_module` | 模組編號，例如 `23` |
 | `source_service` | 服務名稱，例如 `guardrail-service` |
-| `event_type` | `guardrail.decision`、`gdpr.erasure`、`grpc.call`、`audio.transcript`；Module 33 的隱私動作：`gdpr.export`、`gdpr.access`、`gdpr.rectification`、`gdpr.restriction`、`gdpr.objection`、`gdpr.consent`、`gdpr.legal_hold` |
+| `event_type` | `guardrail.decision`、`gdpr.erasure`、`grpc.call`、`audio.transcript`；Module 33 的隱私動作：`gdpr.export`、`gdpr.access`、`gdpr.rectification`、`gdpr.restriction`、`gdpr.objection`、`gdpr.consent`、`gdpr.legal_hold`；CCPA：`ccpa.correction`、`ccpa.limit_sensitive`、`ccpa.opt_out` |
 | `actor_id_hash` | user id 的 SHA-256，**不存原始的 Keycloak sub** |
 | `resource_id` | `request_id` 或 `session_id` |
 | `outcome` | `allow`、`block`、`redact`、`erase`、`error` |

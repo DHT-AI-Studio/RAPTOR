@@ -144,7 +144,11 @@ HF_CACHE_PATH=/path/to/host/huggingface/cache  # host 掛載路徑
 DEBUG=false
 ```
 
-> **注意：** OpenSearch 預設啟用 HTTPS（security plugin 開啟），API 使用 `use_ssl=True` + `verify_certs=False` 連線，請勿設定 `plugins.security.disabled: true`。
+> **注意：** OpenSearch 預設啟用 HTTPS（security plugin 開啟），請勿設定 `plugins.security.disabled: true`。
+> API 一律使用 `use_ssl=True`。程式預設會驗證憑證（`OPENSEARCH_VERIFY_CERTS` 預設 `True`）；
+> 內建 cluster 使用 OpenSearch demo 自簽憑證（root CA 只存在於 node container 內），因此 `.env.example`
+> 明確設定 `OPENSEARCH_VERIFY_CERTS=False` 關閉驗證。改用正式 CA 時請設為 `True`，並以 `OPENSEARCH_CA_CERTS`
+> 指向掛載進 container 的 CA 檔。`OPENSEARCH_USER` / `OPENSEARCH_PASSWORD` 為必填，未設定時服務啟動即失敗。
 
 ### 2. 啟動服務
 

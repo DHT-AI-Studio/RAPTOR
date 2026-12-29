@@ -18,7 +18,7 @@ import logging
 import os
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -83,6 +83,15 @@ class InferenceRequest(BaseModel):
         default_factory=dict,
         description="推理選項（max_tokens / temperature / stop / top_p / ...）",
         example={"temperature": 0.7, "max_tokens": 500},
+    )
+    on_output_block: Literal["raise", "flag"] = Field(
+        default="raise",
+        description="後置護欄（output 方向）判定為 block 時的行為。'raise'（預設，與現有行為完全一致）："
+                    "400 PolicyViolationError，剛生成的內容被丟棄。'flag'：保留已生成的內容，"
+                    "在 response 多加一個 result['guardrail_flag'] = {category, direction} 欄位，"
+                    "不 raise，交由呼叫端自行決定如何處理（例如寫一筆 moderation flag 並照常使用這段文字）。"
+                    "只影響 output 方向——input 方向此時還沒有任何生成結果可以保留，一律維持 raise，"
+                    "不開放繞過。舊 caller 不設這個欄位就是完全沒變化。",
     )
 
     model_config = ConfigDict(json_schema_extra={
@@ -248,7 +257,9 @@ def unified_inference(request: InferenceRequest):
         # redact 時把 redacted_content 寫回 result["result"] 原本取文字的位置。
         gout = guardrail_hook.check(guardrail_hook.extract_output_text(result.get("result")), "output", request.task, request_id)
         if guardrail_hook.is_blocked(gout):
-            raise PolicyViolationError(guardrail_hook.blocked_category(gout), "output")
+            if request.on_output_block != "flag":
+                raise PolicyViolationError(guardrail_hook.blocked_category(gout), "output")
+            result["guardrail_flag"] = {"category": guardrail_hook.blocked_category(gout), "direction": "output"}  # on_output_block="flag": keep content instead of discarding
         guardrail_hook.apply_output_redaction(result.get("result"), gout)
 
         result["api_processing_time"] = time.time() - t0

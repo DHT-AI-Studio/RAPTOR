@@ -300,7 +300,8 @@ def test_people_search_is_denied_without_face_detection_consent(fakes, privacy):
     privacy.face_detection = False
     r = client.post(f"/api/{V}/search/people", json={"query": "peter"})
     assert r.status_code == 403
-    assert r.json()["detail"] == {"error": "PERMISSION_DENIED", "message": "face_detection consent not granted"}
+    assert r.json()["type"] == "urn:raptor:error:PERMISSION_DENIED"
+    assert r.json()["detail"] == "face_detection consent not granted"
     assert db.calls == []                                           # Module 25 never asked
 
 
@@ -312,7 +313,7 @@ def test_people_search_is_denied_when_consent_cant_be_read(fakes, privacy, failu
     else:
         privacy.status = 500
     r = client.post(f"/api/{V}/search/people", json={"query": "peter"})
-    assert r.status_code == 503 and r.json()["detail"]["error"] == "CONSENT_CHECK_UNAVAILABLE"
+    assert r.status_code == 503 and r.json()["type"] == "urn:raptor:error:CONSENT_CHECK_UNAVAILABLE"
     assert db.calls == []
 
 
@@ -405,7 +406,8 @@ def test_photo_is_denied_without_face_detection_consent(fakes, privacy):
     privacy.face_detection = False
     r = _upload()
     assert r.status_code == 403
-    assert r.json()["detail"] == {"error": "PERMISSION_DENIED", "message": "face_detection consent not granted"}
+    assert r.json()["type"] == "urn:raptor:error:PERMISSION_DENIED"
+    assert r.json()["detail"] == "face_detection consent not granted"
     assert privacy.calls == [(f"{get_settings().privacy_compliance_url}/consent", FAKE_SUB)]
     # Nothing embedded, stored or recorded -- Module 25 not even asked.
     assert faces.calls == [] and storage.uploads == [] and db.calls == []
@@ -420,5 +422,5 @@ def test_photo_is_denied_when_consent_cant_be_read(fakes, privacy, failure):
     else:
         privacy.status = 500
     r = _upload()
-    assert r.status_code == 503 and r.json()["detail"]["error"] == "CONSENT_CHECK_UNAVAILABLE"
+    assert r.status_code == 503 and r.json()["type"] == "urn:raptor:error:CONSENT_CHECK_UNAVAILABLE"
     assert faces.calls == [] and storage.uploads == [] and db.calls == []

@@ -1,10 +1,10 @@
 # services/audio_recognizer_service/config.py
 
 import os
+import platform
 from pathlib import Path
 
 # Kafka 配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_TOPIC_RECOGNIZER_REQUEST = "audio-recognizer-requests"
 KAFKA_TOPIC_RECOGNIZER_RESULT = "audio-recognizer-results"
 KAFKA_TOPIC_DLQ = "audio-recognizer-dlq"
@@ -21,11 +21,17 @@ KAFKA_CONSUMER_CONFIG = {
 
 # 異步處理
 ASYNC_PROCESSING_CONFIG = {
-    "max_workers": 4,                    # 線程池最大工作線程數
+    "max_workers": 4,
+    # Kafka + sync API pool; arm64 needs a slot per batch member, GPU stays gated by the inference semaphore
+    "shared_pool_workers": max(1, int(os.getenv("WHISPER_HF_BATCH_SIZE", "8"))) if platform.machine() in ("aarch64", "arm64") else 1,
     "max_concurrent_tasks": 8,           # 最大並發任務數
     "task_timeout": 1800,                # 單個任務超時時間（30分鐘）
     "enable_task_monitoring": True,      # 啟用任務監控
     "max_inference_concurrency": int(os.getenv("WHISPER_MAX_INFERENCE_CONCURRENCY", "1")),  # GPU 推理並發數
+    # arm64 HF path: chunks transcribed together in one pipeline call
+    "hf_batch_size": int(os.getenv("WHISPER_HF_BATCH_SIZE", "8")),
+    "hf_batch_wait_s": float(os.getenv("WHISPER_HF_BATCH_WAIT_S", "0.05")),
+    "align_cache_languages": 3,  # wav2vec align models kept on GPU, LRU
 }
 
 # 服務配置

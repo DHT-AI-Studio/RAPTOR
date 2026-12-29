@@ -10,11 +10,17 @@ from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-from fastapi import FastAPI, Response, status
+from fastapi import APIRouter, Depends, FastAPI, Response, status
 from fastapi.responses import RedirectResponse
 from prometheus_fastapi_instrumentator import Instrumentator
+from raptor_tracing import init_tracing
 
+from app.core import openapi_security
 from app.core.config import get_settings
+from app.core.service_auth import ServiceAuthMiddleware
+from app.core.service_auth import describe as describe_service_auth
+from app.core.user_auth import describe as describe_user_auth
+from app.core.user_auth import require_guardrail_admin
 from app.db import connection as db_conn
 from app.db import redis_conn
 from app.db import repo as policy_repo
@@ -79,6 +85,54 @@ def _configure_logging(log_level: str) -> None:
     handler.setFormatter(fmt)
     logging.root.handlers = [handler]
     logging.root.setLevel(getattr(logging, log_level.upper(), logging.INFO))
+    _configure_routine_log_filters(log_level)
+
+
+_ROUTINE_PATHS = frozenset({"/health", "/metrics"})
+
+# Pure transport / runtime libraries: per-connection and heartbeat chatter, never an application
+# event. Pinned to WARNING whatever LOG_LEVEL is, so LOG_LEVEL=DEBUG shows app.* detail only.
+_TRANSPORT_LOGGERS = ("httpcore", "hpack", "aiokafka", "kafka", "asyncio", "urllib3",
+                      "multipart", "python_multipart", "filelock")
+
+
+class _HealthAccessFilter(logging.Filter):
+    """Drop uvicorn access lines for successful `GET /health` (docker healthcheck, every 15s) and
+    `GET /metrics` (Prometheus scrape).
+
+    Other paths and non-200 responses are still logged."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            method, path, status_code = args[1], args[2], args[4]
+            if method == "GET" and str(path).split("?", 1)[0] in _ROUTINE_PATHS and status_code == 200:
+                return False
+        return True
+
+
+class _OllamaTagsFilter(logging.Filter):
+    """Drop httpx's INFO line for a successful `GET .../api/tags` (made by every /health call).
+
+    Failed requests and other URLs are still logged."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return not ("GET " in msg and "/api/tags" in msg and '"HTTP/1.1 200 OK"' in msg)
+
+
+def _configure_routine_log_filters(log_level: str) -> None:
+    """Silence what repeats without anything happening, at every level (DEBUG included): the
+    healthcheck / scrape access lines, the healthcheck's Ollama tags call, and transport chatter.
+    Failures still log. `log_level` is kept for the call signature; the result is the same."""
+    pairs = (("uvicorn.access", _HealthAccessFilter), ("httpx", _OllamaTagsFilter))
+    for logger_name, filter_cls in pairs:
+        target = logging.getLogger(logger_name)
+        for existing in [f for f in target.filters if isinstance(f, filter_cls)]:
+            target.removeFilter(existing)
+        target.addFilter(filter_cls())
+    for logger_name in _TRANSPORT_LOGGERS:
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
 async def _check_model(ollama_url: str, model: str) -> None:
@@ -156,6 +210,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     log = logging.getLogger(__name__)
     if tz_error:
         log.warning(tz_error)
+    # Logged here, not only in ServiceAuthMiddleware.__init__: that runs before any handler exists.
+    log.info(describe_service_auth(settings))
+    log.info(describe_user_auth(settings))
     log.info(
         "23-guardrail-service starting — proxy_model=%s guard_models=%s ollama=%s",
         settings.proxy_model,
@@ -250,11 +307,19 @@ app = FastAPI(
         "| Image Guard | `/infer/Llama-Guard-3-11B-Vision`, `/infer/google-shieldgemma-2` | "
         "Direct GPU inference via `transformers` — image safety classification (multipart image upload) |\n"
     ),
-    version="0.1",
+    version="0.5.1",
     lifespan=lifespan,
+    # Keep what was entered under "Authorize" across reloads (browser-local, see openapi_security).
+    swagger_ui_parameters={"persistAuthorization": True},
 )
+app.description += openapi_security.DOCS_AUTH_HELP
 
 Instrumentator().instrument(app).expose(app)
+init_tracing(app, "guardrail-service")
+
+# CF-3 / GRD-X2: service-to-service auth. A no-op unless SERVICE_AUTH_ENABLED=true;
+# misconfiguration with the flag on fails startup (fail closed).
+app.add_middleware(ServiceAuthMiddleware, settings=get_settings())
 
 app.include_router(proxy_ollama.router)
 # No prefix: the router already declares /v1/chat/completions and /v1/models
@@ -266,14 +331,30 @@ app.include_router(infer_shieldgemma2.router)
 app.include_router(check_guard.router, prefix="/guard")
 app.include_router(check_policy.router, prefix="/policy")
 app.include_router(check_policy_llm.router, prefix="/policy")
-app.include_router(guardrail_policies.router, prefix="/guardrail")
+# CF-3 / GRD-X2 dual identity: admin routers need the service token (middleware above) AND the
+# calling user's token with the guardrail-admin role (X-User-Authorization, app/core/user_auth.py).
+# Always mount admin routers through _include_admin: it also records them in ADMIN_ROUTERS, which
+# the Swagger "Authorize" schema (openapi_security) uses to mark which operations need both tokens.
+ADMIN_ROUTERS: list[tuple[str, APIRouter]] = []
+
+
+def _include_admin(router: APIRouter, prefix: str) -> None:
+    app.include_router(router, prefix=prefix, dependencies=[Depends(require_guardrail_admin)])
+    ADMIN_ROUTERS.append((prefix, router))
+
+
+_include_admin(guardrail_policies.router, "/guardrail")
 app.include_router(guardrail.router, prefix="/guardrail")   # GB-4 /guardrail/check/*, GRD-X1 /guardrail/policy/decide
 app.include_router(coverage.router, prefix="/guardrail")         # legacy /guardrail/coverage
-app.include_router(coverage.router, prefix="/api/0.4/guardrail") 
-app.include_router(system.router, prefix="/guardrail")      # global enable/disable /guardrail/system/*
+app.include_router(coverage.router, prefix="/api/0.5/guardrail")
+_include_admin(system.router, "/guardrail")  # global enable/disable /guardrail/system/*
 app.include_router(debug_policy_check_llm.router, prefix="/debug")  # debug /debug/policy/check/llm/*
 app.include_router(check_v0_2.router, prefix="/api/v0.2")  # policy-aware /api/v0.2/{check,debug/check}/* (same check as /guardrail/policy/decide)
 app.include_router(moderation_flags.router, prefix="/moderation")  # CM-5 /moderation/flags/*
+
+
+# Swagger "Authorize": declare the service token / admin user token so /docs can send them.
+openapi_security.install(app, ADMIN_ROUTERS)
 
 
 @app.get("/", include_in_schema=False)

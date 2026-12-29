@@ -30,6 +30,7 @@ from a2a.utils import get_message_text, new_agent_text_message
 from a2a_helpers import pack_result, unpack_request
 from loguru import logger
 from models import GraphRAGRequest, GraphResult
+from raptor_tracing import instrument_asgi
 
 PORT = 52003
 
@@ -154,6 +155,7 @@ def _summarise(query: str, triples: list[dict]) -> str:
     inference_url = os.environ.get("INFERENCE_URL", "http://raptor-ai-lifecycle-api:8010")
     model = os.environ.get("OLLAMA_MODEL", "gemma4:12b")
     think = os.environ.get("INFERENCE_THINK", "false").lower() == "true"
+    num_ctx = int(os.environ.get("INFERENCE_NUM_CTX", "262144"))
     text = "\n".join(
         f"  {t['subject']} --[{t['predicate']}]--> {t['object']}"
         for t in triples[:20]
@@ -169,6 +171,7 @@ def _summarise(query: str, triples: list[dict]) -> str:
                         f"Summarise these graph relationships relevant to '{query}':\n{text}\n"
                         "3-5 sentences, highlight the most important connections."}],
                     "temperature": 0.0,
+                    "num_ctx": num_ctx,
                     "think": think,
                 },
             )
@@ -215,7 +218,7 @@ class GraphRAGExecutor(AgentExecutor):
 agent_card = AgentCard(
     name="graphrag_agent",
     description="Graph RAG via Module 25 (ArcadeDB, per-user isolated). Entity relationships and structural context.",
-    version="0.5.0",
+    version="0.5.1",
     url=f"http://raptor-graphrag-agent:{PORT}",
     defaultInputModes=["text"],
     defaultOutputModes=["text"],
@@ -233,4 +236,4 @@ if __name__ == "__main__":
     handler = DefaultRequestHandler(agent_executor=GraphRAGExecutor(), task_store=InMemoryTaskStore())
     app = A2AStarletteApplication(agent_card, handler)
     logger.info("GraphRAGAgent starting on port {}", PORT)
-    uvicorn.run(app.build(), host="0.0.0.0", port=PORT)
+    uvicorn.run(instrument_asgi(app.build(), "graphrag-agent"), host="0.0.0.0", port=PORT)

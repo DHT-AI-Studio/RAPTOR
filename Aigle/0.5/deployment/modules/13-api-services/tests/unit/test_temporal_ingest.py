@@ -115,7 +115,7 @@ def test_a_retry_with_the_same_key_is_replayed_and_a_different_body_refused(env)
     first = client.post(PATH, json=TEXT).json()
     assert client.post(PATH, json=TEXT).json() == first and len(storage.uploads) == 1 and len(sent) == 1
     r = client.post(PATH, json={**TEXT, "content": "something else"})
-    assert r.status_code == 409 and r.json()["detail"]["error"] == "IDEMPOTENCY_KEY_REUSED"
+    assert r.status_code == 409 and r.json()["type"] == "urn:raptor:error:" + "IDEMPOTENCY_KEY_REUSED"
 
 
 @pytest.mark.parametrize("body, code, error", [
@@ -129,7 +129,7 @@ def test_a_retry_with_the_same_key_is_replayed_and_a_different_body_refused(env)
 def test_refusals(env, body, code, error):
     storage, _, _, sent = env
     r = client.post(PATH, json=body)
-    assert r.status_code == code and r.json()["detail"]["error"] == error
+    assert r.status_code == code and r.json()["type"] == "urn:raptor:error:" + error
     assert storage.uploads == [] and sent == []                       # nothing stored, nothing processed
 
 
@@ -141,7 +141,7 @@ def test_identical_text_returns_its_source_or_says_it_expired(env):
     assert body["duplicate"] and body["expires_at"] == "2030-01-01T00:00:00Z" and sent == []
     pdb.expiry_reply = {"expires_at": 1000, "expired": True}
     r = client.post(PATH, json={**TEXT, "idempotency_key": "k2"})
-    assert r.status_code == 409 and r.json()["detail"]["error"] == "SOURCE_EXPIRED"
+    assert r.status_code == 409 and r.json()["type"] == "urn:raptor:error:" + "SOURCE_EXPIRED"
 
 
 def test_an_uploaded_asset_is_sent_for_analysis_if_it_needs_it(env):
@@ -253,4 +253,4 @@ def test_a_retried_ingest_and_query_waits_and_answers_again(env, asks):
 ])
 def test_operation_refusals(env, asks, body, reason):
     r = client.post(PATH, json=body)
-    assert r.status_code == 400 and reason in r.json()["detail"]["reason"] and asks == []
+    assert r.status_code == 400 and reason in r.json()["reason"] and asks == []

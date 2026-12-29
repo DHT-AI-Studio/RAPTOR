@@ -22,6 +22,7 @@ from conftest import authz_http_client, identity_http_client, make_token
 from interceptors.guardrail import GuardrailInterceptor, _extract_user_text
 from raptor.v1 import raptor_pb2, raptor_pb2_grpc
 from server import _register_guardrail_coverage, _screening_guardrail_url, build_server
+from services.chat_service import ChatService
 
 GUARD_URL = "http://guard.test:8026"
 SERVICE = "/raptor.v1.RaptorService/"
@@ -78,6 +79,12 @@ class _FakeVideoSearch:
         return VideoSearchResult(query=person_name, videos=[])
 
 
+def _chat_service_replying(text: str = "hi") -> ChatService:
+    """A ChatService whose module 15 is a mocked transport answering `text` (no output screening)."""
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"response": text})))
+    return ChatService(client, "http://chat.test:8021", 120.0)
+
+
 class _Server:
     def __init__(self, guard: _FakeGuard, timeout_s: float = 2.0):
         self.personal_db = _FakePersonalDB()
@@ -88,6 +95,7 @@ class _Server:
             identity_http_client=identity_http_client(),
             authz_http_client=authz_http_client(),
             guardrail_interceptor=guard.interceptor(timeout_s),
+            chat_service=_chat_service_replying(),
         )
 
     async def __aenter__(self):
@@ -127,14 +135,11 @@ async def test_chat_jailbreak_is_permission_denied_and_decide_gets_the_message()
 
 @pytest.mark.asyncio
 async def test_chat_safe_message_reaches_the_handler():
-    """Chat itself is still UNIMPLEMENTED: getting that, not PERMISSION_DENIED, is the proof the
-    call went through to the handler."""
+    """The call went through to the handler: Chat answers (the mocked module 15 says "hi")."""
     guard = _FakeGuard()
     async with _Server(guard) as stub:
-        with pytest.raises(grpc.aio.AioRpcError) as err:
-            async for _ in stub.Chat(raptor_pb2.ChatRequest(message="What is in my videos?"), metadata=AUTH):
-                pass
-    assert err.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        tokens = [t async for t in stub.Chat(raptor_pb2.ChatRequest(message="What is in my videos?"), metadata=AUTH)]
+    assert [t.token for t in tokens] == ["hi"]
     assert len(guard.bodies) == 1
 
 

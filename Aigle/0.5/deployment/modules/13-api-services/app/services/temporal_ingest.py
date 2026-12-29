@@ -209,7 +209,8 @@ async def ask(agent_url: str, question: str, user_id: str, authorization: str | 
         return resp.json()
     except httpx.HTTPError as exc:
         _logger.error("ask failed: %s", exc)
-        raise ingest_error(502, "ANSWER_UNAVAILABLE", reason=str(exc)) from exc
+        # The exception text (internal host, port, URL) is only logged (VIE01-442).
+        raise ingest_error(502, "ANSWER_UNAVAILABLE", message="The answering service failed") from exc
 
 
 def answered(result: dict[str, Any]) -> dict[str, Any]:

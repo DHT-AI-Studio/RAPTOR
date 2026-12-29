@@ -112,10 +112,15 @@ services:
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: BROKER:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
+      # VIE01: defense-in-depth alongside module 11's file-based moment-list passing --
+      # raised past the 1MB default so a message that's still larger than expected for
+      # some other reason gets a real chance to send instead of a guaranteed reject.
+      KAFKA_MESSAGE_MAX_BYTES: ${KAFKA_MESSAGE_MAX_BYTES:-10485760}
+      KAFKA_REPLICA_FETCH_MAX_BYTES: ${KAFKA_REPLICA_FETCH_MAX_BYTES:-10485760}
       KAFKA_LOG4J_OPTS: "-Dlog4j.configuration=file:/etc/kafka/custom-log4j.properties"
       CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
     ports:
-      - "${PORT_KAFKA_BROKER1:-19092}:19092"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_KAFKA_BROKER1:-19092}:19092"
     volumes:
       - kafka-broker1-data:/var/lib/kafka/data
       - ./config/log4j.properties:/etc/kafka/custom-log4j.properties:ro
@@ -150,10 +155,15 @@ services:
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: BROKER:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
+      # VIE01: defense-in-depth alongside module 11's file-based moment-list passing --
+      # raised past the 1MB default so a message that's still larger than expected for
+      # some other reason gets a real chance to send instead of a guaranteed reject.
+      KAFKA_MESSAGE_MAX_BYTES: ${KAFKA_MESSAGE_MAX_BYTES:-10485760}
+      KAFKA_REPLICA_FETCH_MAX_BYTES: ${KAFKA_REPLICA_FETCH_MAX_BYTES:-10485760}
       KAFKA_LOG4J_OPTS: "-Dlog4j.configuration=file:/etc/kafka/custom-log4j.properties"
       CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
     ports:
-      - "${PORT_KAFKA_BROKER2:-19093}:19093"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_KAFKA_BROKER2:-19093}:19093"
     volumes:
       - kafka-broker2-data:/var/lib/kafka/data
       - ./config/log4j.properties:/etc/kafka/custom-log4j.properties:ro
@@ -188,10 +198,15 @@ services:
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: BROKER:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
+      # VIE01: defense-in-depth alongside module 11's file-based moment-list passing --
+      # raised past the 1MB default so a message that's still larger than expected for
+      # some other reason gets a real chance to send instead of a guaranteed reject.
+      KAFKA_MESSAGE_MAX_BYTES: ${KAFKA_MESSAGE_MAX_BYTES:-10485760}
+      KAFKA_REPLICA_FETCH_MAX_BYTES: ${KAFKA_REPLICA_FETCH_MAX_BYTES:-10485760}
       KAFKA_LOG4J_OPTS: "-Dlog4j.configuration=file:/etc/kafka/custom-log4j.properties"
       CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
     ports:
-      - "${PORT_KAFKA_BROKER3:-19094}:19094"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_KAFKA_BROKER3:-19094}:19094"
     volumes:
       - kafka-broker3-data:/var/lib/kafka/data
       - ./config/log4j.properties:/etc/kafka/custom-log4j.properties:ro

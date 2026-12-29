@@ -189,6 +189,7 @@ class Module07Client:
             "stream": True,
             "max_tokens": options.get("max_tokens"),
             "temperature": options.get("temperature"),
+            "num_ctx": options.get("num_ctx"),
         }
         # strip None values — upstream rejects unknown nulls
         payload = {k: v for k, v in payload.items() if v is not None}

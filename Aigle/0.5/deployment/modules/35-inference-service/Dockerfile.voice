@@ -15,7 +15,7 @@ ARG TARGETARCH
 ARG CLONE_BACKENDS_BUILD=xtts-v2
 
 WORKDIR /app
-COPY requirements*.txt ./
+COPY 35-inference-service/requirements*.txt ./
 # requirements-voice.txt pins torch/torchaudio==2.7.1 to "preserve module 08's SM_120-enabled
 # CUDA wheels" against pyannote.audio/whisperx's own transitive version constraints -- but
 # that hardcoded pin only matches what 08 installs on amd64. On arm64, 08 installs a
@@ -85,7 +85,7 @@ RUN set -eux; \
       ;; \
     esac
 
-COPY scripts/prefetch_voice.py /app/scripts/prefetch_voice.py
+COPY 35-inference-service/scripts/prefetch_voice.py /app/scripts/prefetch_voice.py
 ENV TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
 # Empty (default): download at build time, via the hf_token secret below.
 # Set (an offline NAS bundle path, mounted onto /opt/voice-models at runtime
@@ -113,7 +113,11 @@ RUN set -eux; \
     esac; \
     [ "$ok" = "1" ] || (echo "voice model bundle missing/incomplete at /opt/voice-models -- VOICE_BUNDLE_DIR='$VOICE_BUNDLE_DIR' CLONE_BACKENDS_BUILD='$CLONE_BACKENDS_BUILD'" >&2 && exit 1)
 ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VOICE_ENABLED=true VOICE_MODEL_DIR=/opt/voice-models
-COPY app/ ./app/
+COPY 35-inference-service/app/ ./app/
+# Shared tracing helper; outside the app dir so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+# the media-worker base sets PYTHONPATH=/app; keep it
+ENV PYTHONPATH=/app:/opt/raptor-common
 EXPOSE 8035
 # One worker: all GPU voice tasks share the same semaphore.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8035", "--workers", "1"]

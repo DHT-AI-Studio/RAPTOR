@@ -19,6 +19,7 @@ from config import (
 )
 from dotenv import load_dotenv
 from message_utils import MessageBuilder
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -77,7 +78,7 @@ class AudioClassifierKafkaHandler:
         
         try:
             async for message in consumer:
-                asyncio.create_task(self.process_message_async(message.value, producer))
+                asyncio.create_task(consume(message, self.process_message_async(message.value, producer)))
         finally:
             await consumer.stop()
             await producer.stop()

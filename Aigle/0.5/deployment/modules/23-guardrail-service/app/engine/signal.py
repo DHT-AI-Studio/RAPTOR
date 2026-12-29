@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 from fastapi import HTTPException
 
+from app.core.config import get_settings
 from app.core.log_safe import describe
 from app.engine.models import LLMSignal
 
@@ -61,8 +62,10 @@ async def extract_signal(
       - system: signal_extractor.txt (domain-agnostic labeling instructions)
       - user:   [SIGNAL EXTRACTION] + content
     """
+    settings = get_settings()
     payload = {
         "model":   model,
+        "keep_alive": settings.ollama_keep_alive,   # same as every other guard-model call (ollama_client.call)
         "messages": [
             {"role": "system", "content": _SIGNAL_PROMPT},
             {"role": "user",   "content": (
@@ -72,7 +75,7 @@ async def extract_signal(
             )},
         ],
         "stream":  False,
-        "options": {"temperature": 0.0},
+        "options": {"temperature": 0.0, "num_ctx": settings.guard_num_ctx},
     }
     _logger.info("signal(%s) ← content %s", model, describe(content))
 

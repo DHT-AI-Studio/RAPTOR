@@ -11,10 +11,15 @@ class Settings(BaseSettings):
     OPENSEARCH_HOST: str = "localhost"
     OPENSEARCH_PORT: int = 9200
     OPENSEARCH_INDEX: str = "hybrid_index"
-    OPENSEARCH_USER: str = "admin"
-    OPENSEARCH_PASSWORD: str = "admin"
+    # BF05-15: credentials are required (no admin/admin fallback); startup fails when missing.
+    OPENSEARCH_USER: str
+    OPENSEARCH_PASSWORD: str
     OPENSEARCH_DASHBOARDS_HOST: str = "localhost"
-    OPENSEARCH_VERIFY_CERTS: bool = False
+    # Certificate checks are on unless a deployment opts out explicitly (the bundled cluster
+    # uses OpenSearch's demo self-signed certs, so .env.example sets False on purpose).
+    OPENSEARCH_VERIFY_CERTS: bool = True
+    # CA bundle to verify the cluster with, e.g. a mounted root-ca.pem; None = system CAs.
+    OPENSEARCH_CA_CERTS: str | None = None
 
     # rrf-fusion Settings
     RRF_K_FACTOR: int = 60

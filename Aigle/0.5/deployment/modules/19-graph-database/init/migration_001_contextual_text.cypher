@@ -4,8 +4,10 @@
 //   Text Contextual RAG 加入後，Moment 多了 contextual_text 屬性。
 //   既有 moment_fulltext index 沒包含此欄位 — 需要 drop + recreate。
 //
-// Run on existing Neo4j 5.20 deployment:
-//   cypher-shell -u neo4j -p raptor0.3 -f migration_001_contextual_text.cypher
+// Run on existing Neo4j 5.20 deployment. Load the credentials from the root .env first,
+// otherwise $NEO4J_USER / $NEO4J_PASSWORD expand to empty and you only get an auth error:
+//   set -a; . deployment/modules/.env; set +a
+//   cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" -f migration_001_contextual_text.cypher
 //
 // Idempotent — 若 index 已含 contextual_text 會 error，可忽略。
 

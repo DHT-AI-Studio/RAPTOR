@@ -1,58 +1,51 @@
 # Raptor Demo Frontend
 
-React + Vite 前端，提供 Raptor 影片搜尋系統的操作介面。
+React + Vite frontend for the Raptor video search system, styled after
+OpenWebUI/ChatGPT/Claude.ai (sidebar nav + thread history, popover-based
+progressive disclosure instead of permanently-visible advanced settings).
 
-## 功能頁面
+## Screens
 
-| 頁面 | 說明 |
+| Screen | Description |
 |---|---|
-| File Upload | 上傳影片／音訊／文件，後台自動觸發 AI 處理流程 |
-| Video Search | 自然語言影片搜尋（BM25 + Vector + GraphRAG + TKG，Cross-Encoder 精排） |
-| Upload History | 瀏覽上傳紀錄，支援播放、下載、封存、刪除 |
-| Privacy | GDPR 同意管理（`PrivacyPanel.jsx`）：一般用途（memory/analytics/benchmark）跟生物特徵用途（voice_recording/face_detection/voice_clone）的同意開關；撤回有刪除連帶效應的用途前會先跳確認 |
-| Search *(隱藏)* | 段落級 Hybrid Search（目前 demo 模式下隱藏） |
-| Chat *(隱藏)* | RAG 問答（目前 demo 模式下隱藏） |
+| Chat | RAG question answering over the knowledge base, with per-source citations (thumbnail, time range, score, expandable OCR/ASR/LVLM detail) and multi-thread history in the sidebar |
+| File Upload | Upload video/audio/document files; triggers the backend AI processing pipeline |
+| Video Search | Natural-language video search (BM25 + Vector + GraphRAG + TKG, cross-encoder reranked), with per-segment results (thumbnail, time range, score, jump-to-moment playback) |
+| Upload History | Browse upload history; play, download, archive, delete; per-file identity grouping (bind/unbind detected faces) |
+| Privacy | GDPR consent management: general-purpose (memory/analytics/benchmark) and biometric (voice_recording/face_detection/voice_clone) consent toggles, with a confirmation step before withdrawing a consent that has deletion side effects |
 
-> Search 與 Chat 頁面已用 JS 註解暫時隱藏（`Layout.jsx`），需要時取消註解即可還原。
+## Quick start
 
----
-
-## 快速啟動
-
-### Docker（推薦）
+### Docker (recommended)
 
 ```bash
 cp .env.example .env
-# 編輯 .env，設定 API_TARGET 與 DEMO_PORT
+# edit .env: set API_TARGET and DEMO_PORT
 docker compose up -d --build
 ```
 
-服務啟動後在瀏覽器開啟 `http://<host>:<DEMO_PORT>`。
+Open `http://<host>:<DEMO_PORT>` once the container is up.
 
-### 本機開發
+### Local dev
 
 ```bash
 npm install
 cp .env.example .env
-# 設定 VITE_API_TARGET
+# set VITE_API_TARGET
 npm run dev
 ```
 
----
+## Environment variables
 
-## 環境變數
-
-| 變數 | 說明 | 預設值 |
+| Variable | Description | Default |
 |---|---|---|
-| `API_TARGET` | Raptor Gateway 位址（Docker nginx proxy 用） | `http://192.168.157.165:8012` |
-| `DEMO_PORT` | 前端對外 port | `3000` |
-| `TRANSCODE_GPU_ENABLE` | transcode sidecar 是否嘗試 GPU 編碼（沒有 GPU/NVENC 會自動退回 CPU） | `true` |
-| `VITE_API_TARGET` | Vite dev server proxy 目標（**本機開發專用**，Docker 部署不需要） | 同 `API_TARGET` |
-| `VITE_FALLBACK_API_VERSION` | API 版本正常從 gateway `/health` 動態偵測；只有 `/health` 連不到時才用這個當 fallback。留空時連不到會直接噴錯，不會悄悄猜版本號 | 空 |
+| `API_TARGET` | Raptor Gateway address (used by the Docker nginx proxy) | — |
+| `DEMO_PORT` | Frontend's external port | `3000` |
+| `TRANSCODE_GPU_ENABLE` | Whether the transcode sidecar attempts GPU encoding (falls back to CPU automatically when no GPU/NVENC is available) | `true` |
+| `VITE_API_TARGET` | Vite dev server proxy target (local dev only; not needed for Docker) | same as `API_TARGET` |
+| `VITE_FALLBACK_API_VERSION` | The API version is normally auto-detected from the gateway's `/health`; this is only a fallback for when `/health` is unreachable. Left empty, an unreachable `/health` fails loudly instead of silently guessing a version | empty |
 
----
-
-## 架構
+## Architecture
 
 ```
 nginx (port 80)
@@ -61,26 +54,27 @@ nginx (port 80)
  └── /transcode/* → proxy → transcode sidecar (H.265 → H.264)
 ```
 
-### Transcode Sidecar
+### Transcode sidecar
 
-`transcode/` 目錄是一個獨立的 Python FastAPI 服務，負責將瀏覽器不支援的 H.265 影片即時轉碼為 H.264 串流。由 `docker-compose.yml` 一起啟動，nginx 自動 proxy。
+`transcode/` is a standalone Python FastAPI service that transcodes
+browser-incompatible H.265 video to H.264 in real time. Started alongside
+the frontend by `docker-compose.yml`; nginx proxies to it automatically.
 
----
+## Key files
 
-## 主要元件
-
-| 檔案 | 說明 |
+| File | Description |
 |---|---|
-| `src/components/VideoPlayer.jsx` | 通用影片播放器，支援 mp4/H.264、TS（mpegts.js）、H.265 自動轉碼 |
-| `src/components/GraphView.jsx` | @antv/g6 v5 知識圖譜視覺化（拖曳、縮放、節點詳情） |
-| `src/components/VideoSearchPanel.jsx` | Video Search 頁面 |
-| `src/components/HistoryPanel.jsx` | Upload History 頁面 |
-| `src/api/client.js` | 所有 API 呼叫集中管理 |
+| `src/components/VideoPlayer.jsx` | Shared video player: mp4/H.264, TS (mpegts.js), automatic H.265 transcode fallback, reports real aspect ratio via `onAspectRatio` |
+| `src/components/Sidebar.jsx` | Persistent nav (screens + theme toggle + account) and chat thread history list |
+| `src/components/ChatScreen.jsx` | Chat screen: multi-thread conversation, markdown rendering, per-source citation cards |
+| `src/components/VideoIdentityDetail.jsx` | Shared identity-grouping panel (bind/unbind detected faces to a person), used by Upload History's file detail |
+| `src/screens/VideoSearchScreen.jsx` | Video Search screen |
+| `src/screens/HistoryScreen.jsx` | Upload History screen |
+| `src/api/client.js` | All backend API calls, centralized |
+| `DESIGN.md` / `PRODUCT.md` | Design system and product context (maintained via the `impeccable` skill) |
 
----
+## Notes
 
-## 注意事項
-
-- 登入驗證使用 Keycloak，token 由 `AuthContext` 管理。
-- Presigned URL 每次播放前都會重新取得，不快取，避免過期失效。
-- 切換 tab 不會 unmount 元件（使用 CSS `hidden`），狀態會保留。
+- Login uses Keycloak; the token is managed by `AuthContext`.
+- A presigned playback URL is re-fetched before every play rather than cached, so it can't go stale mid-session.
+- Chat thread history persists in `localStorage` (`src/store/threads.js`), not on the backend.

@@ -1,0 +1,75 @@
+# gitleaks configuration, picked up automatically by CI's `gitleaks detect --source . --no-git`.
+#
+# BF05-15: gitleaks' built-in rules have entropy thresholds, so short, weak or shared
+# passwords used as code defaults (dht888888, raptor0.3, admin) were never flagged. These
+# rules add repo-specific checks on top of the defaults:
+#   1. known leaked / shared passwords anywhere in the tree;
+#   2. a secret-named Python setting with a non-empty literal default;
+#   3. a docker compose `${...PASSWORD...:-fallback}` that ships a default secret;
+#   4. a secret-named key in an .env.example with a literal value instead of a placeholder.
+# A secret must be a required setting (no default) or a `<your_...>` placeholder in an
+# .env.example; `build.py --init-env` fills placeholders with random values.
+
+title = "Raptor gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "raptor-known-leaked-password"
+description = "A password known to have been shared or leaked; it must be rotated, not committed"
+regex = '''(?i)\bdht888888\b'''
+keywords = ["dht888888"]
+
+[[rules]]
+id = "raptor-old-neo4j-password"
+description = "The old shared Neo4j password used as a credential (raptor0.3 is also a Docker network name, so only password contexts match)"
+regex = '''(?i)(?:password|passwd|neo4j_auth|\s-p)\b[^\n]{0,40}?\braptor0\.3\b'''
+keywords = ["raptor0.3"]
+
+[[rules]]
+id = "raptor-python-secret-default"
+description = "Secret-named Python setting with a hardcoded default; make it required instead"
+# `name: type = "value"`, `NAME = "value"`, `os.getenv("NAME", "value")` or
+# `os.environ.get("NAME", "value")` where the name ends
+# in password/passwd/secret/secret_key/api_key/access_key. Empty strings and <placeholders>
+# don't match.
+regex = '''(?i)(?:\b\w*(?:password|passwd|secret|secret_key|api_key|access_key)\b\s*(?::\s*[\w\[\]| .]+)?=\s*|(?:getenv|environ\.get)\(\s*["']\w*(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|API_KEY|ACCESS_KEY)["']\s*,\s*)["']([^"'<>\s${}][^"']*)["']'''
+secretGroup = 1
+path = '''\.py$'''
+keywords = ["password", "passwd", "secret", "api_key", "access_key"]
+
+  [rules.allowlist]
+  # Test fixtures and test-only stand-ins are expected to carry dummy values.
+  paths = ['''(^|/)tests?/''', '''(^|/)test_[^/]*\.py$''', '''(^|/)conftest\.py$''']
+  # OpenAI-compatible clients pointed at a local Ollama need *some* api_key string.
+  regexes = ['''^not-needed$''']
+
+[[rules]]
+id = "raptor-compose-secret-fallback"
+description = "docker compose variable for a secret has a default value; use ${VAR:?message} instead"
+# *_TOKEN only at the end of the name, so ${SUMMARY_MAX_TOKENS:-4000}-style limits don't match.
+# Case-insensitive, and `${VAR-default}` (no colon) counts too. An empty fallback (`${VAR:-}`)
+# is allowed on purpose: an empty value can't leak a secret, and it's how optional secrets
+# (SMTP, backup SSH/WebDAV, HF_TOKEN, GD_INTERNAL_TOKEN) are passed through -- the service
+# itself decides whether the value is required.
+regex = '''(?i)\$\{(?:\w*(?:PASSWORD|PASSWD|SECRET)\w*|\w*_TOKEN):?-([^}]+)\}'''
+secretGroup = 1
+path = '''(^|/)docker-compose[^/]*\.ya?ml$'''
+keywords = ["password", "passwd", "secret", "token"]
+
+[[rules]]
+id = "raptor-env-example-secret"
+description = "Secret-named key in an .env.example with a literal value; use a <your_...> placeholder"
+# The copy-to-.env flow would otherwise ship the example value as the real secret, and it
+# would also satisfy compose's ${VAR:?} guard. The name must END in the secret word, so
+# *_TOKENS limits and *_TOKEN_TTL_SECONDS don't match. Empty values, <placeholders> and
+# ${VAR} references don't match; build.py --init-env fills the placeholders.
+regex = '''(?im)^[ \t]*(?:export[ \t]+)?\w*(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|API_KEY|ACCESS_KEY|_TOKEN)[ \t]*=[ \t]*["']?([^\s#<$"'][^\s#"']*)'''
+secretGroup = 1
+path = '''(^|/)\.env\.example$'''
+keywords = ["password", "passwd", "secret", "api_key", "access_key", "token"]
+
+  [rules.allowlist]
+  # Booleans such as *_VERIFY_SECRET=false are switches, not secrets.
+  regexes = ['''(?i)^(true|false)$''']

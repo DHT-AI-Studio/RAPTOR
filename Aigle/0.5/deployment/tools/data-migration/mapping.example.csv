@@ -1,0 +1,4 @@
+# v0.4 Keycloak sub -> v0.5 Keycloak sub, one row per user, approved before the run.
+# A v0.4 user with data and no row here is reported as unresolved and not migrated.
+source_user_id,target_user_id
+00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-0000000000a1

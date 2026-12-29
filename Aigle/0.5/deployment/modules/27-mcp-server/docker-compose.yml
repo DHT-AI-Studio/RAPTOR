@@ -1,8 +1,8 @@
 services:
   mcp-server:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 27-mcp-server/Dockerfile
     image: raptor/mcp-server:${RAPTOR_VERSION}
     container_name: raptor-mcp-server-${RAPTOR_VERSION}
     restart: always
@@ -14,6 +14,9 @@ services:
       - .env
       - path: ../.env
         required: false
+    environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
     networks:
       raptor:
         aliases:

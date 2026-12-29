@@ -57,3 +57,10 @@ def test_a_4xx_with_an_empty_body_still_tells_the_caller_something(detail):
     code, message = _map_unexpected(HTTPException(status_code=400, detail=detail))
     assert code == grpc.StatusCode.INVALID_ARGUMENT
     assert message == "The request was rejected by the downstream service (HTTP 400)."
+
+
+def test_a_4xx_with_module_13s_coded_detail_uses_its_message():
+    """Module 13 (VIE01-442) raises {"error": <code>, "message": <sentence>} for a rejected request."""
+    _, message = _map_unexpected(HTTPException(status_code=409, detail={
+        "error": "conflict", "message": "An upstream service rejected the request"}))
+    assert message == "An upstream service rejected the request"

@@ -5,6 +5,7 @@ import logging
 import os
 from typing import Any
 
+from config import neo4j_password
 from neo4j import AsyncGraphDatabase
 from neo4j.exceptions import DriverError, Neo4jError
 
@@ -20,7 +21,7 @@ class Neo4jClient:
     async def connect(self):
         uri = os.getenv("NEO4J_URI", "bolt://raptor-neo4j:7687")
         user = os.getenv("NEO4J_USER", "neo4j")
-        password = os.getenv("NEO4J_PASSWORD", "raptor0.3")
+        password = neo4j_password()
         self._driver = AsyncGraphDatabase.driver(
             uri, auth=(user, password), max_connection_pool_size=100
         )

@@ -29,6 +29,7 @@ _logger = logging.getLogger("grpc_gateway.authz")
 _PERMISSION_DENIED_MESSAGE = "Not permitted to call this RPC."
 _INVALID_TOKEN_MESSAGE = "Invalid or expired token."
 _AUTH_SERVICE_UNAVAILABLE_MESSAGE = "Cannot reach the authorization service."
+_AUTH_SERVICE_ERROR_MESSAGE = "The authorization service failed; try again later."
 
 
 def _bearer_token(handler_call_details) -> str | None:
@@ -61,6 +62,9 @@ class AuthorizationInterceptor(grpc.aio.ServerInterceptor):
             return None
         if resp.status_code == 403:
             return grpc.StatusCode.PERMISSION_DENIED, _PERMISSION_DENIED_MESSAGE
+        if resp.status_code >= 500:
+            # Module 06 answers 502 when Keycloak itself fails (VIE01-442): not the caller's token.
+            return grpc.StatusCode.UNAVAILABLE, _AUTH_SERVICE_ERROR_MESSAGE
         return grpc.StatusCode.UNAUTHENTICATED, _INVALID_TOKEN_MESSAGE
 
     async def intercept_service(self, continuation, handler_call_details):

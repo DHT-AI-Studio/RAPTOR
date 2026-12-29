@@ -60,21 +60,22 @@ service RaptorService {
   // can't produce stable ranks from partial results regardless).
   rpc StreamSearchByPerson(SearchByPersonRequest) returns (stream ClipHit);
 
-  // Asset metadata lookup.
+  // Asset metadata lookup; the file itself is not transferred. asset_path accepts the same two
+  // spellings as DownloadAsset, and version_id is required (INVALID_ARGUMENT without it).
+  // NOT_FOUND for an asset that does not exist, including another user's.
   rpc GetAsset(GetAssetRequest) returns (AssetMetadata);
 
   // Client-streaming upload: first message must be UploadAssetMetadata,
   // subsequent messages carry chunk_data.
   rpc UploadAsset(stream UploadAssetRequest) returns (UploadAssetResponse);
 
-  // Conversational RAG, streamed token by token.
+  // Conversational RAG over the chat service (module 15 /api/v1/chat, the endpoint REST's
+  // /chat/chat uses). The user is the verified JWT subject. The whole reply is returned as ONE
+  // ChatToken with is_final = true and the session_id used ("default" when none was sent):
+  // the chat service does not stream tokens, so there is no incremental delivery. The reply is
+  // screened by the guardrail before it is sent. Search results the chat service finds are NOT
+  // returned (ChatToken has no field for them).
   rpc Chat(ChatRequest) returns (stream ChatToken);
-
-  // Async processing pipeline status polling.
-  rpc GetJobStatus(GetJobStatusRequest) returns (JobStatus);
-
-  // Chunked video streaming.
-  rpc StreamVideo(StreamVideoRequest) returns (stream VideoChunk);
 
   // Resumable, constant-memory asset download. Sends one MediaHeader
   // followed by a stream of MediaChunk messages.
@@ -221,10 +222,15 @@ message GetAssetRequest {
 }
 
 message AssetMetadata {
-  string asset_path = 1;
-  string version_id = 2;
+  string asset_path = 1;  // as requested
+  string version_id = 2;  // as requested
+  // The stored object's type. Empty means unknown, which is the case when asset_path was sent as
+  // the full object key (asset_path/filename).
   string content_type = 3;
   int64 size_bytes = 4;
+  // Presigned GET URL, usable without a token by anyone who has it. It expires like the ones the
+  // REST API hands out: the lifetime is the asset service's LAKEFS_PRE_SIGNED_EXPIRY setting.
+  // The asset service caches these URLs, so one may have less than the full lifetime left.
   string download_url = 5;
 }
 
@@ -266,29 +272,6 @@ message ChatToken {
   string token = 1;
   bool is_final = 2;
   string session_id = 3;
-}
-
-message GetJobStatusRequest {
-  string correlation_id = 1;
-  string media_type = 2; // one of: document / video / image / audio — required to build the Redis cache key
-}
-
-message JobStatus {
-  string correlation_id = 1;
-  JobState state = 2;
-  string detail = 3;
-}
-
-message StreamVideoRequest {
-  string asset_path = 1;
-  VideoStreamFormat format = 2;
-  string version_id = 3;
-}
-
-message VideoChunk {
-  bytes chunk_data = 1;
-  int64 sequence = 2;
-  bool is_final = 3;
 }
 
 // NOTE: streaming is always the full asset — no server-side time-range
@@ -392,7 +375,7 @@ message SubmitJobRequest {
 }
 
 message Job {
-  string job_id = 1;               // == correlation_id, same identifier GetJobStatus/REST's /processing/cache use
+  string job_id = 1;               // == correlation_id, same identifier REST's /processing/cache use
   JobState state = 2;
   string job_type = 3;
   string media_type = 4;           // document/image/video/audio — auto-detected at submission time

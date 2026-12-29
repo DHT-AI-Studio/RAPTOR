@@ -23,7 +23,7 @@ every service is reachable only by its docker-network alias (`raptor-document-*`
 same convention as the rest of this repo.
 
 A fifth worker directory, `document_graph_service`, still exists in
-`worker/services/` but is **retired** (temporal plan P12) and not wired into
+`worker/services/` but is **retired** and not wired into
 `08-media-worker`'s dispatch table — it never received real chunks, and its job
 (building entities/temporal facts from document content) is now done by Module 25's
 own temporal job instead. It is not a service you deploy.
@@ -50,6 +50,63 @@ whether each chunk contains PII before personal indexing —
 `M12_PII_SCAN_ENABLED=true` by default, only actually runs when `GUARDRAIL_URL` is
 set (normally inherited from root `.env`). Fail-open: a scan slower than
 `M12_PII_SCAN_TIMEOUT_MS` (default 1000ms) is skipped, never blocks indexing.
+
+## Processing flow and guardrail timing
+
+The orchestrator's own `state["step"]` field, Kafka-hop by Kafka-hop -- not just the
+guardrail-relevant parts, so a state write at any step is traceable here. This
+pipeline is linear (no parallel fan-out, unlike 09/10/11). Every moderation flag is
+reported exactly once, from `handle_index_completed`, which only runs once Module 25's
+`personal-index-completed` event confirms the Chunk/Source this flag refers to
+actually exists; never earlier.
+
+```mermaid
+stateDiagram-v2
+    [*] --> analysis : handle_document_processing
+    note right of analysis
+        document_analysis_service: chunking + enrichment batch call.
+        A blocked batch stamps contextual_block_categories
+        on every chunk in it, instead of silently losing it
+    end note
+    analysis --> summary : handle_analysis_result
+    note right of summary
+        document_summary_service
+        input + output guardrail check -- kept and flagged, not failed
+        -> moderation_flag
+    end note
+    summary --> save : handle_summary_result<br/>update_state (merge) -- moderation_flag
+    note right of save
+        document_indexer_service
+        scan_entries() text scan + _contextual_block_flagged_chunks()
+        M12_MODERATION_SCAN_FAIL_MODE=open (default) --
+        merged into one list, marker stripped before publish
+        -> moderation_flagged_chunks
+    end note
+    save --> indexing : handle_save_result<br/>set_state (FULL REPLACE)<br/>--  explicitly carries moderation_flag + moderation_flagged_chunks
+    indexing --> complete : handle_index_completed<br/>(Module 25 personal-index-completed)
+    note right of complete
+        update_asset_status(active), THEN:
+        _report_summary_flag()
+        _report_flagged_chunks()
+    end note
+    analysis --> error
+    summary --> error
+    save --> error
+    indexing --> error
+    complete --> [*]
+    error --> [*]
+```
+
+| Flag source | Computed in | Reported in |
+|---|---|---|
+| Whole-asset summary flag (kept despite a block, not failed) | `handle_summary_result` | `handle_index_completed` |
+| Per-chunk text scan | indexer's `scan_entries()` | `handle_index_completed` (merged with the row below) |
+| Blocked contextual-annotation batch | `document_analysis_service`, marker on the chunk payload | indexer's `_contextual_block_flagged_chunks()`, same report call as the row above |
+
+`handle_service_result`'s dispatch sends `status in ("error", "failed")` (including a
+`FAIL_MODE=closed` guardrail-unavailable failure) straight to `handle_processing_error`
+-- it never reaches `handle_save_result`/`handle_index_completed`, so a failed job can
+never trigger a flag report either.
 
 ## GPU
 

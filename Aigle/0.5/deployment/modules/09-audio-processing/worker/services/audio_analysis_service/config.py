@@ -3,7 +3,6 @@
 SERVICE_NAME = "audio_analysis_service"
 
 # Kafka配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_GROUP_ID = 'audio-analysis-service-group'
 
 # Topic配置 - listen to
@@ -32,6 +31,19 @@ AUDIO_CHANNELS = 1
 AUDIO_FORMAT = "wav"
 
 # 狀態管理配置
+# ASR chunk requests in flight at once; each request's TTL starts when it is sent
+ASR_CHUNK_WINDOW = 8
+
+# ffmpeg runs off the event loop; these match the other 09 workers
+KAFKA_CONSUMER_CONFIG = {
+    "session_timeout_ms": 120000,
+    "heartbeat_interval_ms": 20000,
+    "max_poll_interval_ms": 600000,
+    "request_timeout_ms": 130000,
+    "enable_auto_commit": True,
+    "auto_offset_reset": "latest",
+}
+
 STATE_TIMEOUT = 1800  # 30分鐘超時
 MAX_RETRY_COUNT = 3
 
@@ -40,7 +52,6 @@ LOG_LEVEL = "INFO"
 LOG_FILE = "audio_analysis_service.log"
 
 # Redis 配置
-#REDIS_HOST = "192.168.57.156"
 #REDIS_PORT = 6391
 REDIS_DB = 0
 REDIS_KEY_PREFIX = "audio_analysis:"

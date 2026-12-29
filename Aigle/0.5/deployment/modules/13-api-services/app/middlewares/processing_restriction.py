@@ -25,11 +25,11 @@ import re
 
 import httpx
 from fastapi import HTTPException, Request
-from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
 from app.core.config import get_settings
+from app.core.problem import problem_response
 from app.core.security import verify_jwt
 
 _logger = logging.getLogger(__name__)
@@ -68,7 +68,7 @@ class ProcessingRestrictionMiddleware(BaseHTTPMiddleware):
         if not is_restricted_write(request.method, request.url.path):
             return await call_next(request)
         try:
-            user_id = verify_jwt(request, settings=get_settings()).get("sub")
+            user_id = (await verify_jwt(request, settings=get_settings())).get("sub")
         except HTTPException:
             user_id = None
         if not user_id:
@@ -78,7 +78,10 @@ class ProcessingRestrictionMiddleware(BaseHTTPMiddleware):
             restricted = await is_restricted(request.app.state.http_client, user_id)
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             _logger.error("Processing-restriction check failed for user=%s -- refusing the write: %s", user_id, exc)
-            return JSONResponse(status_code=503, content={"reason": "processing_restriction_check_unavailable"})
+            return problem_response(request, 503, "Your account's processing status could not be checked; "
+                                    "try again later", code="processing_restriction_check_unavailable",
+                                    reason="processing_restriction_check_unavailable")
         if restricted:
-            return JSONResponse(status_code=451, content={"reason": "processing_restricted"})
+            return problem_response(request, 451, "Processing of your data is restricted at your request",
+                                    code="processing_restricted", reason="processing_restricted")
         return await call_next(request)

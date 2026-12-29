@@ -9,15 +9,18 @@ processes/replicas there are, unlike an in-process bool), set with a TTL
 so a crashed caller that never disables it can't leave the gateway
 write-frozen forever.
 
-Scoped to /asset and /memory only -- confirmed (grep for
-asset_management_url/memory_service_url across every router) that no
-other router talks to modules 04/26 at all, so freezing e.g. /chat,
-/training, /gdpr or /personal-db during a 01 (NFS) backup would block
-writes that were never at risk in the first place; those write to 03's
-Postgres, which has its own MVCC-consistent pg_dump and needs no
-request-level freeze. Registered after LegacyApiAliasMiddleware's rewrite
-(see main.py's middleware-order comment) so this sees the canonical path
-and covers /api/0.3/{asset,memory}/* too, not just /api/{v}/*.
+Scoped to /asset and /memory, the two groups that proxy modules 04/26.
+Freezing e.g. /chat, /training or /gdpr during a 01 (NFS) backup would
+block writes that were never at risk in the first place; those write to
+03's Postgres, which has its own MVCC-consistent pg_dump and needs no
+request-level freeze. Runs inside LegacyApiAliasMiddleware (see main.py's
+middleware-order comment), so it sees the canonical path and covers the
+legacy paths too: /api/0.3/asset/* (0.3 never had /memory) and
+/api/0.4/{asset,memory}/*.
+
+Known gap: three routes outside those two groups also write to module 04
+(through StorageService) and are NOT frozen: POST /temporal/ingest,
+POST /processing/process-file and POST /identity/{identity_id}/profile-image.
 
 Does not stop everything that can write under NFS_BASE_PATH -- SeaweedFS's
 own background vacuum/balance/erasure-coding worker writes independently
@@ -30,10 +33,10 @@ import logging
 import re
 
 from fastapi import Request
-from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from app.core.problem import problem_response
 from app.middlewares.processing_restriction import WRITE_METHODS
 
 _logger = logging.getLogger(__name__)
@@ -66,4 +69,5 @@ class MaintenanceModeMiddleware(BaseHTTPMiddleware):
         redis = getattr(request.app.state, "redis_client", None)
         if redis is None or not await is_enabled(redis):
             return await call_next(request)
-        return JSONResponse(status_code=503, content={"reason": "maintenance_write_freeze"})
+        return problem_response(request, 503, "Writes are paused for maintenance; try again later",
+                                code="maintenance_write_freeze", reason="maintenance_write_freeze")

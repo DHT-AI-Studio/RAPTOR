@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -780,7 +781,8 @@ def chunking_stubs(chunking, monkeypatch, tmp_path):
     monkeypatch.setattr(chunking, "normalize_video", lambda path, rid: str(tmp_path / "n.mp4"))
     monkeypatch.setattr(chunking, "split_into_moments",
                         lambda path, rid: [{"moment_index": 0, "start_time": 0.0, "end_time": 10.0}])
-    monkeypatch.setattr(chunking, "select_keyframes", lambda m: ["/kf/0.jpg"])
+    monkeypatch.setattr(chunking, "extract_moment_frames", lambda ms, path: [[] for _ in ms])
+    monkeypatch.setattr(chunking, "select_keyframes", lambda m, frames=None: ["/kf/0.jpg"])
     return chunking
 
 
@@ -887,14 +889,20 @@ def _chunking_result(rollup: dict | None) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_stores_the_rollup_and_writes_it_to_module_04(orch):
+async def test_orchestrator_stores_the_rollup_for_later_reporting(orch):
+    """GB-6: handle_chunking_result() itself no longer writes to Module 04/23 --
+    the Chunk a moment's flag refers to isn't written until Module 25's indexer
+    finishes, many steps later, so reporting this immediately always lost that
+    race (confirmed live). It only stashes the rollup on state now; see
+    test_handle_index_completed_reports_the_stashed_rollup below for the actual
+    report, which now happens once indexing is confirmed done."""
     rollup = {"verdict": "unsafe", "model": "shieldgemma-2"}
     state = orch.redis_manager.get_state("corr-1")
     await orch.handle_chunking_result(_chunking_result(rollup), FakeProducer(), state, "corr-1")
     saved = orch.redis_manager.get_state("corr-1")
     assert saved["moderation_flags"] == rollup
     assert saved["chunking_moments"][0]["moderation_flags"] == {"verdict": "unsafe"}
-    assert orch.seaweedfs_client.moderation_calls == [("u1", "b1", "u1/videos/clip", "v1", rollup)]
+    assert orch.seaweedfs_client.moderation_calls == []
 
 
 @pytest.mark.asyncio
@@ -903,6 +911,167 @@ async def test_orchestrator_writes_nothing_when_moderation_is_off(orch):
     await orch.handle_chunking_result(_chunking_result(None), FakeProducer(), state, "corr-1")
     assert orch.redis_manager.get_state("corr-1")["moderation_flags"] is None
     assert orch.seaweedfs_client.moderation_calls == []
+
+
+@pytest.mark.asyncio
+async def test_handle_index_completed_reports_the_stashed_rollup(orch, monkeypatch):
+    """GB-6: once indexing is confirmed done (handle_index_completed -- this is
+    exactly the point VIE01-255 already moved asset-active-flipping to, for the
+    same reason: the Chunk/Source isn't guaranteed to exist any earlier), the
+    rollup stashed by handle_chunking_result/handle_save_result actually gets
+    reported."""
+    import kafka_handler as kh
+
+    moment_calls = []
+
+    async def fake_report_moment_flags(branch_id, version_id, asset_path, moments, rollup):
+        moment_calls.append((branch_id, version_id, asset_path, moments, rollup))
+
+    summary_calls = []
+
+    async def fake_report_summary_flag(branch_id, version_id, asset_path, moderation_flag):
+        summary_calls.append((branch_id, version_id, asset_path, moderation_flag))
+
+    monkeypatch.setattr(kh, "_report_moment_flags", fake_report_moment_flags)
+    monkeypatch.setattr(kh, "_report_summary_flag", fake_report_summary_flag)
+
+    rollup = {"verdict": "unsafe", "model": "shieldgemma-2"}
+    moments = [{"moment_index": 0, "moderation_flags": {"flagged": ["violence"]}}]
+    summary_flag = {"category": "S5", "direction": "output"}
+    orch.redis_manager.update_state("corr-1", {
+        "moderation_flags": rollup, "chunking_moments": moments, "moderation_flag": summary_flag,
+    })
+    state = orch.redis_manager.get_state("corr-1")
+    message = {"correlation_id": "corr-1", "payload": {"results": {}}}
+
+    await orch.handle_index_completed(message, FakeProducer(), state, "corr-1")
+
+    assert orch.seaweedfs_client.moderation_calls == [("u1", "b1", "u1/videos/clip", "v1", rollup)]
+    assert moment_calls == [("b1", "v1", "u1/videos/clip", moments, rollup)]
+    assert summary_calls == [("b1", "v1", "u1/videos/clip", summary_flag)]
+    assert orch.seaweedfs_client.status_calls == [("u1", "b1", "u1/videos/clip", "v1", "active")]
+
+
+@pytest.mark.asyncio
+async def test_handle_index_completed_update_moderation_failure_does_not_fail_the_job(orch, monkeypatch):
+    """update_moderation() must be fire-and-forget like the _report_* calls
+    beside it -- a transient Module 04 blip here must not turn an already-
+    indexed, already-active job into a reported INDEX_COMPLETED_ERROR."""
+    import kafka_handler as kh
+    monkeypatch.setattr(kh, "_report_moment_flags", AsyncMock())
+    monkeypatch.setattr(kh, "_report_summary_flag", AsyncMock())
+    orch.seaweedfs_client.moderation_raises = True
+
+    rollup = {"verdict": "unsafe", "model": "shieldgemma-2"}
+    orch.redis_manager.update_state("corr-1", {"moderation_flags": rollup, "chunking_moments": []})
+    state = orch.redis_manager.get_state("corr-1")
+    message = {"correlation_id": "corr-1", "payload": {"results": {}}}
+    producer = FakeProducer()
+
+    await orch.handle_index_completed(message, producer, state, "corr-1")
+
+    assert orch.seaweedfs_client.status_calls == [("u1", "b1", "u1/videos/clip", "v1", "active")]
+    assert not any("INDEX_COMPLETED_ERROR" in str(msg) for _topic, msg in producer.sent)
+
+
+@pytest.mark.asyncio
+async def test_handle_index_completed_reports_nothing_when_nothing_was_flagged(orch, monkeypatch):
+    import kafka_handler as kh
+
+    monkeypatch.setattr(kh, "_report_moment_flags", AsyncMock(side_effect=AssertionError("must not be called")))
+    monkeypatch.setattr(kh, "_report_summary_flag", AsyncMock(side_effect=AssertionError("must not be called")))
+
+    state = orch.redis_manager.get_state("corr-1")
+    message = {"correlation_id": "corr-1", "payload": {"results": {}}}
+    await orch.handle_index_completed(message, FakeProducer(), state, "corr-1")  # must not raise
+
+    assert orch.seaweedfs_client.moderation_calls == []
+
+
+@pytest.mark.asyncio
+async def test_handle_save_result_carries_flagged_moment_texts_into_state(orch):
+    """CM-4 parity: video_indexer_service's own scan result survives the
+    set_state() trim in handle_save_result, same as moderation_flags/
+    chunking_moments/moderation_flag already do."""
+    state = orch.redis_manager.get_state("corr-1")
+    state["summary_result"] = {"results": {}}
+    flagged = [{"moment_index": 3, "categories": ["S3"]}]
+    message = {"payload": {"results": {"text_entries": [], "moderation_flagged_moment_texts": flagged}}}
+    await orch.handle_save_result(message, FakeProducer(), state, "corr-1")
+    assert orch.redis_manager.get_state("corr-1")["moderation_flagged_moment_texts"] == flagged
+
+
+@pytest.mark.asyncio
+async def test_handle_index_completed_reports_flagged_moment_texts(orch, monkeypatch):
+    import kafka_handler as kh
+
+    calls = []
+
+    async def fake_report(branch_id, version_id, asset_path, flagged_moment_texts):
+        calls.append((branch_id, version_id, asset_path, flagged_moment_texts))
+
+    monkeypatch.setattr(kh, "_report_moment_text_flags", fake_report)
+
+    flagged = [{"moment_index": 3, "categories": ["S3"]}]
+    orch.redis_manager.update_state("corr-1", {"moderation_flagged_moment_texts": flagged})
+    state = orch.redis_manager.get_state("corr-1")
+    message = {"correlation_id": "corr-1", "payload": {"results": {}}}
+
+    await orch.handle_index_completed(message, FakeProducer(), state, "corr-1")
+
+    assert calls == [("b1", "v1", "u1/videos/clip", flagged)]
+
+
+@pytest.mark.asyncio
+async def test_handle_index_completed_skips_moment_text_report_when_nothing_was_flagged(orch, monkeypatch):
+    import kafka_handler as kh
+
+    monkeypatch.setattr(kh, "_report_moment_text_flags", AsyncMock(side_effect=AssertionError("must not be called")))
+
+    state = orch.redis_manager.get_state("corr-1")
+    message = {"correlation_id": "corr-1", "payload": {"results": {}}}
+    await orch.handle_index_completed(message, FakeProducer(), state, "corr-1")  # must not raise
+
+
+@pytest.mark.asyncio
+async def test_handle_contextualize_result_stashes_its_own_flagged_moments(orch):
+    """CM-4 parity: a guardrail block during the contextualize step itself
+    (contextualize.py's _process_batch) is a second, independent source of
+    flagged moment text, alongside video_indexer_service's own scan (B1)."""
+    state = orch.redis_manager.get_state("corr-1")
+    flagged = [{"moment_index": 2, "categories": ["S9"]}]
+    message = {"payload": {"results": {"parameters": {"moderation_flagged_moment_texts": flagged}}}}
+    await orch.handle_contextualize_result(message, FakeProducer(), state, "corr-1")
+    assert orch.redis_manager.get_state("corr-1")["moderation_flagged_moment_texts_contextualize"] == flagged
+
+
+@pytest.mark.asyncio
+async def test_handle_index_completed_reports_both_flagged_moment_text_sources(orch, monkeypatch):
+    """Indexer's own scan (B1) and the contextualize-step block (B3) are two
+    independent sources -- both must reach the report, not just whichever
+    ran last."""
+    import kafka_handler as kh
+
+    calls = []
+
+    async def fake_report(branch_id, version_id, asset_path, flagged_moment_texts):
+        calls.append(flagged_moment_texts)
+
+    monkeypatch.setattr(kh, "_report_moment_text_flags", fake_report)
+
+    orch.redis_manager.update_state("corr-1", {
+        "moderation_flagged_moment_texts": [{"moment_index": 3, "categories": ["S3"]}],
+        "moderation_flagged_moment_texts_contextualize": [{"moment_index": 2, "categories": ["S9"]}],
+    })
+    state = orch.redis_manager.get_state("corr-1")
+    message = {"correlation_id": "corr-1", "payload": {"results": {}}}
+
+    await orch.handle_index_completed(message, FakeProducer(), state, "corr-1")
+
+    assert calls == [[
+        {"moment_index": 3, "categories": ["S3"]},
+        {"moment_index": 2, "categories": ["S9"]},
+    ]]
 
 
 @pytest.mark.asyncio

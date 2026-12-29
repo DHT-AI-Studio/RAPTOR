@@ -58,7 +58,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # 複製 requirements.txt
-COPY requirements.txt requirements.txt
+COPY 13-api-services/requirements.txt requirements.txt
 
 # # 複製 wheels 資料夾（如果存在）
 # COPY wheels /wheels
@@ -78,10 +78,22 @@ RUN if [ -d /wheels ] && [ "$(ls -A /wheels 2>/dev/null | grep -v '^\.gitkeep$')
 
 # 複製其他專案程式碼
 #COPY . /src
-COPY ./app /app/app
+COPY 13-api-services/app /app/app
+# Shared tracing helper; outside /app so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
 
 # 暴露應用端口
 EXPOSE 8012
+# BF05-10: internal Prometheus /metrics listener (GATEWAY_METRICS_PORT). Documentation only --
+# docker-compose.yml deliberately does not publish it; Prometheus reaches it over the raptor network.
+EXPOSE 9012
+
+# Build identity for /health, set by build.py; last so a new value only rebuilds this layer
+ARG GIT_SHA=unknown
+ARG GIT_DESCRIBE=unknown
+ARG BUILD_TIME=unknown
+ENV RAPTOR_GIT_SHA=$GIT_SHA RAPTOR_GIT_DESCRIBE=$GIT_DESCRIBE RAPTOR_BUILD_TIME=$BUILD_TIME
 
 # 啟動 uvicorn
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8012"]

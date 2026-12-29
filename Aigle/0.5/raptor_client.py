@@ -40,6 +40,8 @@ class RaptorClient:
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
+        # Kept so existing callers still work, but no longer sent: the gateway takes the
+        # realm and client from its own settings and ignores whatever login() would pass.
         self.realm_name = realm_name
         self.client_id = client_id
         self.retries = retries
@@ -55,8 +57,6 @@ class RaptorClient:
             data={
                 "username": self.username,
                 "password": self.password,
-                "realm_name": self.realm_name,
-                "client_id": self.client_id,
             },
             timeout=30,
         )
@@ -686,7 +686,7 @@ class RaptorClient:
         return self._get_json("/api/0.5/gdpr/audit-log/my")
 
     def request_gdpr_export(self) -> dict[str, Any]:
-        return self._get_json("/api/0.5/gdpr/export")
+        return self._post_json("/api/0.5/gdpr/export")
 
     def get_gdpr_export_job(self, job_id: str) -> dict[str, Any]:
         return self._get_json(f"/api/0.5/gdpr/export/jobs/{quote(job_id, safe='')}")

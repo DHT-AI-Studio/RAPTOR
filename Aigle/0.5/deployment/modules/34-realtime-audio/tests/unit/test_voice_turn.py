@@ -392,6 +392,41 @@ def test_voice_turn_end_to_end(make_client):
     assert out[-1]["responses"] == 1
 
 
+
+def test_each_turn_and_the_session_end_are_their_own_traces(make_client, monkeypatch):
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+    from raptor_tracing import provider as tracing_provider
+    from raptor_tracing.instrumentation import (
+        http_clients,
+        kafka,
+        log_correlation,
+        thread_pools,
+    )
+
+    for mod, name in ((tracing_provider, "start"), (http_clients, "instrument_http_clients"),
+                      (kafka, "instrument_kafka"), (log_correlation, "instrument_logging"),
+                      (thread_pools, "instrument_thread_pools")):
+        monkeypatch.setattr(mod, name, lambda *a, **kw: None)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setenv("TRACING_ENABLED", "true")
+    monkeypatch.setattr(trace, "get_tracer", lambda *a, **kw: provider.get_tracer("test"))
+    client = make_client(stt=FakeWhisper(), tts=FakeTts(), chat=FakeChat(answer="你好。"),
+                         settings=make_settings(stt_streaming=False))
+    ready, _out, _code = _turn(client)
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {"POST /audio/session/token", "voice turn", "voice session end"}  # no WebSocket span
+    assert spans["voice turn"].attributes["raptor.session_id"] == ready["session_id"]
+    assert spans["voice session end"].attributes["raptor.end_reason"]
+    assert spans["voice turn"].parent is None and spans["voice session end"].parent is None
+    assert spans["voice turn"].context.trace_id != spans["voice session end"].context.trace_id
+
 def test_llm_timeout_speaks_the_canned_answer_and_keeps_the_session(make_client):
     chat = FakeChat(delay_s=1.0)
     client = make_client(stt=FakeWhisper(), tts=FakeTts(), chat=chat,

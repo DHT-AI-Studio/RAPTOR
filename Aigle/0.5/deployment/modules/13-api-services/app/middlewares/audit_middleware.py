@@ -31,6 +31,7 @@ from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from app.core.client_ip import client_ip
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,8 @@ _GDPR_ROUTES: dict[str, tuple[list[str], str]] = {
     "object": (["consent"], "objection"),
     # V05-10 / VIE01-364: the operator job list
     "jobs": (["gdpr_records"], "gdpr_administration"),
+    # PRIV-X6: CCPA correction, sensitive-data limit, opt-out, status
+    "ccpa": (["identity", "consent"], "ccpa_consumer_rights"),
 }
 # Everything else: the user using the product, which reads their data to serve them.
 _SERVICE_ROUTES: dict[str, list[str]] = {
@@ -110,8 +113,8 @@ def subject_of(request: Request, accessor_id: str) -> str | None:
     if re.search(r"/gdpr/restrict/lift/?$", path):
         return None
     # PRIV-X4: likewise a legal hold names its user in the body, and the hold
-    # listing covers many users.
-    if re.search(r"/gdpr/admin/legal-holds?/?$", path):
+    # listing covers many users -- as do PRIV-X5's erasure ledger and re-apply.
+    if re.search(r"/gdpr/admin/(?:legal-holds?|erasure/(?:ledger|reapply))/?$", path):
         return None
     # CM-5: a flag_id in the path is opaque -- whose content it is only shows up in
     # Module 23's response body, which this middleware never reads (same reasoning
@@ -127,8 +130,8 @@ def subject_of(request: Request, accessor_id: str) -> str | None:
 
 
 def hash_ip(request: Request) -> str | None:
-    """SHA-256 of X-Forwarded-For, or of the socket address with no proxy in front."""
-    raw = request.headers.get("x-forwarded-for") or (request.client.host if request.client else None)
+    """SHA-256 of the client address (client_ip)."""
+    raw = client_ip(request)
     return hashlib.sha256(raw.strip().encode("utf-8")).hexdigest() if raw and raw.strip() else None
 
 

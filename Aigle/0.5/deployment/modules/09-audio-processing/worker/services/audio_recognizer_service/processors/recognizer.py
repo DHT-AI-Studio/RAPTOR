@@ -1,8 +1,12 @@
 import gc
 import os
 import platform
+import queue
 import re
 import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import Future
 
 import torch
 import whisperx
@@ -23,9 +27,6 @@ logger = logging.getLogger(__name__)
 # (see _transcribe_hf) to HF transformers' Whisper on arm64 (GX10).
 _IS_ARM64 = platform.machine() in ("aarch64", "arm64")
 
-# Pause gap (seconds) that splits HF word timestamps into separate segments.
-_HF_SEGMENT_PAUSE_GAP = 0.8
-_SENTENCE_END_CHARS = ".!?。！？"
 
 # Known lowerCamelCase-style compound names that the fused-boundary regex below
 # would otherwise incorrectly split (e.g. "OpenAI" -> "Open AI"). Re-glued after
@@ -52,6 +53,72 @@ def _fix_fused_word_boundaries(text: str) -> str:
     return text
 
 
+def _hf_chunks_to_segments(chunks: list[dict]) -> list[dict]:
+    """HF ``return_timestamps=True`` chunks -> whisperx.align() input; a None timestamp carries the previous end."""
+    segments: list[dict] = []
+    last_end = 0.0
+    for chunk in chunks:
+        text = (chunk.get("text") or "").strip()
+        if not text:
+            continue
+        start, end = chunk.get("timestamp") or (None, None)
+        start = last_end if start is None else start
+        end = start if end is None else end
+        segments.append({"start": start, "end": end, "text": text})
+        last_end = end
+    return segments
+
+
+class _HFBatcher:
+    """Runs concurrent single-chunk requests through the HF pipeline as one batch (identical text, ~2.5x faster at 8)."""
+
+    def __init__(self, pipe: Any, size: int, wait_s: float, sem: threading.Semaphore, kwargs: dict[str, Any]):
+        self._pipe, self._size, self._wait_s, self._sem, self._kwargs = pipe, max(1, size), wait_s, sem, kwargs
+        self._q: queue.Queue = queue.Queue()
+        threading.Thread(target=self._loop, daemon=True, name="hf-asr-batcher").start()
+
+    def __call__(self, audio: Any) -> dict[str, Any]:
+        fut: Future = Future()
+        self._q.put((audio, fut))
+        return fut.result()
+
+    def _take(self) -> list:
+        items = [self._q.get()]
+        deadline = time.monotonic() + self._wait_s
+        while len(items) < self._size:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                items.append(self._q.get(timeout=left))
+            except queue.Empty:
+                break
+        return items
+
+    def _run(self, audios: list) -> list:
+        with self._sem:
+            if len(audios) == 1:
+                return [self._pipe(audios[0], **self._kwargs)]
+            try:
+                return list(self._pipe(audios, batch_size=len(audios), **self._kwargs))
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                logger.warning(f"OOM at ASR batch {len(audios)}, running the chunks one by one")
+        return [self._run([a])[0] for a in audios]
+
+    def _loop(self) -> None:
+        while True:
+            items = self._take()
+            try:
+                outs = self._run([a for a, _ in items])
+            except Exception as e:  # noqa: BLE001 -- handed to every waiting caller, the loop must survive
+                for _, fut in items:
+                    fut.set_exception(e)
+                continue
+            for (_, fut), out in zip(items, outs):
+                fut.set_result(out)
+
+
 class SpeechRecognizer:
     def __init__(self):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -60,7 +127,7 @@ class SpeechRecognizer:
         self.model_name = "large-v3"
         self.batch_size = 16
         self._inference_sem = threading.Semaphore(ASYNC_PROCESSING_CONFIG["max_inference_concurrency"])
-        self._align_model_cache: dict[str, Any] = {}
+        self._align_models: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
 
         logger.info(f"Loading WhisperX model '{self.model_name}' on {self.device}")
 
@@ -71,6 +138,10 @@ class SpeechRecognizer:
                     model=f"openai/whisper-{self.model_name}",
                     torch_dtype=torch.float16 if self.device == "cuda" else torch.float32,
                     device=self.device,
+                )
+                self._hf_batcher = _HFBatcher(
+                    self.model, ASYNC_PROCESSING_CONFIG["hf_batch_size"], ASYNC_PROCESSING_CONFIG["hf_batch_wait_s"],
+                    self._inference_sem, {"return_timestamps": True, "generate_kwargs": {"task": "transcribe"}},
                 )
             else:
                 self.model = whisperx.load_model(self.model_name, self.device, compute_type=self.compute_type)
@@ -94,15 +165,9 @@ class SpeechRecognizer:
         language = result.get("language", "zh")
 
         # Align for word-level timestamps
-        align_model = metadata = None
         try:
             with self._inference_sem:
-                if language not in self._align_model_cache:
-                    logger.info(f"Loading align model for language: {language}")
-                    self._align_model_cache[language] = whisperx.load_align_model(
-                        language_code=language, device=self.device
-                    )
-                align_model, metadata = self._align_model_cache[language]
+                align_model, metadata = self._get_align_model(language)
                 result = whisperx.align(
                     result["segments"], align_model, metadata, audio, self.device,
                     return_char_alignments=False,
@@ -110,67 +175,63 @@ class SpeechRecognizer:
             logger.info("Word-level alignment completed")
         except Exception as align_err:  # noqa: BLE001 -- whisperx align/torch inference spans multiple error types; degrades gracefully without word timestamps
             logger.warning(f"Alignment failed (word timestamps unavailable): {align_err}")
-        finally:
-            del align_model, metadata
-            self._align_model_cache.pop(language, None)
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
         # whisperx.align() drops language and has no top-level text/duration;
         # restore it so callers don't need to reconstruct from segments.
         result["language"] = language
         return result
 
-    def _transcribe_hf(self, audio: Any) -> dict[str, Any]:
-        with self._inference_sem:
-            try:
-                hf_result = self.model(
-                    audio,
-                    return_timestamps="word",
-                    return_language=True,
-                    generate_kwargs={"task": "transcribe"},
-                )
-            except torch.cuda.OutOfMemoryError:
+    def _detect_language_hf(self, audio: Any) -> str | None:
+        # The ASR pipeline drops the language token even with return_language=True.
+        try:
+            whisper = self.model.model
+            feats = self.model.feature_extractor(audio, sampling_rate=16000, return_tensors="pt").input_features
+            with torch.no_grad():
+                ids = whisper.detect_language(input_features=feats.to(whisper.device, dtype=whisper.dtype))
+            return self.model.tokenizer.convert_ids_to_tokens([ids[0].item()])[0].strip("<|>") or None
+        except (RuntimeError, ValueError, AttributeError, IndexError) as e:
+            logger.warning(f"Language detection failed: {e}")
+            return None
+
+    def _get_align_model(self, language: str) -> tuple[Any, Any]:
+        # Kept per language (LRU): reloading from disk per chunk was ~3/4 of amd64 ASR time
+        if language in self._align_models:
+            self._align_models.move_to_end(language)
+            return self._align_models[language]
+        logger.info(f"Loading align model for language: {language}")
+        self._align_models[language] = whisperx.load_align_model(language_code=language, device=self.device)
+        while len(self._align_models) > ASYNC_PROCESSING_CONFIG["align_cache_languages"]:
+            evicted, _ = self._align_models.popitem(last=False)
+            logger.info(f"Evicted align model for language: {evicted}")
+            gc.collect()
+            if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-                raise RuntimeError("Transcription OOM")
+        return self._align_models[language]
 
-        chunks = hf_result.get("chunks") or []
-        # return_language can land top-level or per-chunk depending on transformers version.
-        language = hf_result.get("language") or (chunks[0].get("language") if chunks else None) or "zh"
+    def _align_hf(self, segments: list[dict], audio: Any, language: str) -> list[dict]:
+        model, metadata = self._get_align_model(language)
+        return whisperx.align(segments, model, metadata, audio, self.device, return_char_alignments=False)["segments"]
 
-        segments: list[dict[str, Any]] = []
-        current_words: list[dict[str, Any]] = []
-        last_end = 0.0
-
-        def _flush_segment():
-            if not current_words:
-                return
-            segments.append({
-                "start": current_words[0]["start"],
-                "end": current_words[-1]["end"],
-                "text": " ".join(w["word"] for w in current_words).strip(),
-                "words": list(current_words),
-            })
-
-        for chunk in chunks:
-            text = (chunk.get("text") or "").strip()
-            if not text:
-                continue
-            start, end = chunk.get("timestamp") or (None, None)
-            start = last_end if start is None else start
-            end = start if end is None else end
-
-            if current_words and (start - last_end) > _HF_SEGMENT_PAUSE_GAP:
-                _flush_segment()
-                current_words = []
-            current_words.append({"word": text, "start": start, "end": end, "score": 1.0})
-            last_end = end
-            if text[-1] in _SENTENCE_END_CHARS:
-                _flush_segment()
-                current_words = []
-
-        _flush_segment()
+    def _transcribe_hf(self, audio: Any) -> dict[str, Any]:
+        # Segment timestamps keep SDPA; "word" forces output_attentions, ~8x slower on GB10 and drops edge words.
+        batcher = getattr(self, "_hf_batcher", None)
+        try:
+            if batcher is not None:
+                hf_result = batcher(audio)
+            else:
+                with self._inference_sem:
+                    hf_result = self.model(audio, return_timestamps=True, generate_kwargs={"task": "transcribe"})
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            raise RuntimeError("Transcription OOM")
+        with self._inference_sem:
+            language = self._detect_language_hf(audio) or "zh"
+            segments = _hf_chunks_to_segments(hf_result.get("chunks") or [])
+            if segments:
+                try:
+                    segments = self._align_hf(segments, audio, language)
+                except Exception as align_err:  # noqa: BLE001 -- same graceful degrade as the whisperx path
+                    logger.warning(f"Alignment failed (word timestamps unavailable): {align_err}")
         return {"segments": segments, "language": language}
 
     @traceable(run_type="llm", name="SpeechRecognizer", project_name=os.getenv("LANGSMITH_PROJECT", "audioprocess"))
@@ -301,7 +362,7 @@ class SpeechRecognizer:
         try:
             if hasattr(self, 'model'):
                 del self.model
-            self._align_model_cache.clear()
+            self._align_models.clear()
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()

@@ -191,7 +191,7 @@ def test_get_session_summaries_is_get():
     )
 
 
-def test_upstream_502_on_connection_error(monkeypatch):
+def test_upstream_503_on_connection_error(monkeypatch):
     class _FailingClient(_CapturingAsyncClient):
         async def request(self, *args, **kwargs):
             raise httpx.ConnectError("connection refused")
@@ -202,7 +202,7 @@ def test_upstream_502_on_connection_error(monkeypatch):
         json={"context_window": 128000},
         headers={"Authorization": "Bearer fake"},
     )
-    assert r.status_code == 502
+    assert r.status_code == 503 and "connection refused" not in r.text
 
 
 def test_search_multimedia_forwards_path():

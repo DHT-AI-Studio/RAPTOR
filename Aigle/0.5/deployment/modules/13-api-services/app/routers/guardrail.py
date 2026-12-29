@@ -21,9 +21,19 @@ Every endpoint here requires the `guardrail-admin` Keycloak role, checked
 before ever reaching module 23 -- same pattern as moderation.py's
 `_is_moderation_admin`/`_require_moderation_admin`. Without this, any logged-in
 user (even the lowest `user_basic` tier) could globally disable guardrail
-checking or rewrite the live policy content, confirmed live.
+checking or rewrite the live policy content, confirmed live. UMA alone is not
+enough: `/guardrail/*` falls under `raptor:inference:resource`, which admits
+`user_basic`, a tier every new account gets.
+
+Dual identity (CF-3 / GRD-X2): module 23 authenticates the gateway AND the human
+on every admin call. The request goes out with
+  * `Authorization: Bearer <svc-13-api-gateway service token>` -- the workload, and
+  * `X-User-Authorization: Bearer <the caller's own JWT>` -- the admin user,
+and module 23 re-verifies both (service allowlist + `guardrail-admin` role), so the
+role check below is a fast-fail first layer, not the only one.
 """
 
+import logging
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -37,23 +47,37 @@ from fastapi import (
     Request,
     status,
 )
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.api.dependencies import get_current_user
 from app.core.config import get_settings
+from app.core.problem import proxy_json_response
+from app.services import service_identity
 
-router = APIRouter(tags=["Guardrail Proxy"])
+GUARDRAIL_ADMIN_ROLE = "guardrail-admin"
+USER_AUTH_HEADER = "X-User-Authorization"
 
 
 def _is_guardrail_admin(payload: dict[str, Any]) -> bool:
-    roles = payload.get("realm_access", {}).get("roles", [])
-    return "guardrail-admin" in roles
+    roles = (payload.get("realm_access") or {}).get("roles", [])
+    return GUARDRAIL_ADMIN_ROLE in roles
 
 
 def _require_guardrail_admin(current_user: dict[str, Any]) -> None:
     if not _is_guardrail_admin(current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Requires the guardrail-admin role")
+
+
+async def require_guardrail_admin(current_user: dict[str, Any] = Depends(get_current_user)) -> None:
+    """Router-wide guard, so no endpoint (present or future) can skip the role check.
+    get_current_user is cached per request, so mounting it again in app/main.py costs nothing."""
+    _require_guardrail_admin(current_user)
+
+
+router = APIRouter(tags=["Guardrail Proxy"], dependencies=[Depends(require_guardrail_admin)])
+
+# Same logger GUARDRAIL_LOG_LEVEL opts in (app.main.configure_logging).
+logger = logging.getLogger("app.middlewares.guardrail")
 
 # Mirrors module 23's app/engine/policy_targets.py
 PolicyTarget = Literal["original", "llama-guard", "granite-guardian", "gpt-oss-safeguard"]
@@ -149,29 +173,41 @@ async def forward_request(request: Request, path: str, body: bytes | None = None
     settings = get_settings()
     url = f"{settings.guardrail_url.rstrip('/')}/guardrail{path}"
 
-    try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.request(
+    content = body if body is not None else await request.body()
+    # CF-3 / GRD-X2 dual identity: Authorization carries the gateway's service token
+    # (svc-13-api-gateway, one fresh-token retry on 401) and X-User-Authorization carries the
+    # caller's own JWT, so module 23 can verify the workload and the admin user together.
+    # Any client-supplied X-User-Authorization is dropped first and replaced with the caller's
+    # real (already verified) Authorization header, so it cannot be spoofed through the gateway.
+    _dropped = ("host", "authorization", "content-length", USER_AUTH_HEADER.lower())
+    forwarded = {key: value for key, value in request.headers.items() if key.lower() not in _dropped}
+    user_authorization = request.headers.get("authorization")
+    if user_authorization:
+        forwarded[USER_AUTH_HEADER] = user_authorization
+    bearer_attached = False
+
+    def _send(client: httpx.AsyncClient):
+        def send(headers: dict):
+            nonlocal bearer_attached
+            bearer_attached = "Authorization" in headers
+            return client.request(
                 method=request.method,
                 url=url,
-                headers={
-                    key: value for key, value in request.headers.items()
-                    if key.lower() != "host"
-                },
+                headers={**forwarded, **headers},
                 params=request.query_params,
-                content=body if body is not None else await request.body(),
+                content=content,
             )
+        return send
 
-        return JSONResponse(
-            status_code=response.status_code,
-            content=response.json() if response.content else None,
-        )
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await service_identity.send_with_service_auth(_send(client))
+    logger.debug("[guardrail-proxy] %s /guardrail%s -> HTTP %s (service Bearer attached: %s, "
+                 "user token forwarded: %s)", request.method, path, response.status_code,
+                 bearer_attached, bool(user_authorization))
 
-    except httpx.RequestError as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Failed to connect to guardrail service: {e!s}",
-        )
+    # Failures: a service error becomes a problem document (body logged, not returned); an
+    # unreachable or timed-out service propagates to the gateway's 503/504 handler.
+    return proxy_json_response(request, response)
 
 
 # --- Proxy Endpoints: Guardrail Policies (module 23 app/routers/guardrail_policies.py) ---
@@ -212,7 +248,6 @@ async def create_policy_proxy(
                     "the other three are per-guard-model prompts for /policy/check/llm/*, and a model "
                     "without its own prompt falls back to `original`.",
     ),
-    current_user: dict[str, Any] = Depends(get_current_user),
 ):
     """
     Upload content for one policy version + target. `name`/`version` are
@@ -226,7 +261,6 @@ async def create_policy_proxy(
     See `GET .../guardrail/policies/template` for a suggested example, or
     `POST .../guardrail/policies/upload` to upload a `.yaml`/`.json` file instead.
     """
-    _require_guardrail_admin(current_user)
     return await forward_request(request, "/policies")
 
 
@@ -259,7 +293,7 @@ async def create_policy_proxy(
         },
     },
 )
-async def upload_policy_proxy(request: Request, current_user: dict[str, Any] = Depends(get_current_user)):
+async def upload_policy_proxy(request: Request):
     """Same as `POST .../guardrail/policies`, but for an actual uploaded file —
     `name`/`version`/`target` are form fields.
 
@@ -269,21 +303,18 @@ async def upload_policy_proxy(request: Request, current_user: dict[str, Any] = D
     read (`RuntimeError: Stream consumed`). Forwarding the raw, still-unread
     body + original `Content-Type` (multipart boundary and all) is what actually
     works."""
-    _require_guardrail_admin(current_user)
     return await forward_request(request, "/policies/upload")
 
 
 @router.put("/{policy_id}", response_model=PolicyDetail, summary="Modify an existing policy's content directly by id")
 async def update_policy_proxy(
     policy_id: UUID, body: PolicyContentUpdate, request: Request,
-    current_user: dict[str, Any] = Depends(get_current_user),
 ):
     """Modify an existing policy's content fields (`name`/`version`/`is_active`
     are unaffected). Fields not provided are left unchanged; each provided field
     is replaced in full. 400 if no content field is provided. If this policy is
     the active one, module 23's Redis cache is refreshed so /policy/check/*
     applies the new content immediately."""
-    _require_guardrail_admin(current_user)
     return await forward_request(request, f"/{policy_id}")
 
 
@@ -300,49 +331,43 @@ async def get_policy_template_proxy(
                     "'standard' is the Standard Policy Format (a JSON array of category objects); "
                     "'moderation' is the same S1-S13 policy plus the CM-1 moderation taxonomy "
                     "(object form: {\"categories\": [...], \"moderation\": {...}}).",
-    ),
-    current_user: dict[str, Any] = Depends(get_current_user),
+    )
 ):
     """Returns example policy content — copy, edit, and upload via
     `POST .../guardrail/policies` (with `?name=...&version=...`) or `.../upload`
     (with `name`/`version` form fields)."""
-    _require_guardrail_admin(current_user)
     return await forward_request(request, "/policies/template")
 
 
 @router.get("/policies", response_model=list[PolicySummary], summary="List all policies")
-async def list_policies_proxy(request: Request, current_user: dict[str, Any] = Depends(get_current_user)):
-    _require_guardrail_admin(current_user)
+async def list_policies_proxy(request: Request):
     return await forward_request(request, "/policies")
 
 
 @router.get("/policies/active", response_model=PolicyDetail, summary="Get the currently active policy")
-async def get_active_policy_proxy(request: Request, current_user: dict[str, Any] = Depends(get_current_user)):
+async def get_active_policy_proxy(request: Request):
     """Returns the currently active policy's full content. 404 if none is active."""
-    _require_guardrail_admin(current_user)
     return await forward_request(request, "/policies/active")
 
 
 @router.get("/policies/{policy_id}", response_model=PolicyDetail, summary="Get full policy content")
 async def get_policy_proxy(
-    policy_id: UUID, request: Request, current_user: dict[str, Any] = Depends(get_current_user),
+    policy_id: UUID, request: Request,
 ):
-    _require_guardrail_admin(current_user)
     return await forward_request(request, f"/policies/{policy_id}")
 
 
 @router.put("/policies/{policy_id}/activate", response_model=PolicyDetail, summary="Activate a policy")
 async def activate_policy_proxy(
-    policy_id: UUID, request: Request, current_user: dict[str, Any] = Depends(get_current_user),
+    policy_id: UUID, request: Request,
 ):
     """Deactivate whatever policy is currently active and activate this one instead."""
-    _require_guardrail_admin(current_user)
     return await forward_request(request, f"/policies/{policy_id}/activate")
 
 
 @router.put("/policies/{policy_id}/deactivate", response_model=PolicyDetail, summary="Deactivate a policy")
 async def deactivate_policy_proxy(
-    policy_id: UUID, request: Request, current_user: dict[str, Any] = Depends(get_current_user),
+    policy_id: UUID, request: Request,
 ):
     """
     Deactivate this policy. Unless this policy IS the built-in
@@ -353,7 +378,6 @@ async def deactivate_policy_proxy(
 
     404 if the policy doesn't exist, 409 if it exists but isn't currently active.
     """
-    _require_guardrail_admin(current_user)
     return await forward_request(request, f"/policies/{policy_id}/deactivate")
 
 
@@ -364,44 +388,38 @@ async def deactivate_policy_proxy(
     summary="Delete a policy",
 )
 async def delete_policy_proxy(
-    policy_id: UUID, request: Request, current_user: dict[str, Any] = Depends(get_current_user),
+    policy_id: UUID, request: Request,
 ):
     """Delete a stored policy. 409 if it's the currently active policy, or if
     it's the built-in `default-standard-policy` (any version) — that one can
     never be deleted, since it's the fallback every deactivation falls back to."""
-    _require_guardrail_admin(current_user)
     return await forward_request(request, f"/policies/{policy_id}")
 
 
 # --- Proxy Endpoints: Guardrail (system) (module 23 app/routers/system.py) ---
 
 @router.post("/system/enable", response_model=SystemEnabledResponse, summary="Enable guardrail checking globally")
-async def enable_proxy(request: Request, current_user: dict[str, Any] = Depends(get_current_user)):
-    _require_guardrail_admin(current_user)
+async def enable_proxy(request: Request):
     return await forward_request(request, "/system/enable")
 
 
 @router.post("/system/disable", response_model=SystemEnabledResponse, summary="Disable guardrail checking globally")
-async def disable_proxy(request: Request, current_user: dict[str, Any] = Depends(get_current_user)):
-    _require_guardrail_admin(current_user)
+async def disable_proxy(request: Request):
     return await forward_request(request, "/system/disable")
 
 
 @router.post("/system/policy/enable", response_model=PolicyEnabledResponse,
              summary="Enable policy-based LLM checking (/policy/check/llm/*, /debug/policy/check/llm/*)")
-async def enable_policy_proxy(request: Request, current_user: dict[str, Any] = Depends(get_current_user)):
-    _require_guardrail_admin(current_user)
+async def enable_policy_proxy(request: Request):
     return await forward_request(request, "/system/policy/enable")
 
 
 @router.post("/system/policy/disable", response_model=PolicyEnabledResponse,
              summary="Disable policy-based LLM checking (/policy/check/llm/*, /debug/policy/check/llm/*)")
-async def disable_policy_proxy(request: Request, current_user: dict[str, Any] = Depends(get_current_user)):
-    _require_guardrail_admin(current_user)
+async def disable_policy_proxy(request: Request):
     return await forward_request(request, "/system/policy/disable")
 
 
 @router.get("/system/status", response_model=SystemStatus, summary="Current guardrail switch state + active policy")
-async def status_proxy(request: Request, current_user: dict[str, Any] = Depends(get_current_user)):
-    _require_guardrail_admin(current_user)
+async def status_proxy(request: Request):
     return await forward_request(request, "/system/status")

@@ -144,12 +144,14 @@ services:
 
   keycloak-api:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 06-authentication/Dockerfile
     image: raptor/keycloak-api:${RAPTOR_VERSION}
     container_name: raptor-keycloak-api-${RAPTOR_VERSION}
     hostname: raptor-keycloak-api
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       KEYCLOAK_URL: ${KEYCLOAK_URL:-http://keycloak:8080}
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:-admin}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD}
@@ -215,6 +217,10 @@ services:
       ROTATE_HOUR: ${ROTATE_HOUR:-9}
       ROTATE_MINUTE: ${ROTATE_MINUTE:-0}
       TZ: ${TIMEZONE:-Asia/Taipei}
+      # So the rotation email can say which deployment it's from -- with several
+      # hosts/versions running the same realm, a recipient otherwise can't tell
+      # which one a given email's new password belongs to.
+      API_VERSION: ${API_VERSION:-}
     volumes:
       - ./rotate_accounts.txt:/app/rotate_accounts.txt:ro
     entrypoint: ["python", "-m", "app.scripts.rotate_passwords"]
@@ -238,6 +244,11 @@ services:
   keycloak-db-backup:
     image: offen/docker-volume-backup:v2.50.0
     container_name: raptor-keycloak-db-backup-${RAPTOR_VERSION}
+    # own exec-label too: without it offen silently skips the copy-post hook on itself
+    labels:
+      - "docker-volume-backup.exec-label=06-keycloak-db"
+      # a failed seal only warns (as in 01): a failing copy-post fails the run and skips pruning
+      - "docker-volume-backup.copy-post=sh -c 'sh /scripts/backup-seal.sh || echo backup-seal: checksum not recorded >&2'"
     environment:
       EXEC_LABEL: "06-keycloak-db"
       BACKUP_CRON_EXPRESSION: ${KEYCLOAK_BACKUP_CRON:-0 3 * * *}
@@ -267,6 +278,7 @@ services:
       - keycloak-db-backup-staging:/backup/keycloak-db
       # Local/pre-mounted-NFS destination; a mount here at all enables it.
       - ${BACKUP_LOCAL_ARCHIVE_PATH:-./backup-archive-default}:/archive
+      - ../common/backup/backup-seal.sh:/scripts/backup-seal.sh:ro
     depends_on:
       keycloak-db:
         condition: service_healthy

@@ -25,6 +25,8 @@ Note: /guardrail/policy/decide (Module 23 DecideResponse) does not expose
 which guard model answered; `model` is intentionally omitted from the flags.
 Only written when the scan succeeds. An entry whose scan failed or timed out
 gets no `moderation_flags` key at all (fail-open, same as pii_scan.py).
+
+GB-6: no longer reports here (raced Module 25's write) -- returns flagged_chunks for audio_orchestrator_service to report from handle_index_completed(). M09_MODERATION_SCAN_FAIL_MODE=closed (CM-2/CM-3 parity) raises ModerationUnavailable instead of fail-open above.
 """
 from __future__ import annotations
 
@@ -36,7 +38,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 import aiohttp
-from moderation_flag_reporter import report_moderation_flags
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,10 @@ MAX_CONCURRENT_SCANS = 8
 # docstring); text/transcript modality is always screened by Llama Guard 3's S-codes,
 # so this is fixed rather than threaded through from a response that doesn't have it.
 _MODEL = "llama-guard-3"
+
+
+class ModerationUnavailable(Exception):
+    """Raised by scan_entries() when fail_mode="closed" and at least one entry got no verdict."""
 
 
 def _payload(entry: dict[str, Any]) -> dict[str, Any]:
@@ -100,17 +105,15 @@ async def scan_entries(
     guardrail_url: str,
     timeout_ms: int,
     scan_module: str,
-) -> int:
-    """Scan each entry and stamp `moderation_flags` onto its payload.
-
-    Returns the count of entries that came back unsafe.
-    Entries without text (e.g. summary-only entries) are skipped.
-    Never raises.
-    """
+    fail_mode: str = "open",
+) -> tuple[int, list[dict[str, Any]]]:
+    """Scan each entry and stamp `moderation_flags` onto its payload; returns (unsafe_count, flagged_chunks for the caller to report once indexed)."""
+    closed = fail_mode == "closed"
     url = f"{guardrail_url.rstrip('/')}/guardrail/policy/decide"
     timeout = aiohttp.ClientTimeout(total=timeout_ms / 1000)
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_SCANS)
     failures: list[str] = []
+    flagged: list[dict[str, Any]] = []
 
     async def scan(session: aiohttp.ClientSession, entry: dict[str, Any]) -> None:
         text = _chunk_text(entry)
@@ -131,31 +134,29 @@ async def scan_entries(
         version_id = _payload(entry).get("version_id")
         asset_path = _payload(entry).get("asset_path")
         if not flags.get("safe", True) and categories and chunk_id and branch_id and version_id and asset_path:
-            # CM-5 / VIE01-408: report to Module 23's review store, alongside (not
-            # instead of) the moderation_flags just stamped above. Never affects the
-            # caller's own scan result either way.
-            try:
-                await report_moderation_flags(
-                    session, guardrail_url, branch_id=branch_id, version_id=version_id, asset_path=asset_path,
-                    categories=categories, model=_MODEL, chunk_id=chunk_id,
-                )
-            except Exception as exc:  # noqa: BLE001 -- must never affect this chunk's own scan result
-                logger.warning("[moderation-flag] report failed for %s: %s", chunk_id, exc)
+            flagged.append({
+                "chunk_id": chunk_id, "branch_id": branch_id, "version_id": version_id,
+                "asset_path": asset_path, "categories": categories,
+            })
 
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             await asyncio.gather(*(scan(session, entry) for entry in entries))
-    except Exception as exc:  # noqa: BLE001 -- "never raises" contract; per-entry errors already isolated in scan()
+    except Exception as exc:
         logger.warning(
             "[moderation-scan] scan aborted, indexing without moderation flags: %s", exc
         )
-        return 0
+        if closed:
+            raise ModerationUnavailable(str(exc)) from exc
+        return 0, []
 
     if failures:
         logger.warning(
             "[moderation-scan] %d of %d entries not scanned (indexed without moderation_flags)",
             len(failures), len(entries),
         )
+        if closed:
+            raise ModerationUnavailable(f"{len(failures)} of {len(entries)} entries got no verdict")
 
     unsafe_count = sum(
         1 for e in entries
@@ -173,4 +174,4 @@ async def scan_entries(
         len(failures),
         # ↑ No chunk text in logs — AC requirement
     )
-    return unsafe_count
+    return unsafe_count, flagged

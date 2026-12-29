@@ -34,6 +34,12 @@ V = get_settings().api_version
 SUB = "restricted-user-1"
 
 
+@pytest.fixture(autouse=True)
+def _no_guardrail(monkeypatch):
+    """These tests are about the restriction middleware, not guardrail screening."""
+    monkeypatch.setattr(get_settings(), "gr_enabled", False)
+
+
 # ── Which requests count as writes ──────────────────────────────────────────
 
 @pytest.mark.parametrize("method, path", [
@@ -100,17 +106,14 @@ class _FakeClient:
         return await self.request("POST", url)
 
 
-class _Redis:  # the rate limiter's incr/expire, always under the limit
-    def pipeline(self):
+class _Redis:  # the sliding-window rate limiter's pipeline, always under the limit
+    def pipeline(self, transaction=True):
         class _Pipe:
-            async def incr(self, key):
-                pass
-
-            async def expire(self, key, seconds):
-                pass
+            def __getattr__(self, name):  # zremrangebyscore / zadd / zcard / pexpire
+                return lambda *a, **kw: self
 
             async def execute(self):
-                return [1, True]
+                return [0, 1, 1, True]  # ZCARD (index 2) = 1 request in the window
 
         return _Pipe()
 
@@ -122,7 +125,7 @@ def gw(monkeypatch):
 
     user = {"sub": SUB}
 
-    def _verify(request, settings=None):
+    async def _verify(request, settings=None):
         if not request.headers.get("Authorization"):
             raise deps.HTTPException(status_code=401, detail="Missing Authorization header")
         return dict(user)
@@ -148,15 +151,18 @@ def test_restricted_write_gets_451_with_the_tickets_body(gw):
     client, fake, _ = gw
     r = client.post(f"/api/{V}/chat/chat", json={"message": "hi"}, headers=AUTH)
     assert r.status_code == 451
-    assert r.json() == {"reason": "processing_restricted"}
+    # BF05-17 / VIE01-442: a problem document; the documented `reason` is kept.
+    assert r.json()["reason"] == "processing_restricted"
+    assert r.json()["type"] == "urn:raptor:error:processing_restricted" and r.json()["status"] == 451
     assert fake.calls == []  # never reached the backend
     [headers] = fake.status_calls  # asked Module 33 for the Keycloak attribute, for the JWT sub
     assert headers["X-User-ID"] == SUB and "X-Internal-Token" in headers
 
 
-def test_legacy_alias_write_is_blocked_too(gw):
+@pytest.mark.parametrize("path", ["/api/0.3/chat/chat", "/api/0.4/chat/chat"])
+def test_legacy_alias_write_is_blocked_too(gw, path):
     client, _, _ = gw
-    r = client.post("/api/0.3/chat/chat", json={"message": "hi"}, headers=AUTH)
+    r = client.post(path, json={"message": "hi"}, headers=AUTH)
     assert r.status_code == 451
 
 
@@ -190,5 +196,6 @@ def test_unreadable_attribute_refuses_the_write(gw, error):
     fake.status_error = error
     r = client.post(f"/api/{V}/chat/chat", json={"message": "hi"}, headers=AUTH)
     assert r.status_code == 503
-    assert r.json() == {"reason": "processing_restriction_check_unavailable"}
+    assert r.json()["reason"] == "processing_restriction_check_unavailable"
+    assert r.json()["status"] == 503
     assert fake.calls == []

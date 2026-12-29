@@ -30,7 +30,8 @@ that Authentication/Identity/Authorization already rejected (auth_error_var set)
 not screened: ExceptionMapping aborts it, and an unauthenticated caller must not be
 able to use the gateway to reach Module 23.
 
-Only the request is screened: the responses (search hits, chat tokens) are not.
+Only the request is screened: the responses (search hits) are not. The one exception is the
+Chat reply, which ChatService screens itself (services/chat_service.py).
 """
 from __future__ import annotations
 
@@ -90,7 +91,8 @@ def _with_field(request, field: str, text: str):
 
 class GuardrailInterceptor(grpc.aio.ServerInterceptor):
     def __init__(self, guardrail_url: str, timeout_s: float, http_client: httpx.AsyncClient | None = None):
-        self._decide_url = f"{guardrail_url.rstrip('/')}/guardrail/policy/decide"
+        self.guardrail_url = guardrail_url.rstrip("/")
+        self._decide_url = f"{self.guardrail_url}/guardrail/policy/decide"
         self._timeout_s = timeout_s
         self._http = http_client or httpx.AsyncClient()
 

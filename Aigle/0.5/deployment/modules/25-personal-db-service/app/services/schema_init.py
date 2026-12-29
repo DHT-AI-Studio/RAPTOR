@@ -18,6 +18,7 @@ LSM_VECTOR METADATA{dimensions,similarity}; ARRAY_OF_FLOATS; sparse = two props
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 
 from app.core.config import settings
@@ -178,6 +179,7 @@ def _ddl(dim: int, sim: str) -> list[str]:
         "CREATE PROPERTY TemporalFact.source_sentence IF NOT EXISTS STRING",
         "CREATE PROPERTY TemporalFact.evidence_offsets IF NOT EXISTS STRING",
         "CREATE PROPERTY TemporalFact.confirmed_active_at IF NOT EXISTS LONG",   # ms; only when e_state = ongoing
+        "CREATE PROPERTY TemporalFact.confirmed_active_hi IF NOT EXISTS LONG",   # ms; the confirmation's end, for its precision
         "CREATE PROPERTY TemporalFact.derived IF NOT EXISTS BOOLEAN",        # inferred by reasoning, not stated
         "CREATE PROPERTY TemporalFact.support_ids IF NOT EXISTS LIST",       # fact_ids a derived fact rests on
         "CREATE PROPERTY TemporalFact.network_version IF NOT EXISTS STRING",
@@ -185,6 +187,7 @@ def _ddl(dim: int, sim: str) -> list[str]:
         "CREATE PROPERTY TemporalFact.media_end_ms IF NOT EXISTS LONG",      # claim was said
         "CREATE PROPERTY TemporalFact.extractor_version IF NOT EXISTS STRING",   # P12: which extractor wrote it
         "CREATE PROPERTY TemporalFact.links IF NOT EXISTS STRING",       # P15: JSON qualitative links, for reasoning
+        "CREATE PROPERTY TemporalFact.ref_terms IF NOT EXISTS LIST OF STRING",   # P16: reference.fact_keys
 
         # ================= edges (all reference Chunk; media-agnostic) =================
         "CREATE EDGE TYPE HAS_CHUNK IF NOT EXISTS",           # Source → Chunk
@@ -272,6 +275,10 @@ def _ddl(dim: int, sim: str) -> list[str]:
         "CREATE INDEX IF NOT EXISTS ON TemporalFact (s_state) NOTUNIQUE",
         # migration_version is only ever compared with <> (backfill), never by range.
         "CREATE INDEX IF NOT EXISTS ON TemporalFact (migration_version) NOTUNIQUE",
+        # P16: a reference word finds the facts that have it by key (reference.fact_keys)
+        "CREATE INDEX IF NOT EXISTS ON TemporalFact (ref_terms BY ITEM) NOTUNIQUE",
+        # counting one source's facts (a reference resolved within a source_filter), and every per-source read
+        "CREATE INDEX IF NOT EXISTS ON TemporalFact (source_version_id) NOTUNIQUE",
     ]
 
 
@@ -469,28 +476,47 @@ def _face_ddl(dim: int, sim: str) -> list[str]:
     ]
 
 
-async def initialize_face_schema(client: ArcadeDBClient, database_name: str) -> None:
-    """Apply only the people / identity layer. Idempotent. Databases created before
-    this layer existed get it on their first face write (identity_store.py) rather
-    than through a one-off migration of every user's database."""
-    statements = _face_ddl(settings.face_vector_dim, settings.vector_similarity)
+SCHEMA_MARK = "raptorSchema"
+
+
+def schema_digest(statements: list[str]) -> str:
+    return hashlib.sha256("\n".join(statements).encode()).hexdigest()[:16]
+
+
+async def _stored_digest(client: ArcadeDBClient, db: str, type_name: str) -> str | None:
+    try:
+        rows = await client.query(db, "SELECT custom FROM schema:types WHERE name = :n", {"n": type_name})
+    except Exception as exc:  # noqa: BLE001 -- unreadable marker just means re-apply the idempotent DDL
+        logger.warning(f"[schema] could not read {type_name} schema marker on {db}: {exc}")
+        return None
+    return ((rows[0].get("custom") or {}).get(SCHEMA_MARK)) if rows else None
+
+
+async def _apply_layer(client: ArcadeDBClient, db: str, type_name: str, statements: list[str], label: str) -> None:
+    """Run a layer's DDL unless the digest stored on its anchor type already matches."""
+    digest = schema_digest(statements)
+    if await _stored_digest(client, db, type_name) == digest:
+        logger.debug(f"[schema] {label}schema on {db} is current ({digest})")
+        return
     for stmt in statements:
-        await client.command(database_name, stmt, ignore_exists=True)
-    logger.info(f"[schema] initialized {len(statements)} face DDL statements on {database_name}")
+        await client.command(db, stmt, ignore_exists=True)
+    await client.command(db, f"ALTER TYPE {type_name} CUSTOM {SCHEMA_MARK} = '{digest}'")
+    logger.info(f"[schema] initialized {len(statements)} {label}DDL statements on {db}")
+
+
+async def initialize_face_schema(client: ArcadeDBClient, database_name: str) -> None:
+    """Apply only the people / identity layer. Idempotent; skipped when its stored digest matches."""
+    await _apply_layer(client, database_name, "Face",
+                       _face_ddl(settings.face_vector_dim, settings.vector_similarity), "face ")
 
 
 async def initialize_job_schema(client: ArcadeDBClient, database_name: str) -> None:
-    """Apply only the temporal job types. Idempotent. Databases created before P12 get them on
-    their first job (temporal_jobs.py), like the people layer on its first face write."""
-    for stmt in _job_ddl():
-        await client.command(database_name, stmt, ignore_exists=True)
+    """Apply only the temporal job types. Idempotent; skipped when its stored digest matches."""
+    await _apply_layer(client, database_name, "TemporalJob", _job_ddl(), "job ")
 
 
 async def initialize_schema(client: ArcadeDBClient, database_name: str) -> None:
-    """Apply the full per-user unified-Chunk schema plus the people layer. Idempotent."""
-    statements = _ddl(settings.vector_dim, settings.vector_similarity)
-    for stmt in statements:
-        await client.command(database_name, stmt, ignore_exists=True)
-    logger.info(f"[schema] initialized {len(statements)} DDL statements on {database_name}")
+    """Apply the full per-user unified-Chunk schema plus the people and job layers. Idempotent."""
+    await _apply_layer(client, database_name, "Chunk", _ddl(settings.vector_dim, settings.vector_similarity), "")
     await initialize_face_schema(client, database_name)
     await initialize_job_schema(client, database_name)

@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
+from raptor_tracing import init_tracing
 
 from app.core.config import settings
 from app.routers import (
@@ -24,19 +25,44 @@ from app.routers import (
     temporal,
 )
 from app.services import embedder, reranker, source_expiry, temporal_jobs
-from app.services.arcadedb_client import ArcadeDBClient
+from app.services.arcadedb_client import ArcadeDBClient, close_arcadedb_pool
 from app.services.audit import close_pool
+from app.services.identity_store import warm_face_schemas
 from app.services.kafka_consumer import drain_graph_extraction_tasks, run_consumer
 from app.services.moderation_flag_consumer import run_moderation_flag_consumer
+from app.services.pg_schema import ensure_schema
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 logger = logging.getLogger("personal_db.main")
 
 
+WARM_RETRY_DELAYS_S = (15, 30, 60, 120, 300)
+
+
+async def warm_model(name: str, get_model, delays=WARM_RETRY_DELAYS_S) -> bool:
+    """Load a model at startup, retrying with backoff (e.g. GPU memory still held by a neighbour's startup)."""
+    for attempt, delay in enumerate((*delays, None), 1):
+        try:
+            await get_model()
+            logger.info("[main] %s model warmed", name)
+            return True
+        except Exception as exc:  # noqa: BLE001 -- download/load failure — log, don't crash the API
+            if delay is None:
+                logger.error("[main] %s model warm-up gave up after %d attempts: %s", name, attempt, exc)
+                return False
+            logger.warning("[main] %s model warm-up attempt %d failed, retrying in %ss: %s", name, attempt, delay, exc)
+            await asyncio.sleep(delay)
+    return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Run the PA-8 Kafka consumer alongside the HTTP server (PD_KAFKA_ENABLED)."""
+    try:
+        await ensure_schema(settings.postgres_dsn)
+    except Exception as exc:  # noqa: BLE001 -- PostgreSQL down: audit/dedup calls fail on their own, the API still serves
+        logger.warning("PostgreSQL schema check failed: %s", exc)
     task = None
     if settings.kafka_enabled:
         client = ArcadeDBClient()
@@ -81,16 +107,18 @@ async def lifespan(app: FastAPI):
     if sweeper:
         await sweeper.start()
 
-    async def _warm(name: str, get_model):
-        try:
-            await get_model()
-            logger.info("[main] %s model warmed", name)
-        except Exception as exc:  # noqa: BLE001 -- download/load failure — log, don't crash the API
-            logger.error("[main] %s model warm-up failed: %s", name, exc)
+    asyncio.create_task(warm_model("embedder", embedder._get_model))
+    asyncio.create_task(warm_model("reranker", reranker._get_model))
 
-    asyncio.create_task(_warm("embedder", embedder._get_model))
-    asyncio.create_task(_warm("reranker", reranker._get_model))
+    async def _warm_faces():
+        try:
+            logger.info("[main] face schema warmed for %d database(s)", await warm_face_schemas(ArcadeDBClient()))
+        except Exception as exc:  # noqa: BLE001 -- ArcadeDB down: the first face request applies it instead
+            logger.warning("[main] face schema warm-up failed: %s", exc)
+
+    face_warm_task = asyncio.create_task(_warm_faces())
     yield
+    face_warm_task.cancel()
     if task:
         task.cancel()
         try:
@@ -113,14 +141,16 @@ async def lifespan(app: FastAPI):
         await temporal_jobs.runner.stop()       # an interrupted job stays running and is resumed at the next start
         temporal_jobs.runner = None
     await close_pool()
+    await close_arcadedb_pool()
 
 
 app = FastAPI(
     title="Raptor 0.4 — Personal DB Service",
-    version="0.5.0",
+    version="0.5.1",
     description="Per-user ArcadeDB database lifecycle and search.",
     lifespan=lifespan,
 )
+init_tracing(app, "personal-db-service")
 
 app.include_router(database.router)
 app.include_router(index.router)         # PA-4 — document/moment indexing

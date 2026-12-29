@@ -6,6 +6,8 @@ edge, created when an entity index request names the chunk it was extracted from
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -47,5 +49,10 @@ class TemporalFactIndexRequest(BaseModel):
     anchor: str | None = None               # how the date was read: explicit | relative | anchored | since
     extractor_version: str | None = None
     links: str | None = None                # JSON [{relation, other}]: what the evidence says it is before / after / during
+    # §5.1 / F1: "since X" -- the end is still ongoing when the evidence was written. confirmed_active_at: that
+    # time (ISO date or timestamp, the source's publish / capture time); without it the end is ongoing with no
+    # confirmed bound. Ignored unless the fact has a start and no time_end.
+    end_state: Literal["ongoing"] | None = None
+    confirmed_active_at: str | None = None
     media_start_ms: int | None = None       # where in a recording the claim was said (video/audio segments)
     media_end_ms: int | None = None

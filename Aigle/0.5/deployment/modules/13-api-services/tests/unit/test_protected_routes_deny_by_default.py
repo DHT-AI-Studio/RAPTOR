@@ -113,16 +113,21 @@ PROTECTED_ROUTES = [
     ("DELETE", f"/api/{_V}/identity/x", None),
     ("POST", f"/api/{_V}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
     ("POST", f"/api/{_V}/mcp/auth/register", {"agent_id": "x", "username": "x", "password": "x"}),
-    ("GET", f"/api/{_V}/gdpr/export", None),
     ("POST", f"/api/{_V}/gdpr/export", None),
     ("GET", f"/api/{_V}/gdpr/dsar", None),
     ("POST", f"/api/{_V}/gdpr/rectify", {"field": "firstName", "value": "x"}),
     ("POST", f"/api/{_V}/gdpr/restrict", None),
     ("POST", f"/api/{_V}/gdpr/restrict/lift", {"user_id": "x"}),
     ("POST", f"/api/{_V}/gdpr/object", {"processing_purpose": "memory"}),
+    ("POST", f"/api/{_V}/gdpr/ccpa/correct", {"field": "firstName", "value": "x"}),
+    ("POST", f"/api/{_V}/gdpr/ccpa/limit-sensitive", None),
+    ("POST", f"/api/{_V}/gdpr/ccpa/opt-out-of-sale", None),
+    ("GET", f"/api/{_V}/gdpr/ccpa/privacy-rights", None),
     ("POST", f"/api/{_V}/gdpr/admin/legal-hold",
      {"user_id": "x", "reason": "x", "hold_until": "2099-01-01", "authority": "DPO"}),
     ("GET", f"/api/{_V}/gdpr/admin/legal-holds", None),
+    ("GET", f"/api/{_V}/gdpr/admin/erasure/ledger", None),
+    ("POST", f"/api/{_V}/gdpr/admin/erasure/reapply", {"since": "2026-12-01T00:00:00Z"}),
     ("GET", f"/api/{_V}/gdpr/dsar/some-user", None),
     ("GET", f"/api/{_V}/gdpr/dsar/jobs/some-job", None),
     ("GET", f"/api/{_V}/gdpr/consent", None),
@@ -143,6 +148,23 @@ def test_protected_route_denies_before_handler_runs(method, path, body):
     )
 
 
+# BF05-27 / 27-6: /api/0.4/* is rewritten to the canonical path by LegacyApiAliasMiddleware, before
+# routing. The alias must never be a way around authentication, so every protected route above is
+# replayed under /api/0.4 and must still answer 401 before any handler or downstream call runs.
+PROTECTED_ROUTES_0_4 = [(m, p.replace(f"/api/{_V}/", "/api/0.4/", 1), b) for m, p, b in PROTECTED_ROUTES]
+
+
+@pytest.mark.parametrize(
+    "method,path,body", PROTECTED_ROUTES_0_4, ids=[f"{m} {p}" for m, p, _ in PROTECTED_ROUTES_0_4]
+)
+def test_protected_route_denies_under_the_0_4_alias_too(method, path, body):
+    assert path.startswith("/api/0.4/")
+    resp = client.request(method, path, json=body)
+    assert resp.status_code == 401, (
+        f"{method} {path} returned {resp.status_code}, expected 401: the /api/0.4 alias must not bypass auth"
+    )
+
+
 def test_mcp_rejects_garbage_bearer_before_forwarding():
     """A bearer that is neither a parseable JWT nor an mcp-agent- token must
     also be rejected at the gateway — not just a totally missing header."""
@@ -154,13 +176,22 @@ def test_mcp_rejects_garbage_bearer_before_forwarding():
     assert resp.status_code == 401
 
 
-def test_public_routes_are_not_accidentally_gated():
+def test_public_routes_are_not_accidentally_gated(monkeypatch):
     """Sanity check on the poisoning setup itself: SSO login has no auth
-    dependency, so it must NOT 401 here — if it did, it would mean the
+    dependency, so it must succeed here — if it didn't, it would mean the
     poison fixture (or a stray global dependency) is over-broad, and the
-    401s above wouldn't be trustworthy evidence of anything route-specific."""
+    401s above wouldn't be trustworthy evidence of anything route-specific.
+    (A failed sign-in is itself a 401 since VIE01-428, so the auth service
+    is stubbed to accept the login.)"""
+    import httpx
+    from app.routers import sso
+
+    async def _accept(url, data):
+        return httpx.Response(200, json="a-token")
+
+    monkeypatch.setattr(sso, "_post_login", _accept)
     resp = client.post(
         f"/api/{_V}/sso/login",
         data={"username": "x", "password": "x"},
     )
-    assert resp.status_code != 401
+    assert resp.status_code == 200

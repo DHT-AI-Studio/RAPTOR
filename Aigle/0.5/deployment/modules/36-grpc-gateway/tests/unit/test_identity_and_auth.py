@@ -224,3 +224,22 @@ async def test_authz_skipped_when_identity_already_rejected():
     finally:
         await channel.close()
         await server.stop(grace=None)
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    (401, "UNAUTHENTICATED"),   # session no longer valid
+    (403, "PERMISSION_DENIED"),
+    (502, "UNAVAILABLE"),       # Module 06: Keycloak itself failed -- not the caller's token
+    (503, "UNAVAILABLE"),
+])
+@pytest.mark.asyncio
+async def test_authz_maps_module06_status(status, expected):
+    import grpc
+    import httpx
+    from interceptors.authz import AuthorizationInterceptor
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(status)))
+    details = type("D", (), {"method": "/raptor.v1.RaptorService/Search",
+                             "invocation_metadata": (("authorization", "Bearer t"),)})()
+    code, _ = await AuthorizationInterceptor(auth_service_url="http://auth", http_client=client)._check(details)
+    assert code == getattr(grpc.StatusCode, expected)

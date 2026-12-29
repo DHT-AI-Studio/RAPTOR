@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "raptor-grpc-client"
-version = "0.5.0"
+version = "0.5.1"
 description = "Generated Python stubs for the Raptor gRPC gateway (raptor.v1.RaptorService)"
 readme = "README.md"
 requires-python = ">=3.10"

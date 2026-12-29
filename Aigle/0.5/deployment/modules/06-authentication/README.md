@@ -71,8 +71,8 @@ at the next scheduled rotation.
 
 ```
 # one "username:email" per line, # for comments
-alice:alice@dhtsolution.group
-bob:bob@dhtsolution.group
+alice:alice@example.com
+bob:bob@example.com
 ```
 
 The `email` is just where the new password gets sent — it doesn't have
@@ -84,12 +84,14 @@ Useful right after adding a brand-new account, instead of waiting for
 the next scheduled weekday:
 
 ```bash
+RAPTOR_VERSION=0.5   # the value in the root .env
+
 # rotate everyone in the list right now
-docker exec -e ROTATE_RUN_ONCE=1 raptor-password-rotator \
+docker exec -e ROTATE_RUN_ONCE=1 raptor-password-rotator-${RAPTOR_VERSION} \
     python -m app.scripts.rotate_passwords
 
 # rotate just one account, leave everyone else untouched
-docker exec -e ROTATE_RUN_ONCE=1 -e ROTATE_ONLY=alice raptor-password-rotator \
+docker exec -e ROTATE_RUN_ONCE=1 -e ROTATE_ONLY=alice raptor-password-rotator-${RAPTOR_VERSION} \
     python -m app.scripts.rotate_passwords
 ```
 
@@ -107,6 +109,43 @@ docker compose -f 06-authentication/docker-compose.yml up -d
 
 `rotate_accounts.txt` is the one exception — it's bind-mounted, so
 editing it needs neither a rebuild nor a restart.
+
+## Built-in realm role grants (startup sync)
+
+`app/sync_resources.py` (run `--apply` by `keycloak-api`'s lifespan on every start, best-effort)
+first creates each realm role in `DESIRED_REALM_ROLES` that the realm lacks (every admin role:
+`a2a-admin`, `training-admin`, `model-admin`, `guardrail-admin`, `gdpr-admin` and `moderation-admin`),
+then makes sure each account in `DESIRED_REALM_ROLE_GRANTS` holds its realm roles.
+Currently `dht_developer` holds every admin role: `guardrail-admin` (needed for the
+`/guardrail/*` admin routes that Module 13 and Module 23 gate on that role), `a2a-admin` (needed
+to register and manage A2A peer agents through Module 13's `/a2a/agents/*` write routes),
+`training-admin` (`/training/*`'s `target_branch_id` override), `model-admin`
+(setting the default model and downloading models/datasets), `gdpr-admin` (`/gdpr/*`
+admin routes, including erasing any user and the erasure ledger) and `moderation-admin` (the
+moderation-flag review API). The account has **no password** in the realm import, so it can't sign
+in until someone sets one in Keycloak; on a host reachable from outside, leave it without one or
+give it a strong password, since it can erase any user. The realm import
+creates and grants them on a brand-new realm; the sync does it on an existing one. Additive only:
+it never removes or changes a role. Restart `keycloak-api` to apply; the log shows `OK`,
+`DIFF … → applied` or `SKIP` (user or role missing) per role and account.
+
+The realm no longer defines the `inference` / `finetune` OIDC client scopes. Nothing requested
+them and they never controlled access: UMA decides access through the role policies on
+`raptor:inference:resource` / `raptor:fine-tuning:resource`. Realms created before the change
+keep the two unused scopes until they are rebuilt; that has no effect.
+
+## UMA resource URIs (startup sync)
+
+The same `sync_resources.py` run also reconciles `raptor:inference:resource` and
+`raptor:fine-tuning:resource`'s `uris` against `DESIRED_RESOURCES`, which builds each path from
+the live `API_VERSION` env var (e.g. `/api/0.5/training/*`) rather than a hardcoded number --
+unlike the role grants above, this one's a full replacement, not additive, so a stale version
+left over from an older `API_VERSION` gets removed, not just supplemented. The realm-import JSON
+deliberately does **not** hardcode a version in these two resources' `uris` (only the
+version-independent `/API/finetune/*` / `/API/inference/*` entries survive there) -- the sync
+fills in the real paths on first startup either way, so a hardcoded version here would only ever
+be a stale placeholder a future `API_VERSION` bump forgets to update (confirmed: that's exactly
+what the `/api/0.4/*` entries this replaced had become).
 
 ## GDPR Consent
 
@@ -152,12 +191,13 @@ can't edit their own consent attributes from the account console, which would
 bypass the consent history. The same change from the command line:
 
 ```bash
-docker exec raptor-keycloak /opt/keycloak/bin/kcadm.sh config credentials \
+RAPTOR_VERSION=0.5   # the value in the root .env
+docker exec raptor-keycloak-${RAPTOR_VERSION} /opt/keycloak/bin/kcadm.sh config credentials \
     --server http://localhost:8080 --realm master \
     --user "$PERMANENT_MASTER_ADMIN_USER" --password "$PERMANENT_ADMIN_PASSWORD"
-docker exec raptor-keycloak /opt/keycloak/bin/kcadm.sh get users/profile -r dhtsolution > up.json
+docker exec raptor-keycloak-${RAPTOR_VERSION} /opt/keycloak/bin/kcadm.sh get users/profile -r dhtsolution > up.json
 # set "unmanagedAttributePolicy": "ADMIN_EDIT" at the top level of up.json, then:
-docker exec -i raptor-keycloak /opt/keycloak/bin/kcadm.sh update users/profile -r dhtsolution -f - < up.json
+docker exec -i raptor-keycloak-${RAPTOR_VERSION} /opt/keycloak/bin/kcadm.sh update users/profile -r dhtsolution -f - < up.json
 ```
 
 ### 2. Registration webhook
@@ -254,8 +294,10 @@ with a second `-f`.
    (fixing the token issuer) *and* the gateway's `GATEWAY_KEYCLOAK_PUBLIC_URL` -- the gateway just
    copies this one value verbatim, it doesn't rebuild its own URL from it, so there's nothing else to
    set or get wrong here.
-5. `GATEWAY_PUBLIC_URL=https://<host>:8013`, then restart the gateway. This one has no equivalent to
-   copy from -- fill it in directly, in the same env file as the rest of this section. Check what the
+5. `GATEWAY_PUBLIC_URL=https://<host>:8013` and `GATEWAY_BIND_ADDR=127.0.0.1`, then recreate the gateway
+   (`docker compose up -d` in `13-api-services`). The first has no equivalent to copy from -- fill it in
+   directly, in the same env file as the rest of this section. The second refuses plain http on 8012 from
+   other machines (see the paragraph on the gateway's plain port below). Check what the
    gateway got with `docker exec raptor-api-gateway-<version> env | grep GATEWAY_.*PUBLIC_URL`.
 6. Redeploy Module 06 the normal way -- `./deploy.sh -m 06` (or plain `docker compose up -d` in this
    directory) -- nothing TLS-specific about this step: step 3 is what brings `raptor-tls-proxy` up and
@@ -282,9 +324,10 @@ block and send the `X-Forwarded-*` headers Keycloak trusts here. The admin conso
 Docker Compose v2.24.4 or later (`ports: !override`). Anything on another machine that called
 `http://<host>:8080` must move to `https://<host>:8443`.
 
-The gateway's plain port (`PORT_API_GATEWAY`, 8012) belongs to Module 13's compose file and stays open,
-because existing clients still use it. Once they have moved to `https://<host>:8013`, block 8012 for
-other machines in the host firewall.
+The gateway's plain port (`PORT_API_GATEWAY`, 8012) belongs to Module 13's compose file. With
+`GATEWAY_BIND_ADDR=127.0.0.1` it is published on the host's loopback only, so other machines get
+"connection refused" on plain http and must use `https://<host>:8013`; the proxy reaches the gateway over
+the docker network. Leave it unset only while existing clients still need 8012.
 
 ### Certificates
 
@@ -298,9 +341,76 @@ other machines in the host firewall.
   so the browser must run there too. Over SSH, forward the port from the machine with the browser:
   `ssh -L 53682:localhost:53682 <user>@<machine running claude>`.
 
-Rehearsed on tmp34 on 2026-10-29. Keycloak 26.6.2 and the gateway sat behind this nginx at a LAN
-address with a throwaway CA. Claude Code 2.1.312 on a second machine completed `/mcp` → Authenticate
+Rehearsed with Keycloak 26.6.2 and the gateway behind this nginx at a LAN address with a
+throwaway CA. Claude Code 2.1.312 on a second machine completed `/mcp` → Authenticate
 ("Got new credentials"), and the gateway accepted the token (JWT and UMA permission).
+
+## Creating a service client (`POST /admin/keycloak/client`, tag `Client`)
+
+Creates a confidential client for server-to-server use (`client_credentials`):
+**Client authentication** ON (`publicClient=false`), **Service account roles** ON
+(`serviceAccountsEnabled=true`); standard flow, implicit flow and direct access grants OFF.
+Needs an **admin token** (`POST /SSO/login` with `realm_name=master`, `client_id=admin-cli`).
+
+```bash
+curl -X POST "http://<host>:8800/admin/keycloak/client?realm_name=dhtsolution" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"client_id": "svc-example", "client_secret": "<at least 16 random characters>"}'
+```
+
+- `201` → `{"message", "client_id", "id"}` (`id` is Keycloak's internal UUID). The secret is never
+  echoed or logged.
+- Keycloak errors pass through: `409` client already exists, `401` bad token, `403` not an admin.
+- Not set by this endpoint: audience mapper, roles for the service account, access-token lifespan.
+  Add those in Keycloak (for a Module 23 caller see `23-guardrail-service/README.md`).
+
+### Getting a token (`GET /admin/keycloak/client/token`, tag `Client`)
+
+A service fetches its own access token (`client_credentials`) with its Client ID and Client Secret.
+No admin token is needed; the credentials are the authentication. They are sent as **HTTP Basic**,
+not in the URL, so the secret stays out of access logs.
+
+```bash
+curl -u "$CLIENT_ID:$CLIENT_SECRET" \
+  "http://<host>:8800/admin/keycloak/client/token?realm_name=dhtsolution"
+```
+
+- `200` → `{"access_token", "token_type", "expires_in"}` (no refresh token). The response carries
+  `Cache-Control: no-store`; do not cache it beyond `expires_in` (300 s for the `svc-*` clients).
+- `401` wrong Client ID/Secret (Keycloak's reason is in `detail`) or missing credentials;
+  `400` for example when the client has Service account roles off.
+- Neither the secret nor the token is logged.
+
+### Authenticating another service (`GET /admin/keycloak/client/authenticate`, tag `Client`)
+
+Flow: (1) create the client (`POST …/client`), (2) service A gets a token (`GET …/client/token`) and
+sends it to service B as `Authorization: Bearer <token>`, (3) B forwards that same token to this
+endpoint to learn who A is.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN_FROM_A" \
+  "http://<host>:8800/admin/keycloak/client/authenticate?realm_name=dhtsolution&audience=raptor-guardrail"
+```
+
+- `200` → `{"authenticated": true, "client_id", "subject", "audience", "roles", "expires_in"}`.
+  `audience` (optional query) requires the token's `aud` to contain it. The token is never echoed.
+- `401` missing, malformed, expired, bad signature, wrong issuer or audience, or an unknown signing
+  key; `403` valid token that is not a service-account token (e.g. an end-user token);
+  `502` Keycloak's signing keys could not be fetched.
+- Verification is local: RS256 only, signature against the realm JWKS (cached 5 min, refreshed once
+  on an unknown `kid`), `exp` and issuer required (10 s leeway). Needs `PyJWT[crypto]`; rebuild the image.
+- Module 23 calls this endpoint for every caller (`ServiceAuthMiddleware`, `SERVICE_AUTH_VERIFY_URL`),
+  and Module 07 uses `POST …/client` to create its own `svc-07-aiml` client at startup. The client is no
+  longer pre-provisioned in the realm import.
+
+### Authenticating an end user for a backend (`GET /admin/keycloak/user/authenticate`, tag `Client`)
+
+The user-token twin of the endpoint above, for dual-identity calls: a gateway sends its service
+token as `Authorization` and the caller's JWT as `X-User-Authorization`, and the backend (Module 23)
+verifies the user token here before checking roles itself.
+
+- `200` → `{"authenticated": true, "subject", "username", "roles", "expires_in"}` (realm roles).
+- `401` same reasons as above; `403` the token is a service-account token; `502` JWKS unavailable.
 
 ## Configuration
 

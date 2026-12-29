@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     # Module 07 (ASR + inference)
     module07_url: str = "http://raptor-ai-lifecycle-api:8010"
     inference_think: bool = False  # gemma4 "thinking" mode for text-generation calls via module 07
+    inference_num_ctx: int = 262144  # Ollama num_ctx; keep equal to every other caller of the same model
 
     # Compact thresholds (MV-12)
     # threshold = context_window - reserved_output_tokens - buffer_tokens

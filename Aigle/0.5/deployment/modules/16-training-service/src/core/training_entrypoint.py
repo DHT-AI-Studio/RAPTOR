@@ -83,6 +83,7 @@ def main():
         trainer_config = TrainerConfig(**job_config["trainer_config"])
         dataset_config = DatasetConfig(**job_config["dataset_config"])
         task_type = job_config["task_type"]
+        branch_id = job_config.get("branch_id")
 
         logger.info(f"Starting job {args.job_id} task {task_type}")
 
@@ -99,6 +100,7 @@ def main():
             dataset_config=dataset_config,
             cancel_token=token,
             mlflow_uri=args.mlflow_uri,
+            branch_id=branch_id,
         )
 
         metrics = orchestrator.run()

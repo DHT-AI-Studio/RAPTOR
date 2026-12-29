@@ -18,6 +18,7 @@ from fastapi.responses import Response
 
 from app.api.dependencies import get_current_user, get_http_client
 from app.core.config import Settings, get_settings
+from app.core.problem import unreachable_http_exception, upstream_http_exception
 
 router = APIRouter(tags=["Compliance"])
 
@@ -71,11 +72,9 @@ async def compliance_report(
         )
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=exc.response.status_code,
-                            detail=f"Privacy service error: {exc.response.text}") from exc
+        raise upstream_http_exception(exc.response) from exc
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
-                            detail="Could not connect to privacy compliance service.") from exc
+        raise unreachable_http_exception(exc) from exc
     headers = {k: resp.headers[k] for k in _PASS_HEADERS if k in resp.headers}
     return Response(content=resp.content, status_code=resp.status_code,
                     media_type=resp.headers.get("content-type", "application/json"), headers=headers)

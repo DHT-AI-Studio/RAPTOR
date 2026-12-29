@@ -58,6 +58,65 @@ consumer — used for synchronous, blocking calls rather than async job dispatch
 | `audio-diarization` | `PORT_AUDIO_DIARIZATION_SYNC` (8029) | Called by the recognizer above (`DIARIZATION_SYNC_URL`) |
 | `audio-classifier` | `PORT_AUDIO_CLASSIFIER_SYNC` (8039) | Called by the recognizer above (`CLASSIFIER_SYNC_URL`) |
 
+## Processing flow and guardrail timing
+
+The orchestrator's own `state["step"]` field, Kafka-hop by Kafka-hop -- not just the
+guardrail-relevant parts, so a state write at any step is traceable here. Every
+moderation flag is reported exactly once, from `handle_index_completed`, which only
+runs once Module 25's `personal-index-completed` event confirms the Chunk/Source this
+flag refers to actually exists; never earlier.
+
+```mermaid
+stateDiagram-v2
+    [*] --> parallel_processing : handle_audio_processing
+    state parallel_processing {
+        [*] --> Classifier
+        Classifier --> [*]
+        --
+        [*] --> Diarization
+        Diarization --> [*]
+        --
+        [*] --> Recognizer
+        Recognizer --> [*]
+    }
+    parallel_processing --> summary : check_parallel_completion<br/>(all 3 results in)
+    note right of summary
+        audio_summary_service
+        input + output guardrail check -- kept and flagged, not failed
+        -> moderation_flag
+    end note
+    summary --> save : handle_summary_result<br/>update_state (merge) -- moderation_flag
+    note right of save
+        audio_indexer_service
+        per-chunk text scan via scan_entries()
+        M09_MODERATION_SCAN_FAIL_MODE=open (default)
+        -> moderation_flagged_chunks
+    end note
+    save --> indexing : handle_save_result<br/>set_state (FULL REPLACE)<br/>--  explicitly carries moderation_flag + moderation_flagged_chunks
+    indexing --> complete : handle_index_completed<br/>(Module 25 personal-index-completed)
+    note right of complete
+        update_asset_status(active), THEN:
+        _report_summary_flag()
+        _report_flagged_chunks()
+    end note
+    parallel_processing --> error
+    summary --> error
+    save --> error
+    indexing --> error
+    complete --> [*]
+    error --> [*]
+```
+
+| Flag source | Computed in | Reported in |
+|---|---|---|
+| Whole-asset summary flag (kept despite a block, not failed) | `handle_summary_result` | `handle_index_completed` |
+| Per-chunk text scan | indexer's `scan_entries()`, read by `handle_save_result` | `handle_index_completed` |
+
+`handle_service_result`'s dispatch sends `status in ("error", "failed")` (including a
+`FAIL_MODE=closed` guardrail-unavailable failure) straight to `handle_processing_error`
+-- it never reaches `handle_save_result`/`handle_index_completed`, so a failed job can
+never trigger a flag report either.
+
 ## GPU
 
 `audio-recognizer`, `audio-diarization`, `audio-classifier` each reserve one GPU

@@ -12,6 +12,7 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from dotenv import load_dotenv
 from message_utils import create_response_message
 from personal_index_publisher import publish_personal_index
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -53,7 +54,7 @@ class ImageIndexerKafkaHandler:
         
         try:
             async for message in self.consumer:
-                await self.process_message(message.value)
+                await consume(message, self.process_message(message.value))
         finally:
             await self.consumer.stop()
             await self.producer.stop()

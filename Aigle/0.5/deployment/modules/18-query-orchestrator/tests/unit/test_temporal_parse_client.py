@@ -75,6 +75,35 @@ def test_until_parse_is_available_the_interim_regex_reads_the_window():
     assert _classify("What is Android?").temporal_status == "NO_TEMPORAL"
 
 
+# ── TMP-10: the plan's TKG request in contract v2 ───────────────────────────
+
+def test_the_plan_carries_its_tkg_request_in_contract_v2(monkeypatch):
+    _using_parse(monkeypatch, {"status": "RESOLVED", "match": "inside", "keywords": ["Google"],
+                               "window": {"start": "2012-01-01T00:00:00.000+08:00", "end": None},
+                               "reference": None, "reference_relations": None})
+    plan = _classify("What did Google acquire after 2011?")
+    assert plan.tkg == {"version": 2, "timezone": get_settings().timezone, "match": "inside", "keywords": ["Google"],
+                        "window": {"start": "2012-01-01T00:00:00.000+08:00", "end": None}}
+
+
+def test_a_reference_event_is_sent_with_its_relations(monkeypatch):
+    _using_parse(monkeypatch, {"status": "RESOLVED", "window": None, "match": None, "keywords": [],
+                               "reference": "Google acquired Android", "reference_relations": ["after"]})
+    tkg = _classify("What happened after Google acquired Android?").tkg
+    assert (tkg["reference"], tkg["reference_relations"]) == ({"text": "Google acquired Android"}, ["after"])
+    assert "window" not in tkg and "keywords" not in tkg
+
+
+def test_an_unresolved_time_condition_has_no_tkg_request(monkeypatch):
+    _using_parse(monkeypatch, ParseFailure("timeout after 1000 ms"))
+    assert _classify("what happened after 2011").tkg is None
+
+
+def test_a_question_without_a_time_condition_still_gets_a_v2_request():
+    tkg = _classify("What is Android?").tkg
+    assert (tkg["version"], tkg["timezone"]) == (2, get_settings().timezone) and "window" not in tkg
+
+
 # ── the client ──────────────────────────────────────────────────────────────
 
 @pytest.fixture

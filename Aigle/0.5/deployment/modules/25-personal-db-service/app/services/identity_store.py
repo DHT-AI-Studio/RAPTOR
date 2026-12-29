@@ -30,6 +30,7 @@ import logging
 import math
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from app.core.config import settings
 from app.models.face import (
@@ -72,17 +73,47 @@ logger = logging.getLogger("personal_db.identity")
 
 # databases whose face schema has been applied by this process
 _face_schema_ready: set[str] = set()
+# db -> (event loop, lock): concurrent first requests after a restart apply the DDL once, not each
+_face_schema_locks: dict[str, tuple[Any, asyncio.Lock]] = {}
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _face_schema_lock(db: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    entry = _face_schema_locks.get(db)
+    if entry is None or entry[0] is not loop:
+        entry = _face_schema_locks[db] = (loop, asyncio.Lock())
+    return entry[1]
+
+
 async def ensure_face_schema(client: ArcadeDBClient, db: str) -> None:
     """Apply the face layer once per database per process (idempotent DDL)."""
-    if db not in _face_schema_ready:
-        await initialize_face_schema(client, db)
-        _face_schema_ready.add(db)
+    if db in _face_schema_ready:
+        return
+    async with _face_schema_lock(db):
+        if db not in _face_schema_ready:
+            await initialize_face_schema(client, db)
+            _face_schema_ready.add(db)
+
+
+async def warm_face_schemas(client: ArcadeDBClient) -> int:
+    """At startup: apply pending face-layer DDL to every user database that already has the
+    layer, so the first request after a restart doesn't. Databases without it still get it on
+    their first face write."""
+    warmed = 0
+    for db in await client.list_databases():
+        if not db.startswith("user_"):
+            continue
+        try:
+            if await face_schema_present(client, db):
+                await ensure_face_schema(client, db)
+                warmed += 1
+        except Exception as exc:  # noqa: BLE001 -- one bad database must not stop the others
+            logger.warning("face schema warm-up failed for %s: %s", db, exc)
+    return warmed
 
 
 async def face_schema_present(client: ArcadeDBClient, db: str) -> bool:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import uuid
 from datetime import datetime
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -55,9 +56,9 @@ async def get_dsar(
 
 
 @router.get("/jobs/{job_id}")
-async def get_job(job_id: str, request: Request):
+async def get_job(job_id: uuid.UUID, request: Request):  # BF05-9: 422 for a non-UUID, before any query
     assembler: DSARAssembler = request.app.state.dsar_assembler
-    job = await assembler.get_job(job_id)
+    job = await assembler.get_job(str(job_id))
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return job

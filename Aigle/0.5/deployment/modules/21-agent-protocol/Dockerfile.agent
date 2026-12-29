@@ -11,13 +11,20 @@ RUN pip install --no-cache-dir \
     loguru \
     python-dotenv \
     "a2a-sdk[http-server]==0.3.26" \
-    sentence-transformers
+    opentelemetry-api==1.46.1 \
+    opentelemetry-sdk==1.46.1 \
+    opentelemetry-exporter-otlp-proto-http==1.46.1 \
+    opentelemetry-instrumentation-asgi==0.67b1 \
+    opentelemetry-instrumentation-httpx==0.67b1
 
 # shared modules (models + a2a_helpers)
-COPY app/models.py .
-COPY app/a2a_helpers.py .
+COPY 21-agent-protocol/app/models.py .
+COPY 21-agent-protocol/app/a2a_helpers.py .
 
 # all agent scripts
-COPY agents/ .
+COPY 21-agent-protocol/agents/ .
+# Shared tracing helper; outside /app so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
 
 # CMD is overridden per-agent in docker-compose.yml

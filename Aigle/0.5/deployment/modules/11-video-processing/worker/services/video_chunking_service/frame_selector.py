@@ -69,6 +69,59 @@ def extract_frames(video_path: str, start: float, end: float, output_dir: str) -
     return [os.path.join(output_dir, f) for f in frames]
 
 
+def _run_ffmpeg(cmd: list[str], timeout: float) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(cmd, check=False, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def extract_moment_frames(moments: list[dict[str, Any]], video_path: str) -> list[list[str]]:
+    """One ffmpeg pass over the whole video at FRAME_SAMPLE_FPS instead of one per moment (each paying
+    process start, CUDA init and a seek); frames are handed to the moment whose [start, end) holds them.
+    A moment left with no frames gets [] and select_keyframes() extracts it the per-moment way."""
+    if not moments:
+        return []
+    work = os.path.join(os.path.dirname(moments[0]["output_dir"]), "all_frames")
+    os.makedirs(work, exist_ok=True)
+    pattern = os.path.join(work, "f_%07d.jpg")
+    timeout = 120 + float(moments[-1]["end_time"])
+    gpu = ["ffmpeg", "-y", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-noautorotate", "-threads", "4",
+           "-i", video_path, "-vf", f"fps={FRAME_SAMPLE_FPS},hwdownload,format=nv12",
+           "-frame_pts", "1", "-q:v", "2", pattern]
+    cpu = ["ffmpeg", "-y", "-i", video_path, "-vf", f"fps={FRAME_SAMPLE_FPS}", "-frame_pts", "1", "-q:v", "2", pattern]
+    frames: list[str] = []
+    for cmd in (gpu, cpu):
+        result = _run_ffmpeg(cmd, timeout)
+        frames = sorted(f for f in os.listdir(work) if f.startswith("f_") and f.endswith(".jpg"))
+        if result is not None and result.returncode == 0 and frames:
+            break
+        logger.warning(f"Single-pass frame extraction ({'gpu' if cmd is gpu else 'cpu'}) failed, "
+                       f"{'retrying on CPU' if cmd is gpu else 'falling back to per-moment extraction'}")
+        for f in frames:
+            os.remove(os.path.join(work, f))
+        frames = []
+
+    per_moment: list[list[str]] = [[] for _ in moments]
+    starts = [float(m["start_time"]) for m in moments]
+    for f in frames:
+        t = int(f[2:-4]) / FRAME_SAMPLE_FPS
+        i = next((k for k in range(len(moments) - 1, -1, -1) if starts[k] <= t), None)
+        if i is None or t >= float(moments[i]["end_time"]):
+            os.remove(os.path.join(work, f))
+            continue
+        out_dir = os.path.join(moments[i]["output_dir"], "frames")
+        os.makedirs(out_dir, exist_ok=True)
+        dst = os.path.join(out_dir, f"frame_{len(per_moment[i]) + 1:04d}.jpg")
+        os.replace(os.path.join(work, f), dst)
+        per_moment[i].append(dst)
+    try:
+        os.rmdir(work)
+    except OSError:
+        pass
+    return per_moment
+
+
 def laplacian_variance(path: str) -> float:
     """Higher value = sharper frame."""
     img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
@@ -92,18 +145,18 @@ def histogram_similarity(path_a: str, path_b: str) -> float:
     return float(cv2.compareHist(hist_a, hist_b, cv2.HISTCMP_CORREL))
 
 
-def select_keyframes(moment: dict[str, Any]) -> list[str]:
+def select_keyframes(moment: dict[str, Any], frames: list[str] | None = None) -> list[str]:
     """
-    Extract frames, score by sharpness, then greedily select diverse keyframes:
-    each additional keyframe must be visually different enough from already selected ones.
+    Extract frames (unless *frames* already holds this moment's), score by sharpness, then greedily select
+    diverse keyframes: each additional keyframe must be visually different enough from already selected ones.
     """
-    output_dir = os.path.join(moment["output_dir"], "frames")
-    frames = extract_frames(
-        moment["video_path"],
-        moment["start_time"],
-        moment["end_time"],
-        output_dir,
-    )
+    if not frames:
+        frames = extract_frames(
+            moment["video_path"],
+            moment["start_time"],
+            moment["end_time"],
+            os.path.join(moment["output_dir"], "frames"),
+        )
 
     if not frames:
         logger.warning(f"No frames extracted for moment {moment['moment_index']}")

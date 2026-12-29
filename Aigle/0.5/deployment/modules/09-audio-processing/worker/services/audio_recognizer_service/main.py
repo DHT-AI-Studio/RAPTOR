@@ -36,10 +36,12 @@ sys.path.append(os.path.join(_services_dir, "audio_summary_service"))
 SYNC_API_PORT  = int(os.getenv("PORT_AUDIO_SYNC_API", "8019"))
 INFERENCE_URL  = os.getenv("INFERENCE_URL",  "http://raptor-ai-lifecycle-api:8010")
 INFERENCE_MODEL = os.getenv("INFERENCE_MODEL", "gemma4:12b")
+INFERENCE_NUM_CTX = int(os.getenv("INFERENCE_NUM_CTX", "262144"))
 
 import sync_api
 from audio_recognition import AudioRecognitionClient
 from audio_summary import AudioSummary
+from config import ASYNC_PROCESSING_CONFIG
 from kafka_handler import AudioRecognizerKafkaHandler
 
 
@@ -51,11 +53,11 @@ async def main():
     summarizer = AudioSummary(
         model_name=INFERENCE_MODEL,
         inference_url=INFERENCE_URL,
+        num_ctx=INFERENCE_NUM_CTX,
     )
 
-    # max_workers=1 serializes GPU inference across Kafka consumer and sync API
     thread_pool = concurrent.futures.ThreadPoolExecutor(
-        max_workers=1, thread_name_prefix="AudioRecognition"
+        max_workers=ASYNC_PROCESSING_CONFIG["shared_pool_workers"], thread_name_prefix="AudioRecognition"
     )
 
     sync_api.init(recognition_client, summarizer, thread_pool)

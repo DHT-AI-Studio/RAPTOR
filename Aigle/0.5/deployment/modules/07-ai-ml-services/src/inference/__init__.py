@@ -19,7 +19,7 @@ from .spec import (
     canonicalize_task,
 )
 
-__version__ = "3.0.0"
+__version__ = "0.5.1"
 
 __all__ = [
     "RUNTIME_HF",

@@ -5,6 +5,7 @@ apiVersion: 1
 
 datasources:
   - name: Prometheus
+    uid: prometheus
     type: prometheus
     access: proxy
     url: http://raptor-prometheus:9090
@@ -14,9 +15,32 @@ datasources:
       timeInterval: "15s"
 
   - name: Loki
+    uid: loki
     type: loki
     access: proxy
     url: http://raptor-loki:3100
     editable: false
     jsonData:
       maxLines: 1000
+      timeout: 300              # seconds; Grafana's 30 s default is shorter than Loki's query_timeout
+      derivedFields:              # a log line's trace_id=<id> (raptor_tracing) opens the trace
+        - name: TraceID
+          matcherRegex: 'trace_id=(\w{32})'
+          datasourceUid: tempo
+          url: '$${__value.raw}'
+
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://raptor-tempo:3200
+    editable: false
+    jsonData:
+      nodeGraph:
+        enabled: true
+      tracesToLogsV2:             # a span's "Logs for this span": every container's lines carrying the trace id
+        datasourceUid: loki
+        spanStartTimeShift: '-1m'
+        spanEndTimeShift: '1m'
+        customQuery: true
+        query: '{container_name=~".+"} |= "trace_id=$${__trace.traceId}"'

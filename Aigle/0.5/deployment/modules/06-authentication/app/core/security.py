@@ -1,4 +1,3 @@
-import jwt
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
@@ -17,18 +16,9 @@ class APIsecurity:
         request_path = request.url.path
         user_token = token.credentials
 
-        try:
-            claims = jwt.decode(user_token, options={"verify_signature": False})
-            iss = claims.get("iss", "")
-            realm_name = iss.split("/realms/")[-1] if "/realms/" in iss else None
-        except jwt.exceptions.PyJWTError:
-            raise HTTPException(status_code=401, detail="Invalid token format")
-
-        if not realm_name:
-            raise HTTPException(status_code=401, detail="Cannot determine realm from token issuer")
-
-        permission = KeycloakAuthentication.check_permission_by_uri(
-            realm_name=realm_name,
+        permission = await KeycloakAuthentication.check_permission_by_uri(
+            client=request.app.state.http_client,
+            realm_name=settings.KEYCLOAK_REALM,
             user_token=user_token,
             resource_uri=request_path,
             # The resource server holding the API's UMA resources, not the token's azp: a token

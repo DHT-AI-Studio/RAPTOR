@@ -12,13 +12,14 @@ class AgentCardService:
     def __init__(self):
         self.settings = get_settings()
     
-    def build(self) -> dict[str, Any]:
+    def build(self, base_url: str) -> dict[str, Any]:
+        """base_url: the gateway's public base URL (config.public_base_url)."""
         return {
             "id":          self.settings.agent_id,
             "name":        self.settings.agent_name,
-            "version":     "0.5.0",
+            "version":     "0.5.1",
             "description": "Multimodal RAG + Knowledge Graph platform gateway",
-            "endpoint":    self.settings.agent_endpoint,
+            "endpoint":    base_url,
             "capabilities": [
                 "document_rag",
                 "video_rag",

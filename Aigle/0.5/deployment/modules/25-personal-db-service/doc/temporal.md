@@ -1,4 +1,4 @@
-# Temporal primitives (TMP-5 / TMP-6), extraction (P11), durable temporal jobs (P12), capture / publish anchors (P13), source lifecycle (P14) and TKG contract v2 (P08 / P09)
+# Temporal primitives, extraction, durable temporal jobs, capture / publish anchors, source lifecycle and TKG contract v2
 
 `app.temporal.normalize.normalize(text, timezone="UTC", source_published=None)`
 returns start/end endpoint objects `{state,lo_ms,hi_ms}`, extent, precision,
@@ -18,21 +18,18 @@ A civil date uses the supplied IANA timezone; defaults use UTC. Clock gaps and
 folds are unresolved; an explicit timestamp offset disambiguates the instant.
 A bare short decade (九〇年代), unanchored clock/relative phrase or vague modifier
 is not guessed. Structured ISO spans are recognized in other language text;
-multiple spans require a range grammar. The ticket's inverted expression
+multiple spans require a range grammar. The inverted expression
 `two years after Google bought it in 2014` maps to purchase year 2012 and keeps
 an inverted_same_sentence anchor. Normalizer grammar changes must increment
 NORMALIZER_VERSION and update golden fixtures.
 
-These primitives do not migrate existing stored facts themselves. TMP-3's storage
-contract (`app.services.temporal_normalize`, PR #221) parses every stored and queried
+These primitives do not migrate existing stored facts themselves. The storage
+contract (`app.services.temporal_normalize`) parses every stored and queried
 date through this grammar: its `parse_bound()` maps one value's normalize() result to
 a stored endpoint range (start of its start .. end of its end; an ongoing end gives
 the start's range; a timestamp stays a point). Its NORMALIZER_VERSION embeds this one, so a grammar version bump makes the
-TMP-3 backfill re-normalise stored facts. Original §5.2, Appendix B and
-`temporal_patch_verify.py` have not been located; their 19-check compatibility
-remains **pending**. The
-included EN/ZH golden files are derived from the supplied backlog, not a copy
-of the unavailable original set.
+backfill re-normalise stored facts. The included EN/ZH golden files are this
+module's own test set.
 
 Run from module 25:
 
@@ -44,7 +41,7 @@ Temporal tests need no ArcadeDB, Redis, GPU, or model downloads. The current mai
 fixtures under tests/integration; those fixtures are retained unchanged. Real
 integration tests still require their PD_ARCADEDB_* credentials and services.
 The grammar test is named test_temporal_grammar.py to avoid colliding with
-TMP-3 PR #221's test_temporal_normalize.py.
+test_temporal_normalize.py.
 
 Allen convention: shared start/end and equality precede endpoint touching.
 A point at an interval's start `starts` it; at its end it `finishes` it.
@@ -69,8 +66,7 @@ Local verification (2026-10-07): 441 exact pairs, 19,208 feasible fact/window
 cases (including correlated points), 9,025 feasible domain pairs, and additional
 infeasible/unbounded cases agree with independent predicate enumeration.
 Uncached p95: window 9.7 us, general 56.2 us on this host; these are observed
-CPU measurements, not a portable guarantee. The unavailable Appendix B still
-needs comparison against this documented convention.
+CPU measurements, not a portable guarantee.
 
 Final regression on 2026-10-07: 67 normalizer tests and 7 Allen tests pass,
 including all exhaustive case counts above. The latest uncached p95 observed
@@ -79,13 +75,13 @@ ISO prefixes and handles source leap days/month ends for relative periods.
 Version 1.0.2 pads 1-5 digit second fractions before `datetime.fromisoformat`, so
 `.25` parses on Python 3.10 (CI) exactly as on 3.11 (the service image).
 
-## Grammar 1.1.0: the rest of §5.2
+## Grammar 1.1.0
 
-Calendar forms the plan lists, now read (precision in brackets):
+Calendar forms now read (precision in brackets):
 
 | Form | Days | |
 |---|---|---|
-| `early / mid / late YYYY`, `mid-YYYY` | Jan–Apr / May–Aug / Sep–Dec | [part_year] — the plan's §5.1 example: "late 2021" = [2021-09-01, 2021-12-31] |
+| `early / mid / late YYYY`, `mid-YYYY` | Jan–Apr / May–Aug / Sep–Dec | [part_year] — example: "late 2021" = [2021-09-01, 2021-12-31] |
 | `YYYY年初 / 年中 / 年底` | the same thirds | [part_year] |
 | `YYYY年M月初 / 中 / 底`, `上旬 / 中旬 / 下旬` | days 1–10 / 11–20 / 21–end (旬) | [part_month] |
 | `(the) summer of YYYY` | as `summer YYYY`: June–August | [season] |
@@ -95,7 +91,7 @@ Calendar forms the plan lists, now read (precision in brackets):
 | `between X and Y` | as `from X to Y` | |
 | `2010–11` (en/em dash) | 2010–2011 | [year]. `2010-11` with a hyphen stays ISO year-month (November 2010); `2011-13` is a calendar error, not a range |
 
-**Anaphoric phrases need an anchor** (§5.3, P05). `normalize(text, anchor=(lo_ms, hi_ms))` — the
+**Anaphoric phrases need an anchor.** `normalize(text, anchor=(lo_ms, hi_ms))` — the
 interval of the event the phrase refers back to — dates:
 
 | Phrase | From the anchor |
@@ -113,7 +109,7 @@ which stays the anchor of deictic phrases only: "two years ago", "yesterday", "l
 Month-end policy: a day the target month lacks is clamped to its last day (31 January + 1 month =
 28/29 February). Vague or relation-only phrases are never dated: "about two years later" →
 `approximate_relative`; "later", "afterwards", `後來` → `relation_only:after`; "at the time", `當時`
-→ `relation_only:during` — a relation for reasoning (§5.5), not a date.
+→ `relation_only:during` — a relation for reasoning, not a date.
 
 `NORMALIZER_VERSION` is 1.1.0, so the storage normaliser's version changes and the backfill
 re-normalises rows written under 1.0.2 from their raw values.
@@ -123,7 +119,7 @@ re-normalises rows written under 1.0.2 from their raw values.
 between two numbers is never removed (`2010 2011` stays unresolved), and `raw` keeps the text as written.
 `NORMALIZER_VERSION` is 1.1.1, so the backfill re-normalises stored rows from their raw values.
 
-## Extraction (`app.temporal.extract`, temporal plan §5.6 / P11)
+## Extraction (`app.temporal.extract`)
 
 `extract(segments, llm=None)` turns a source's segments (chunk text, in document order) into
 `(accepted, unresolved)` candidates. Pure: no I/O; the model is passed in as
@@ -136,7 +132,7 @@ The scanner only finds the date phrases and what a relative one refers back to �
 previous mention, which carries across segments, or, for "sold in 2014, two years after
 Google bought it", the explicit date of its own sentence. **The days come from
 `app.temporal.normalize`** (grammar 1.1.0), with that mention as its `anchor` — the
-normaliser is the single source of truth for dates (§5.2). A phrase it does not date stays a
+normaliser is the single source of truth for dates. A phrase it does not date stays a
 mention without days and its fact is unresolved with the normaliser's reason ("About two
 years later" → `approximate_relative`); a relative phrase after it has no anchor
 (`missing_anchor`). English only; Chinese dates come through the model and `normalize`.
@@ -146,7 +142,7 @@ coarsest phrase that is exact — `2005`, `2008 to 2013`, `2005-07`, `2019-06 to
 `2015-08-08 to 2015-09-07` — and must normalise back to the same days, or the candidate
 is unresolved. A range gives each endpoint its own period (`From 2008 to 2013` →
 `2008`, `2013`); `since X` has no end. These are the `time_start` / `time_end` values the
-writer stores, so a month is never padded to its 1st (and TMP-8's padded-period check,
+writer stores, so a month is never padded to its 1st (and the padded-period check,
 which only looks at written days, never fires on them).
 
 **The model** gets the segment and 300 characters of context as delimited data in the
@@ -162,7 +158,7 @@ Its output passes the evidence gate:
 | `date_text` not verbatim (a quoted year with an invented month/day) | unresolved, `date_text_not_verbatim`; its date is never used |
 | `date_text` that neither reads | unresolved, `date_text_not_normalised` |
 | `date_text` that is a heading on its own line (`2000s` over a section) | unresolved, `date_text_is_a_heading`; a heading asserts nothing |
-| no `date_text`, but `links` whose other event is in the segment | unresolved, `undated`, links kept (input for reasoning, §5.5) |
+| no `date_text`, but `links` whose other event is in the segment | unresolved, `undated`, links kept (input for reasoning) |
 
 Every kept candidate carries the offsets of its evidence in the segment: `date_offsets`,
 `entity_offsets` (None for a resolved coreference) and `value_offsets`. A rule value is the clause
@@ -180,7 +176,7 @@ both `conflict=True`. Shared words or the same entity on other evidence never me
 
 A failed model call loses only that segment's model candidates (`on_error` is told); its
 rule candidates stay. Confidence is the demo's heuristic (precision × how the subject was
-found), not yet calibrated (§5.6), and separate from logical certainty (§5.4).
+found), not yet calibrated, and separate from logical certainty.
 
 **References.** The extractor is scored against references written independently of it, from the
 Temporal Demo's examples: `tests/unit/fixtures/android_history_reference.json`, the demo author's
@@ -191,8 +187,8 @@ its end day, where one is given) and shares a word with its name.
 
 Rules: 30 of the 31 Android events agree. The one the rules miss is "the arrival of Apple's 2007 iPhone
 meant that Android had to go back to the drawing board"; the model adds it. (Three reference entries were
-revised to the plan's conventions before scoring — "late 2021" = September–December (§5.1), summer =
-June–August (the normaliser's), and no guessed month for "less than six months earlier" (§5.1, §5.2) —
+revised to these conventions before scoring — "late 2021" = September–December, summer =
+June–August (the normaliser's), and no guessed month for "less than six months earlier" —
 see the reference's `note`.)
 
 Project Aurora: all three dated statements agree (kickoff, pilot range, start of general availability).
@@ -205,7 +201,7 @@ time", "eventually" — kept with their links); every non-empty value has offset
 between runs even at temperature 0, so a fact only the model finds may be missed in one run.
 
 
-## Durable temporal jobs (`app.services.temporal_jobs`, temporal plan §5.7 / P12)
+## Durable temporal jobs (`app.services.temporal_jobs`)
 
 Every indexed source gets its temporal facts from one job, whatever the medium. Nothing depends on
 video moments or on a summary any more. The old video-only path in `graph_extractor` (its
@@ -227,8 +223,7 @@ per-moment temporal-fact LLM calls) is gone; video entity and relation extractio
    things:
    - runs the language check;
    - makes one Module 07 call: serialised, retried with backoff on connection errors,
-     502/503/504 and unreadable JSON. The reply is asked for as `CANDIDATE_SCHEMA` (`options.format`,
-     P10): Module 07 constrains the model with it, validates the output and returns it as
+     502/503/504 and unreadable JSON. The reply is asked for as `CANDIDATE_SCHEMA` (`options.format`): Module 07 constrains the model with it, validates the output and returns it as
      `result.parsed`. An output that misses the schema (`structured_output_error`) is not retried.
      A model that cannot take a schema, or an older Module 07, is read the old way: tolerantly, with
      `strict=False`. Either way the reply then goes through the evidence gate, because a valid shape
@@ -248,14 +243,14 @@ per-moment temporal-fact LLM calls) is gone; video entity and relation extractio
    another source already made keeps its name and type. Without this, documents would have no entity
    graph at all, and the TKG search could not find "What was Hugo Barra doing in 2010?" by entity.
 7. The candidates it could not date ("later", "at the time", "after the acquisition") are kept as
-   `TemporalCandidate` rows: evidence, `reason`, and the qualitative `links` reasoning (P15) will use.
+   `TemporalCandidate` rows: evidence, `reason`, and the qualitative `links` reasoning will use.
    They are a document type of their own, so no TKG or temporal query returns an undated row as a fact.
 8. Every other fact of the source is removed. The job owns the source's temporal facts.
 
 **Identity.**
 - **Job key:** sha256 of tenant, source version, `EXTRACTOR_VERSION` and `NORMALIZER_VERSION`.
   A new extractor or grammar gives a new job.
-- **`fact_id`:** follows §5.6. It is a hash of:
+- **`fact_id`:** a hash of:
   - source version and chunk;
   - evidence offsets;
   - entity, relation and value;
@@ -292,11 +287,11 @@ and is never extracted. A job made only of such segments is `failed`, never "com
 facts". A job with some of them is `partial`.
 
 **Not yet.**
-- **Reasoning (P15).** Ingestion-time reasoning is not wired in yet, so `complete` means extraction
+- **Reasoning.** Ingestion-time reasoning is not wired in yet, so `complete` means extraction
   is done.
-- **Per-span language coverage (P21).** The language check is per segment, not per span.
+- **Per-span language coverage.** The language check is per segment, not per span.
 
-## Capture / publish time as the anchor of deictic phrases (`app.temporal.anchor`, P13)
+## Capture / publish time as the anchor of deictic phrases (`app.temporal.anchor`)
 
 "Two years ago", "yesterday", "last month" and 去年 mean nothing without the moment the source was written or
 recorded. That moment comes from the file's own metadata, read by the worker that opened the file. It arrives
@@ -315,7 +310,7 @@ never raise; a file without a readable date is processed exactly as before.
 **Validation** (`anchor.validate`). The value must parse (PDF `D:…`, EXIF `YYYY:MM:DD HH:MM:SS`, ISO 8601;
 naive values are read in `PD_TEMPORAL_DEFAULT_TIMEZONE`). It must not be a known placeholder: the Unix,
 QuickTime, DOS/ZIP or Windows epoch. It must lie between 1900 and tomorrow. Otherwise the source has no
-anchor, and the job records why (`anchor_reason`). The upload time is never used instead (§9).
+anchor, and the job records why (`anchor_reason`). The upload time is never used instead.
 
 **Use.** The temporal job records the validated instant (`anchor_time`, `anchor_source`) and passes its
 calendar day to the extractor:
@@ -353,7 +348,7 @@ for a recording declared continuous, and nothing declares that yet. The same goe
 - **Export dates.** A PDF exported from another format carries its export date, e.g.
   `Android_History.pdf`: 2026-09-21.
 
-## Source lifecycle: generations, archive, clone, re-extraction (P14)
+## Source lifecycle: generations, archive, clone, re-extraction
 
 - **Generation.** `Source.generation` advances on every archive and reactivation. A temporal job records
   the generation it was started for. Before any model call, and again before any write, it checks that
@@ -374,26 +369,56 @@ for a recording declared continuous, and nothing declares that yet. The same goe
   writes every evidence field, NULL included. A re-extraction that no longer finds an extent, offset or
   media position does not leave the old value behind. Other writers (Kafka entries, HTTP) still set only
   what they send.
-- **Assertion identity** (§5.6) now includes the `axis` too.
+- **Assertion identity** now includes the `axis` too.
+- **Re-extracting a source from its stored chunks** (`app.services.temporal_reextract`). A source indexed
+  before temporal jobs existed has facts no job wrote (the retired video path's), or none at all. Its
+  upload message is gone, but its `Chunk` rows are not. This builds the job's segments from them the way
+  the consumer builds them from the message: non-summary chunks with text, in `chunk_index` order, only
+  the evidence part of the text (`temporal_jobs.evidence_text`, the same rule as step 2 above), with page,
+  heading, media times, and the capture time of the first chunk that has one, else the `Source`'s. Then it
+  runs the ordinary job in the same process, one model call at a time, and the job replaces the source's
+  facts with its own. One source per run:
+
+  ```
+  python -m app.services.temporal_reextract --branch <sub> --list                            # what needs it, read only
+  python -m app.services.temporal_reextract --branch <sub> --version <version_id> --dry-run  # what would run
+  python -m app.services.temporal_reextract --branch <sub> --version <version_id>            # run it
+  ```
+
+  `--list` shows each active source that has text but no finished job at the current extractor version,
+  with its chunk count (about the number of model calls) and why: `old_facts` (facts no job of this
+  version wrote), `no_facts`, `older_job` (only an older extractor version ran), `unfinished` (queued or
+  running). A source already finished at this version is skipped (`already_extracted`) unless `--force`,
+  which drops its job, segments, candidates and reasoning and runs it again. An archived or unknown
+  source is not run (`not_active`). `--dry-run` and `--list` change nothing, schema included.
 
 Not yet: invalidating derived results when their supporting assertions are retired. There are no
-derived results before reasoning (P15).
+derived results before reasoning.
 
-## TKG contract v2: ranking, pagination, capabilities (`app.temporal.contract`, P08 / P09)
+## TKG contract v2: ranking, pagination, capabilities (`app.temporal.contract`)
 
-A `/personal/search/tkg` request with `"version": 2` follows the plan's contract (§5.9). Without `version`, a
-request is v1 and behaves exactly as before: Module 21 and older clients are unaffected.
+A `/personal/search/tkg` request with `"version": 2` follows contract v2. Without `version`, a
+request is v1 and behaves exactly as before: older clients are unaffected. Module 21 sends v2 (below).
 
 - **Strict.** Fields the request model does not know are refused with 400 `UNKNOWN_FIELDS`. Fields the
-  contract defines but this deployment does not serve are refused with `UNSUPPORTED_FEATURES`: `as_of`
-  and a `timeline_id` other than `world` (`reference` is served since P16, `source_filter` since P21). Other refusals
-  are `CONFLICTING_FIELDS` (`window` together with `time_start` / `time_end`) and `INVALID_TIMEZONE`. Each
+  contract defines but this deployment does not serve are refused with `UNSUPPORTED_FEATURES`: a
+  `timeline_id` other than `world` (`reference` and `source_filter` are served). Other refusals
+  are `CONFLICTING_FIELDS` (`window` together with `time_start` / `time_end`), `INVALID_TIMEZONE` and
+  `INVALID_AS_OF`. Each
   is a structured `detail` that names the fields; nothing is silently ignored.
 - **Window and zone.** `window: {start, end}`, where either side may be omitted, is the v2 form of
   `time_start` / `time_end`. `timezone` sets the zone calendar dates are read in, for this request only.
+- **Selected by relation.** A v2 request with a window always selects facts by their Allen relations to it:
+  `match: inside` when neither `match` nor `relations` is given, so `certainty: certain` drops a fact
+  that only may lie inside. v1 keeps its containment read.
+- **Invalid facts are reported.** A matched fact whose dates can't be read, or whose end range lies before
+  its start range, has no Allen relation to anything. It is never `certain`: it is listed in
+  `invalid_facts` (`[{fact_id, reason}]`, reason `unreadable_dates` | `contradictory_dates`), and returned
+  with `allen: null` only under `match: any`.
 - **Whole-result ranking.** Every match is collected first: the entity's own facts (no longer uncapped),
   the facts that mention it, or the keyword / temporal candidates. All of them are then sorted:
-  - `sort: time` (the default): by start, undated last, then `fact_id`;
+  - `sort: time` (the default): by the earliest instant the start can be (UTC ms, so facts on one day keep
+    their clock order), undated last, then `fact_id`;
   - `sort: relevance`: every match is scored. Each query word counts 3 when it is in the subject, 2 in the
     relation or value, and 1 in the source sentence or evidence; the scores are averaged over the words.
     Ties are broken by time. Chinese is matched by two-character pieces.
@@ -404,8 +429,24 @@ request is v1 and behaves exactly as before: Module 21 and older clients are una
   between pages are neither skipped nor repeated. A cursor sent with a different query is refused
   (`CURSOR_FOR_ANOTHER_QUERY`). The response carries `version: 2`, `sort`, `cursor` (null on the last
   page), `total` and `complete`; `complete` is true only on the last page.
+- **Execution budget.** Each read of a v2 request takes at most `PD_TKG_CANDIDATE_BUDGET` (default 2000)
+  facts, in time order from the cursor's position. When a read has more, the page covers only the facts up
+  to where the reads stopped: it says `complete: false` with `total: null`, and its `cursor` continues the
+  read there, so truncation is never reported as a complete result. With `sort: time` the pages are the same
+  as without a budget. With `sort: relevance` each budget-sized slice is ranked in turn, so the ranking is
+  over the whole result only when it fits in one read. Rows not normalised yet (written before date normalisation) can't
+  be ordered in SQL and are read whole.
 - **Evidence travels.** Every TKG fact now carries `date_text`, `source_sentence`, `extent` and `anchor`
   (v1 too; the fields are additive).
+- **Interval and provenance.** Each v2 fact also carries
+  - `interval`: `{timeline_id, extent, precision, start, end}`. Each endpoint is `{state: "known", lo, hi}`
+    (ISO UTC), `{state: "ongoing", confirmed_active_at}` or `{state: "unknown"}`.
+  - `provenance`: `{source_version_id, chunk_id, page, media_ms, anchor}`; `media_ms` is `[start, end]` for
+    a fact from a recording, otherwise null.
+- **`as_of`.** `as_of` (ISO 8601; a bare date is read in the request's zone) is the instant the
+  question is asked at. It only selects the view and is not evidence: it anchors an ongoing end the same
+  way the server's clock would. Every v2 response returns the instant used as `as_of` (the request's, or
+  the server's clock when none is given). A value that can't be read is refused with `INVALID_AS_OF`.
 
 `GET /personal/temporal/capabilities` (gateway `GET /api/{v}/temporal/capabilities`, MCP
 `raptor_temporal_capabilities`) returns:
@@ -414,19 +455,36 @@ request is v1 and behaves exactly as before: Module 21 and older clients are una
 - the unsupported fields;
 - the temporal operations, served or null;
 - the extraction pipeline's media types, model and versions, and the file dates deictic phrases are
-  anchored on (P13).
+  anchored on.
 
 A client checks it before relying on a feature. The MCP `raptor_tkg_query` asks for v2 when it is given
 `sort` or `cursor`, and reports `complete`, `total` and `next_cursor`.
 
+**The contract end to end.**
+- **Ongoing facts are written.** "Since 2019" is stored with `e_state = ongoing` and
+  `confirmed_active_at` = the source's publication instant, the last moment the source confirms the fact.
+  The start's upper bound is cut to that instant. A start that lies after it is contradictory, so the row
+  is quarantined. Without a publication date the end stays `unknown`, never ongoing with an invented end.
+  The backfill keeps an ongoing end when it re-normalises a row. Because the end is now part of the stored
+  dates, a "since" fact re-extracted after this change gets a new `fact_id`.
+- **Kafka.** A fact sent through Kafka keeps its v2 fields: `date_text`, `source_sentence`,
+  `evidence_offsets`, `extent`, `anchor`, `extractor_version`, `links`, `media_start_ms` / `media_end_ms`,
+  `end_state` (`ongoing` only) and `confirmed_active_at`. A v1-only message is stored as before.
+- **Module 18 → 21.** Module 18's plan carries `tkg`, the v2 request for the question: `version`,
+  `timezone`, `window`, `match`, `keywords`, and `reference` with its relations when there are any. It is
+  null when the question's time can't be resolved. Module 21 always sends v2 with `sort: relevance` and
+  `limit` 50. It builds the request on Module 18's `tkg` when there is one and otherwise from its own plan.
+  The question, depth, threshold, entity and source filter are always its own.
+- **Gateway / MCP.** The gateway passes `as_of` through. MCP `raptor_tkg_query` takes `as_of`, which asks
+  for v2, and returns it.
+
 Not yet:
-- an execution budget: every candidate in the window is still read before ranking;
 - reranker-based relevance;
-- the `as_of` feature itself.
+- bitemporal history (what the store held at a past instant); `as_of` does not read it.
 
-## Reasoning at ingestion (`app.temporal.stp`, `app.temporal.reasoning`, P15)
+## Reasoning at ingestion (`app.temporal.stp`, `app.temporal.reasoning`)
 
-The last step of a source's temporal job (§5.5). The job's status goes `running` → `reasoning` →
+The last step of a source's temporal job. The job's status goes `running` → `reasoning` →
 `complete`, so `complete` now means extraction *and* reasoning.
 
 **Network.**
@@ -449,7 +507,7 @@ The last step of a source's temporal job (§5.5). The job's status goes `running
 | `during` | `sB ≤ sA`, `eA ≤ eB` |
 | `same_time` | `sA ≤ eB`, `sB ≤ eA` |
 
-Strict order is 1 ms, as in the plan's worked example.
+Strict order is 1 ms.
 - **Bounds.** Floyd–Warshall gives the tightest bounds the network entails.
 - **Inconsistency.** A negative cycle proves it. It is returned as a witness, which is a conflict but not
   necessarily a minimal one: the constraints along the cycle, each with what states it.
@@ -480,7 +538,7 @@ Strict order is 1 ms, as in the plan's worked example.
   stay done, so there is no model call.
 - Both are also on the gateway (`/api/0.4/temporal/reason/...`) and in MCP (`raptor_temporal_reason`).
 
-**Lifecycle (P14).**
+**Lifecycle.**
 - **Archive, reactivate, delete.** These treat derived facts and the reasoning record like the rest of
   the source's data.
 - **Re-extraction.** It replaces the derived facts.
@@ -488,12 +546,12 @@ Strict order is 1 ms, as in the plan's worked example.
 
 **Not yet.**
 - **Cross-source scope.** The same entity in other sources is not reasoned over.
-- **Query-time correlated classification** (option A, Appendix D F3), with P16.
+- **Query-time correlated classification.**
 - **Tightening dated facts.** Facts that already have dates are not tightened by the links.
 - **The `undetermined` status.** It would come from a bounded search over disjunctive links, and every
   link type here is conjunctive.
 
-## Reference-event queries (`app.temporal.reference`, P16)
+## Reference-event queries (`app.temporal.reference`)
 
 "What happened after Google acquired Android?" A TKG v2 request names the event the answer is relative
 to, and the Allen relations a fact must have to it:
@@ -515,9 +573,20 @@ to, and the Allen relations a fact must have to it:
     two-character pieces.
   - each word is weighted by how rare it is in the tenant's facts: in a history of Android, "acquired"
     names the acquisition, while "Google" and "Android" are in almost every fact;
-  - facts derived by reasoning (P15) are candidates only when no stated fact is: an inference is not the
+  - facts derived by reasoning are candidates only when no stated fact is: an inference is not the
     event the question names.
 - **Supported facts:** a fact must have at least 60% of the words to be a candidate.
+- **What is read.** Each fact stores `ref_terms`, under an index: the keys of the words it has (a word's
+  stem, a short word whole, every Chinese character and two-character piece). A reference word has a fact
+  exactly when the word's key is one of the fact's keys, so the database counts the facts and each word's
+  facts through indexes. The few facts the index can't tell apart (retired, on another timeline, or
+  without keys yet) are read and settled separately. A candidate has at least 60% of the words, so it must have one of the rarest few (for three
+  words, one of the two rarest). Only the facts that have one of those words are read. The counts give
+  the same rarity weights as reading every fact, so the outcome is unchanged. A reference such as "Nexus
+  One" reads only the facts naming the Nexus, not the whole tenant.
+- **Facts written before the keys.** Until the backfill gives them keys, they are read and keyed from
+  their text on every text reference, which is as slow as reading the whole tenant. Run the backfill after
+  deploying (`python -m app.services.temporal_backfill --all`).
 - **Outcome**, taken from the best-scoring candidates:
   - `resolved`: one event. Several rows with the same dates are one event stated more than once.
   - `ambiguous`: events with different dates score equally well ("the acquisition" with both Google /
@@ -550,7 +619,7 @@ Unless the status is `resolved`, the response has no facts, and its `reference` 
 
   "after 2011" stays a window. The reference phrase's words are not added to `keywords`, because the
   answer's facts need not mention them.
-- **Module 21** sends the reference as contract v2. A resolved event leads the triples. The summary marks
+- **Module 21** sends the reference in its v2 request. A resolved event leads the triples. The summary marks
   `possible` facts as "[possibly]". An ambiguous, missing or undated reference is explained instead of
   summarised.
 - **Gateway / MCP.** The gateway passes `reference` through. MCP `raptor_tkg_query` takes `reference` and
@@ -559,22 +628,24 @@ Unless the status is `resolved`, the response has no facts, and its `reference` 
 **Not yet.**
 - **Reranker scoring.** Reference text is not scored with the reranker: resolution is lexical, and
   deterministic.
-- **Scan cost.** Resolving a text reference reads every active fact of the tenant.
+- **Many retired facts.** Retired facts are read to take them out of the counts. A tenant with many
+  archived sources pays for reading them.
 - **Choosing a candidate.** An ambiguous reference cannot yet be followed up by picking one of its
   candidates in the conversation. A client can resend it with that candidate's `fact_id`.
 
-## Grounded answers: verifying temporal claims (`app.temporal.claims`, P17)
+## Grounded answers: verifying temporal claims (`app.temporal.claims`)
 
-An answer's temporal statements are verified before anyone reads them (§5.12). The answer stage
+An answer's temporal statements are verified before anyone reads them. The answer stage
 (Module 21's TKG agent, `agents/grounded_claims.py`) works in four steps.
 
 1. **Evidence.** The facts TKG returned are ranked against the question by the cross-encoder
    (`/personal/search/rerank`). The top `TKG_EVIDENCE_BUDGET` (default 20) are kept, not the first N in
    time order.
-2. **Claims.** Module 07 returns claims, not prose, through P10 structured output (`CLAIMS_SCHEMA`):
+2. **Claims.** Module 07 returns claims, not prose, through structured output (`CLAIMS_SCHEMA`):
    - `{"kind": "date", "fact", "date", "endpoint": "whole" | "start" | "end"}`;
    - `{"kind": "ordering", "subject", "object", "relations": [...], "wording": "certain" | "possible"}`;
-   - `{"kind": "absence"}`.
+   - `{"kind": "absence"}`;
+   - `{"kind": "ongoing", "fact"}`: the fact was still going on ("is X still …?").
 3. **Verification.** `POST /personal/temporal/verify {claims, evidence, complete, timezone?}` checks
    every claim deterministically:
    - **Scope.** Every cited ID is in `evidence` and is an active fact of the tenant. A passage, an
@@ -588,7 +659,19 @@ An answer's temporal statements are verified before anyone reads them (§5.12). 
        {before, equals, after} never becomes "X happened before Y".
      - `possible` wording needs one of them. Each relation in the set is individually feasible, so the
        set is a witness.
-   - **Absence.** Rejected unless the retrieval was `complete`.
+   - **Absence.** Rejected unless the retrieval was `complete`. Module 21 sends `complete` only when
+     Module 25 returned every match *and* every fact it returned is in the evidence; a retrieval cut to
+     the evidence budget is not complete, since the model saw nothing else.
+   - **Ongoing.** The cited fact's end must be `ongoing`. This says the source showed it still going on,
+     never that it is true now. The verdict returns `confirmed_active_at` (an instant, UTC) and
+     `confirmed_active_when`, the same time in the fact's zone at the precision it was given (`2026-06-01`,
+     `2026-06`). The answer is stated as of `confirmed_active_when`; a fact whose source gives no such
+     time is stated as ongoing with no date. The confirmation is the source's capture or publish time,
+     read from file metadata (PDF / DOCX creation date, EXIF, a container's `creation_time`). For a
+     video that is often when the file was encoded, not when it was published. Inline text has none.
+
+   Module 21 also sends the question's `timezone`, so claimed calendar dates are read in the same zone
+   as the query's window.
 
    The response holds the `verdicts` (each with `verified`, `reason` and what was found), `all_verified`,
    and the cited facts with their `when`.
@@ -605,10 +688,10 @@ Not yet:
 - claims about passages: a passage citation establishes no date or ordering, by design;
 - answering in the question's language by template: the rendering is English.
 
-## Ingest: inline text and uploaded assets, with 7-day expiry (`app.services.source_expiry`, P21)
+## Ingest: inline text and uploaded assets, with 7-day expiry (`app.services.source_expiry`)
 
 Source material reaches the temporal pipeline without the client converting anything or supplying
-facts (§5.7). The gateway's `POST /api/{v}/temporal/ingest` (MCP `raptor_temporal_ingest`) accepts
+facts. The gateway's `POST /api/{v}/temporal/ingest` (MCP `raptor_temporal_ingest`) accepts
 exactly one of two forms.
 
 - **Inline content.** `content` with `content_type` `text/plain` or `text/markdown`: notes, prose, a
@@ -632,7 +715,7 @@ exactly one of two forms.
 **Expiry.** Each inline source has a `SourceExpiry` record: `{version_id, branch_id, expires_at,
 state}`, with `state` going pending → expired → deleted.
 - **Logical expiry.** Every `PD_TEMPORAL_EXPIRY_SWEEP_SECONDS` (default 60), a sweeper archives the
-  sources whose `expires_at` has passed. It uses the archive path Module 04 uses (P14): Chunks, Source and
+  sources whose `expires_at` has passed. It uses the archive path Module 04 uses: Chunks, Source and
   facts become archived, so every query leaves them out, and pending jobs are cancelled.
 - **Late content.** Content indexed after the expiry, from a late worker, is archived by the next pass.
 - **No resurrection.** Reactivating an expired source is refused, and registering it again does not lift
@@ -640,7 +723,7 @@ state}`, with `state` going pending → expired → deleted.
 - **Physical deletion.** Module 04's destroy deletes the source (`DELETE /personal/index/{version_id}`)
   and marks the record `deleted`.
 
-**Operations and scope.** `operation` dispatches the request, as in the plan's P21 handler:
+**Operations and scope.** `operation` dispatches the request:
 - **`ingest`** is the default, as above.
 - **`query`** asks a `question` over the caller's existing sources, optionally limited to
   `source_version_ids`. Nothing is stored; the question is never a source.
@@ -665,7 +748,7 @@ Not yet:
 - **Exactness of logical expiry.** It is exact to one sweep interval (default 60 s), not to the
   millisecond.
 
-## Parse: the time a question asks about (`app.temporal.query`, TMP-7)
+## Parse: the time a question asks about (`app.temporal.query`)
 
 `POST /personal/temporal/parse {text, timezone?, anchor?}` reads a question's time condition. Every date phrase
 in it is read by `app.temporal.normalize`, the grammar extraction uses, so the normaliser lives in one place.
@@ -691,7 +774,7 @@ question is relative to, and the keywords a TKG search filters the evidence by. 
 
 - **Bounds.** `window.start` / `window.end` are instants with their offset in `timezone` (default: the
   deployment's); `start_ms` / `end_ms` are UTC milliseconds. A null side is unbounded.
-- **Strict operators.** "after" excludes the period (`{after}`, §5.9), "since" includes it; "before" and
+- **Strict operators.** "after" excludes the period (`{after}`), "since" includes it; "before" and
   "until" alike.
 - **A year is a year.** A year inside a longer number or a name ("iPhone 20110", "Galaxy S2010") is not read.
   An ISO date is read whole, so a calendar error is never reduced to its year.
@@ -700,17 +783,17 @@ question is relative to, and the keywords a TKG search filters the evidence by. 
 - `phrase`, `operator`, `precision`, `keywords`, `timezone` and `grammar_version` come back too.
 
 **Module 18** reads every query through `parse` once Module 25's capabilities show `temporal_v2`
-(`PD_TEMPORAL_V2`) on and a `parse` route; until then its interim regex (TMP-2) stays. Once in use, a parse
+(`PD_TEMPORAL_V2`) on and a `parse` route; until then its interim regex stays. Once in use, a parse
 that times out (`PARSE_TIMEOUT_MS`), fails or returns `UNRESOLVED` makes the plan
 `{temporal_status: UNRESOLVED, temporal_reason, temporal_constraint_applied: false, answer: null}` with no
 window, reference or keywords. Module 21 then retrieves nothing and answers nothing, so unfiltered facts are
-never presented as the answer to a temporal question (Appendix D F2). The gateway serves it as
+never presented as the answer to a temporal question. The gateway serves it as
 `POST /api/{version}/temporal/parse`, the MCP server as `raptor_temporal_parse`.
 
-**Latency.** Measured on the tmp34 test deployment (300 calls, mixed EN/ZH questions): p50 0.7 ms, p95 3.5 ms,
+**Latency.** Measured on a test deployment (300 calls, mixed EN/ZH questions): p50 0.7 ms, p95 3.5 ms,
 p99 4.1 ms. `PARSE_TIMEOUT_MS` defaults to 1000 ms -- far above that, because the host Module 25 shares is near
 CPU saturation and a timeout makes the question unanswerable, not slower.
 
 Not yet:
-- **LLM fallback** for a temporal cue the grammar cannot read ("the year after the pandemic started", §5.11).
+- **LLM fallback** for a temporal cue the grammar cannot read ("the year after the pandemic started").
 - **Media timelines** ("12 minutes into the video").

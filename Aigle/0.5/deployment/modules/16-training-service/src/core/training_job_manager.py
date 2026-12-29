@@ -39,6 +39,18 @@ gpu_manager = get_gpu_manager()
 def _redis_key(job_id: str) -> str:
     return f"training_job:{job_id}"
 
+
+# list_jobs() used to SCAN every training_job:* key on the platform just to
+# filter by owner afterwards -- O(platform jobs), not O(this user's jobs). A
+# distinct prefix from 09-12/13's own "user_jobs:{branch_id}" index, since
+# this module shares the same Redis instance with them and must not mix its
+# job keys into their index (or vice versa).
+_USER_JOBS_KEY_PREFIX = "training_user_jobs:"
+
+
+def _user_jobs_key(branch_id: str) -> str:
+    return f"{_USER_JOBS_KEY_PREFIX}{branch_id}"
+
 class CancelToken:
     def __init__(self, job_id: str, redis_url: str, redis_password: str):
         self.job_id = job_id
@@ -47,12 +59,18 @@ class CancelToken:
     def is_cancelled(self) -> bool:
         key = _redis_key(self.job_id)
         job = self.redis_client.get(key)
-        data = json.loads(job) if job else {}
+        if job is None:
+            # A force-deleted job's key is gone entirely rather than marked
+            # "cancelled" -- treat that the same way, or a subprocess whose key
+            # was deleted while it was still running would never stop.
+            return True
+        data = json.loads(job)
         return data.get("status") == "cancelled"
 
 
 class TrainingJob:
-    def __init__(self, job_id: str, config: dict[str, Any], gpu_id: int | list[int] = -1):
+    def __init__(self, job_id: str, config: dict[str, Any], gpu_id: int | list[int] = -1,
+                 branch_id: str | None = None):
         self.job_id = job_id
         self.config = config
         self.gpu_id = gpu_id
@@ -61,6 +79,9 @@ class TrainingJob:
         self.end_time: str | None = None
         self.metrics: dict[str, Any] | None = None
         self.model_path: str | None = None
+        # Whose job this is (via Module 13's X-Branch-ID -- see require_caller_identity
+        # in training_api.py). None for jobs persisted before this field existed.
+        self.branch_id = branch_id
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,11 +93,12 @@ class TrainingJob:
             "end_time": self.end_time,
             "metrics": self.metrics,
             "model_path": self.model_path,
+            "branch_id": self.branch_id,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> 'TrainingJob':
-        job = cls(data["job_id"], data["config"], data.get("gpu_id", -1))
+        job = cls(data["job_id"], data["config"], data.get("gpu_id", -1), data.get("branch_id"))
         job.status = data.get("status") or "unknown"
         job.start_time = data.get("start_time")
         job.end_time = data.get("end_time")
@@ -201,6 +223,19 @@ class TrainingJobManager:
         # await self.redis_client.ping()
         logger.info("Async Redis client initialized (cluster=%s).", self._redis_is_cluster)
 
+    async def _index_for_owner(self, job: TrainingJob) -> None:
+        """Best-effort: adds this job's key to its owner's job index so list_jobs()
+        can SMEMBERS instead of scanning every job on the platform. Never raises --
+        losing this index just means that one job falls back to not showing up in
+        a list query (the job's own record, and single-job lookups, are unaffected)."""
+        if not job.branch_id:
+            return
+        try:
+            await self.redis_client.sadd(_user_jobs_key(job.branch_id), _redis_key(job.job_id))
+            await self.redis_client.expire(_user_jobs_key(job.branch_id), self.job_ttl)
+        except Exception as e:  # noqa: BLE001 -- best-effort index, already logged, never raises
+            logger.warning(f"Failed to index job {job.job_id} for owner {job.branch_id}: {e}")
+
     async def _redis_save_worker(self):
         while True:
             try:
@@ -211,6 +246,7 @@ class TrainingJobManager:
                 data = json.dumps(job.to_dict())
                 try:
                     await self.redis_client.set(key, data, ex=self.job_ttl)
+                    await self._index_for_owner(job)
                     if self.backup_dir:
                         loop = asyncio.get_running_loop()
                         await loop.run_in_executor(None, (self.backup_dir / f"{job.job_id}.json").write_bytes, data)
@@ -225,6 +261,7 @@ class TrainingJobManager:
         data = json.dumps(job.to_dict())
         try:
             await self.redis_client.set(key, data, ex=self.job_ttl)
+            await self._index_for_owner(job)
             logger.debug(f"Job {job.job_id} saved to Redis.")
             if self.backup_dir:
                 loop = asyncio.get_running_loop()
@@ -494,34 +531,50 @@ class TrainingJobManager:
             logger.info(f"Job {job_id} state saved to Redis.")
             self._scheduler_wakeup.set()
 
-    def submit_job(self, submission: TrainingJobSubmission) -> str:
-        return self._sync_call(self.async_submit_job(submission))
+    def submit_job(self, submission: TrainingJobSubmission, branch_id: str | None = None) -> str:
+        return self._sync_call(self.async_submit_job(submission, branch_id))
 
-    def get_job(self, job_id: str) -> TrainingJob | None:
-        return self._load_job_from_redis(job_id)
+    def get_job(self, job_id: str, branch_id: str | None = None) -> TrainingJob | None:
+        """`branch_id`, when given, is an ownership filter: a job owned by someone
+        else comes back None, same as a job that doesn't exist -- callers must
+        not be able to tell the two apart. None (the default) returns the job
+        unfiltered, for internal callers that aren't acting on a specific user's
+        behalf."""
+        job = self._load_job_from_redis(job_id)
+        if job is None or (branch_id is not None and job.branch_id != branch_id):
+            return None
+        return job
 
-    def list_jobs(self, status: str | None = None) -> list[dict[str, Any]]:
-        return self._sync_call(self.async_list_jobs(status))
+    def list_jobs(self, status: str | None = None, branch_id: str | None = None) -> list[dict[str, Any]]:
+        return self._sync_call(self.async_list_jobs(status, branch_id))
 
     def get_job_progress(self, job_id: str) -> dict[str, Any] | None:
         return self._sync_call(self.async_get_job_progress(job_id))
-    
-    def delete_job(self, job_id: str, force_cancel: bool = False) -> bool:
-        return self._sync_call(self.async_delete_job(job_id, force_cancel))
 
-    def cancel_job(self, job_id: str) -> bool:
+    def delete_job(self, job_id: str, force_cancel: bool = False, branch_id: str | None = None) -> bool:
+        return self._sync_call(self.async_delete_job(job_id, force_cancel, branch_id))
+
+    def cancel_job(self, job_id: str, branch_id: str | None = None) -> bool:
         with self.lock:
             if job_id in self.pending_queue:
+                # The pending_queue entry already *is* this job's live object (the same one
+                # async_submit_job put there) -- no need to round-trip through Redis for it.
+                # That reload used to go through the blocking _load_job_from_redis(), which
+                # calls _sync_call() and deadlocks when run from _async_loop's own thread
+                # (see _cancel_job_async, used instead of this method wherever that applies).
+                job = self.pending_queue[job_id]
+                if branch_id is not None and job.branch_id != branch_id:
+                    return False
                 del self.pending_queue[job_id]
-                job = self._load_job_from_redis(job_id)
-                if job:
-                    job.status = "cancelled"
-                    self._save_job_to_redis(job)
+                job.status = "cancelled"
+                self._save_job_to_redis(job)
                 self._scheduler_wakeup.set()
                 return True
 
             if job_id in self.running_jobs:
                 job = self.running_jobs[job_id]
+                if branch_id is not None and job.branch_id != branch_id:
+                    return False
                 job.status = "cancelled"
                 self._save_job_to_redis(job)
                 self._scheduler_wakeup.set()
@@ -529,7 +582,33 @@ class TrainingJobManager:
                 return True
         return False
 
-    async def async_submit_job(self, submission: TrainingJobSubmission) -> str:
+    async def _cancel_job_async(self, job_id: str, branch_id: str | None = None) -> bool:
+        """Async-safe equivalent of cancel_job(), for a caller already running on
+        _async_loop's own thread (async_delete_job's force_cancel path). cancel_job()
+        itself can't be reused there: besides the blocking-reload issue the comment
+        above describes, its Redis write is fire-and-forget (queued, not awaited) --
+        a caller that deletes the job's key right afterwards would race that write,
+        which can land *after* the delete and resurrect the key. Awaiting the write
+        here guarantees "cancelled" is actually persisted (so a still-running
+        subprocess's CancelToken sees it) before the delete that follows proceeds."""
+        with self.lock:
+            if job_id in self.pending_queue:
+                job = self.pending_queue[job_id]
+                if branch_id is not None and job.branch_id != branch_id:
+                    return False
+                del self.pending_queue[job_id]
+            elif job_id in self.running_jobs:
+                job = self.running_jobs[job_id]
+                if branch_id is not None and job.branch_id != branch_id:
+                    return False
+            else:
+                return False
+        job.status = "cancelled"
+        await self._save_job_to_redis_immediate_async(job)
+        self._scheduler_wakeup.set()
+        return True
+
+    async def async_submit_job(self, submission: TrainingJobSubmission, branch_id: str | None = None) -> str:
         job_id = str(uuid.uuid4())[:16].replace("-", "")
         logger.info(f"Submitting new job {job_id}.")
         training_config = submission.training_config
@@ -543,9 +622,13 @@ class TrainingJobManager:
             "select_multiple_gpus": submission.select_multiple_gpus,
             "trainer_config": asdict(training_config),
             "dataset_config": asdict(submission.dataset_config),
+            # Where the final model lands (tmp/training_outputs/{branch_id}/...) --
+            # not a TrainerConfig field, since it's ownership/placement, not a
+            # hyperparameter. See LightningTrainer.
+            "branch_id": branch_id,
             # "submission_args": submission.model_dump(),
         }
-        job = TrainingJob(job_id, job_config, gpu_id=-1)
+        job = TrainingJob(job_id, job_config, gpu_id=-1, branch_id=branch_id)
         await self._save_job_to_redis_immediate_async(job)
         with self.lock:
             self.pending_queue[job_id] = job
@@ -619,15 +702,52 @@ class TrainingJobManager:
             logger.warning(f"MLflow progress query failed: {e}", exc_info=True)
             return None
 
-    async def async_list_jobs(self, status: str | None = None) -> list[dict[str, Any]]:
-        pattern = _redis_key("*")
+    async def _scan_all_jobs(self) -> list[TrainingJob]:
+        """Every job on the platform -- O(platform jobs). Used only when no
+        owner filter is given (internal/unscoped callers)."""
+        jobs = []
+        async for key in self.redis_client.scan_iter(match=_redis_key("*"), count=100):
+            job_id = key.split(":", 1)[1]
+            job = await self._load_job_from_redis_async(job_id)
+            if job:
+                jobs.append(job)
+        return jobs
+
+    async def _list_jobs_for_owner(self, branch_id: str) -> list[TrainingJob]:
+        """Just this user's jobs, via their SMEMBERS index -- O(their jobs), not
+        O(platform jobs). Never trusts the index alone for ownership (it's only
+        best-effort maintained): each record's own branch_id is re-checked, and a
+        key the index points to but that no longer resolves (expired/deleted)
+        is pruned from the index instead of silently returned."""
+        set_key = _user_jobs_key(branch_id)
+        keys = list(await self.redis_client.smembers(set_key))
+        if not keys:
+            return []
+        values = await self.redis_client.mget(*keys)
+        jobs, stale_keys = [], []
+        for key, raw in zip(keys, values):
+            if raw is None:
+                stale_keys.append(key)
+                continue
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict) or parsed.get("branch_id") != branch_id:
+                continue
+            jobs.append(TrainingJob.from_dict(parsed))
+        if stale_keys:
+            try:
+                await self.redis_client.srem(set_key, *stale_keys)
+            except RedisError as e:
+                logger.debug(f"Failed to prune stale job index entries for {branch_id}: {e}")
+        return jobs
+
+    async def async_list_jobs(self, status: str | None = None, branch_id: str | None = None) -> list[dict[str, Any]]:
         jobs_list = []
         try:
-            async for key in self.redis_client.scan_iter(match=pattern, count=100):
-                job_id = key.split(":", 1)[1]
-                job = await self._load_job_from_redis_async(job_id)
-                if not job:
-                    continue
+            jobs = await self._list_jobs_for_owner(branch_id) if branch_id is not None else await self._scan_all_jobs()
+            for job in jobs:
                 if not status or job.status == status:
                     jobs_list.append({
                         "job_id": job.job_id,
@@ -642,9 +762,9 @@ class TrainingJobManager:
             logger.error(f"List jobs failed: {e}", exc_info=True)
         return sorted(jobs_list, key=lambda x: x["submitted"], reverse=True)
 
-    async def async_delete_job(self, job_id: str, force_cancel: bool = False) -> bool:
+    async def async_delete_job(self, job_id: str, force_cancel: bool = False, branch_id: str | None = None) -> bool:
         job = await self._load_job_from_redis_async(job_id)
-        if not job:
+        if not job or (branch_id is not None and job.branch_id != branch_id):
             logger.info(f"Job {job_id} not found in Redis.")
             return False
 
@@ -654,7 +774,7 @@ class TrainingJobManager:
 
         if job.status in {"running", "queued"} and force_cancel:
             logger.info(f"Job {job_id} is in {job.status} status and will be canceled and deleted.")
-            self.cancel_job(job_id)
+            await self._cancel_job_async(job_id, branch_id)
 
         key = _redis_key(job_id)
         try:

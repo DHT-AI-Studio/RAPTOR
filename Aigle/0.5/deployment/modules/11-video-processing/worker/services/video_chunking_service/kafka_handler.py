@@ -21,7 +21,8 @@ from config import (
     SERVICE_NAME,
 )
 from dotenv import load_dotenv
-from frame_selector import select_keyframes
+from frame_selector import extract_moment_frames, select_keyframes
+from raptor_tracing import consume
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(parent_dir, ".env"))
@@ -56,7 +57,7 @@ class VideoChunkingKafkaHandler:
 
         try:
             async for message in consumer:
-                await self.process_message(message.value, producer)
+                await consume(message, self.process_message(message.value, producer))
         finally:
             await consumer.stop()
             await producer.stop()
@@ -82,10 +83,10 @@ class VideoChunkingKafkaHandler:
                 _executor, split_into_moments, normalized_path, request_id
             )
 
-            # Extract keyframes for all moments in parallel
+            moment_frames = await loop.run_in_executor(_executor, extract_moment_frames, moments, normalized_path)
             keyframe_tasks = [
-                loop.run_in_executor(_executor, select_keyframes, moment)
-                for moment in moments
+                loop.run_in_executor(_executor, select_keyframes, moment, frames)
+                for moment, frames in zip(moments, moment_frames)
             ]
             keyframe_results = await asyncio.gather(*keyframe_tasks)
             for moment, keyframes in zip(moments, keyframe_results):

@@ -9,6 +9,7 @@ import pathlib
 import time
 
 import httpx
+from raptor_tracing import consume, init_worker_tracing
 from redis.asyncio import Redis
 
 from app.blobstore import SeaweedFS
@@ -49,6 +50,7 @@ async def main() -> None:
 
     settings = get_settings()
     logging.basicConfig(level=settings.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    init_worker_tracing("realtime-audio-recording")
     if not settings.recording_enabled:
         logger.info("RT_RECORDING_ENABLED=false: nothing to finalize")
         while True:
@@ -89,7 +91,7 @@ async def main() -> None:
                     event = msg.value if isinstance(msg.value, dict) else {}
                     if event.get("event") == "session_ended" and event.get("session_id"):
                         try:
-                            outcome = await service.finalize(str(event["session_id"]))
+                            outcome = await consume(msg, service.finalize(str(event["session_id"])))
                             logger.info("session %s: %s", event["session_id"], outcome)
                         except Exception:
                             # Still in rt:rec:pending: the sweep retries it.

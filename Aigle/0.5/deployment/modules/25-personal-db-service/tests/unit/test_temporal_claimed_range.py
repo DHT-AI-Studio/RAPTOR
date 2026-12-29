@@ -22,6 +22,7 @@ def test_a_range_as_tkg_writes_it_spans_both_ends():
 def test_the_stated_note_is_not_part_of_the_date():
     assert claimed_range("2010-06 (no end date stated)", TZ) == claimed_range("2010-06", TZ)
     assert claimed_range("until 2014 (no start date stated)", TZ) == claimed_range("until 2014", TZ)
+    assert claimed_range("2015-08 (ongoing)", TZ) == claimed_range("2015-08", TZ)
 
 
 def test_what_the_grammar_reads_is_unchanged_and_nonsense_is_unreadable():

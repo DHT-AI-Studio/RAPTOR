@@ -15,8 +15,7 @@ engines:
     base_url: "${OLLAMA_API_BASE:-http://localhost:11434}"
     timeout: 300
     auto_pull: true                     # daemon 上沒有時自動 pull
-    keep_alive: 300                     # daemon 端模型存活秒數（透傳給 /api/generate、/api/chat；
-                                        # 負值 = 常駐；逐請求可用 options.keep_alive 覆寫）
+    keep_alive: "${OLLAMA_KEEP_ALIVE:-300}"  # 負值 = 常駐；逐請求可用 options.keep_alive 覆寫
     # 未在 MLflow 註冊、以 engine="ollama" 直接呼叫的模型（Ollama-only）之限制 metadata，
     # 依 daemon tag 設定；schema 同 model-version tag。已註冊模型請寫在 version tag
     # （POST /models/set_model_limits），不讀此處。未列出 = 限制未知（model-info 回 null）。

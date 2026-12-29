@@ -9,12 +9,15 @@ import logging
 
 import httpx
 from fastapi import HTTPException
+from opentelemetry import trace
+from raptor_tracing import ollama_span_attributes, record_ollama_response
 
 from app.adapters.base import GuardRequest
 from app.core.config import get_settings
 
 _logger = logging.getLogger(__name__)
 _client: httpx.AsyncClient | None = None
+_tracer = trace.get_tracer(__name__)
 
 
 def get_client() -> httpx.AsyncClient:
@@ -52,9 +55,30 @@ async def _post(path: str, payload: dict, model: str, label: str) -> dict:
 async def call(model: str, request: GuardRequest, *, label: str = "") -> str:
     """POST `request.payload` (with `model` injected) to the endpoint the
     adapter asked for, returning the model's raw text output."""
-    payload = {"model": model, **request.payload}
+    settings = get_settings()
+    payload = {"model": model, "keep_alive": settings.ollama_keep_alive, **request.payload}
+    # Without num_ctx Ollama picks its own default, which on large-memory hosts is the model's maximum.
+    payload["options"] = {"num_ctx": settings.guard_num_ctx, **(payload.get("options") or {})}
+    num_ctx = payload["options"]["num_ctx"]
+    operation = "chat" if request.endpoint == "chat" else "text_completion"
+    with _tracer.start_as_current_span(f"ollama {operation} {model}",
+                                       attributes=ollama_span_attributes(operation, payload)) as span:
+        if request.endpoint == "chat":
+            data = await _post("/api/chat", payload, model, label)
+        else:
+            data = await _post("/api/generate", payload, model, label)
+        record_ollama_response(span, data)
+    _warn_if_truncated(data, num_ctx, model, label)
     if request.endpoint == "chat":
-        data = await _post("/api/chat", payload, model, label)
         return data.get("message", {}).get("content", "").strip()
-    data = await _post("/api/generate", payload, model, label)
     return data.get("response", "").strip()
+
+
+def _warn_if_truncated(data: dict, num_ctx: int, model: str, label: str) -> None:
+    prompt_tokens = data.get("prompt_eval_count")
+    if isinstance(prompt_tokens, int) and prompt_tokens >= num_ctx * 0.95:
+        _logger.warning(
+            "Ollama(%s)%s prompt filled %d of num_ctx=%d tokens; input was likely truncated "
+            "and only partly checked -- raise GUARD_NUM_CTX", model, label, prompt_tokens, num_ctx,
+        )
+

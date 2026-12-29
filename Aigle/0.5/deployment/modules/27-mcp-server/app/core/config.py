@@ -16,7 +16,7 @@ class Settings(BaseSettings):
 
     # Server identity
     server_name: str = Field("raptor-mcp")
-    server_version: str = Field("1.0.0")
+    server_version: str = Field("0.5.1")
 
     # Module 13 API Gateway. api_version is shared with Module 13's own
     # GATEWAY_API_VERSION via the root .env's API_VERSION — see
@@ -71,7 +71,6 @@ class Settings(BaseSettings):
 
     # Tool-specific timeouts and limits
     timeout_a2a: float = Field(120.0, description="Timeout for A2A tool calls (tools/a2a.py, tools/pipeline.py).")
-    timeout_resource_list: float = Field(15.0, description="Timeout for short resource reads (resources/raptor_resources.py).")
     cooccur_limit: int = Field(20, description="Max co-occurring entities returned by graph tools (tools/graph.py).")
     max_upload_bytes: int = Field(50 * 1024 * 1024, description="Max asset upload size accepted by tools/asset.py.")
 

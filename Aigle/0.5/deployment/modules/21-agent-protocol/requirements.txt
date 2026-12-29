@@ -10,5 +10,15 @@ asyncpg==0.32.0
 a2a-sdk[http-server]==0.3.26
 smolagents[litellm]==1.26.0
 duckduckgo-search==8.1.1
-litellm==1.105.1
+litellm==1.106.12
 opencc-python-reimplemented==0.1.7
+respx==0.22.0  # test-only: mocks httpx calls in tests/unit/test_a2a_guardrail_integration.py
+pillow==13.0.0  # transitive (smolagents): pip-audit HIGH/CRITICAL in 12.3.0
+filelock==4.2.1  # transitive (litellm, huggingface_hub): pip-audit HIGH in 3.32.7
+
+# Tracing (TRACING_ENABLED); same versions as modules 13 and 23
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1

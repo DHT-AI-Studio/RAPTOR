@@ -14,6 +14,7 @@ from message_utils import create_response_message
 from moderation_scan import scan_entries
 from personal_index_publisher import _load_entries, publish_personal_index
 from pii_scan import scan_chunks
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,6 +27,21 @@ load_dotenv(dotenv_path)
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
 # HYBRID_SEARCH_INGEST_URL = os.getenv("HYBRID_SEARCH_INGEST_URL")  -- module 17 retired
 logger = logging.getLogger(__name__)
+
+
+def _contextual_block_flagged_chunks(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """CM-4 parity: picks up the contextual_block_categories marker document_analysis.py stamps on a blocked batch's chunks."""
+    flagged = []
+    for entry in chunks:
+        payload = entry.get("payload", entry)
+        categories = payload.pop("contextual_block_categories", None)
+        chunk_id, branch_id = entry.get("id"), payload.get("branch_id")
+        version_id, asset_path = payload.get("version_id"), payload.get("asset_path")
+        if categories and chunk_id and branch_id and version_id and asset_path:
+            flagged.append({"chunk_id": chunk_id, "branch_id": branch_id, "version_id": version_id,
+                            "asset_path": asset_path, "categories": categories})
+    return flagged
+
 
 class DocumentIndexerKafkaHandler:
     def __init__(self):
@@ -54,7 +70,7 @@ class DocumentIndexerKafkaHandler:
         
         try:
             async for message in self.consumer:
-                await self.process_message(message.value)
+                await consume(message, self.process_message(message.value))
         finally:
             await self.consumer.stop()
             await self.producer.stop()
@@ -81,7 +97,9 @@ class DocumentIndexerKafkaHandler:
             # results = await self.ingest_to_search(summary_result_path)
 
             # Side-output for downstream consumers (Module 25's personal index)
-            await self._publish_side_outputs(message, parameters, results)
+            flagged_chunks = await self._publish_side_outputs(message, parameters, results)
+            if flagged_chunks:
+                results["moderation_flagged_chunks"] = flagged_chunks  # GB-6
 
             # 發送成功回應
             response = create_response_message(
@@ -119,8 +137,8 @@ class DocumentIndexerKafkaHandler:
         original_message: dict[str, Any],
         parameters: dict[str, Any],
         qdrant_results: dict[str, Any],
-    ) -> None:
-        """Publish the chunks to Module 25 (personal-index-requests).
+    ) -> list[dict[str, Any]]:
+        """Publish the chunks to Module 25 (personal-index-requests); returns chunks flagged by the moderation scan (GB-6).
 
         The document-graph-requests side-output is gone with document_graph_service
         (retired, temporal plan P12): it was gated on parameters["chunks"], which
@@ -136,7 +154,7 @@ class DocumentIndexerKafkaHandler:
             logger.warning(
                 "_publish_side_outputs: no chunks in parameters or summary_result_path=%s",
                 parameters.get("summary_result_path"))
-            return
+            return []
 
         # opensearch-index-requests feeds module 17's OpenSearch index,
         # retired along with the direct ingest_to_search() call above. (Restoring it
@@ -154,9 +172,13 @@ class DocumentIndexerKafkaHandler:
         if config.M12_PII_SCAN_ENABLED and config.GUARDRAIL_URL:
             await scan_chunks(chunks, config.GUARDRAIL_URL, config.M12_PII_SCAN_TIMEOUT_MS)
 
-        # CM-4 / VIE01-403: content moderation category scan. Fail-open -- never blocks ingestion.
+        # CM-4 / VIE01-403: content moderation category scan, fail-open by default.
+        flagged_chunks: list[dict[str, Any]] = []
         if config.M12_MODERATION_SCAN_ENABLED and config.GUARDRAIL_URL:
-            await scan_entries(chunks, config.GUARDRAIL_URL, config.M12_MODERATION_SCAN_TIMEOUT_MS, scan_module="12")
+            _unsafe_count, flagged_chunks = await scan_entries(
+                chunks, config.GUARDRAIL_URL, config.M12_MODERATION_SCAN_TIMEOUT_MS, scan_module="12",
+                fail_mode=config.M12_MODERATION_SCAN_FAIL_MODE)
+        flagged_chunks += _contextual_block_flagged_chunks(chunks)
 
         # Personal DB side-output (VIE01-190). Fire-and-forget.
         await publish_personal_index(
@@ -168,6 +190,7 @@ class DocumentIndexerKafkaHandler:
             version_id=parameters.get("version_id", ""),
             correlation_id=original_message.get("correlation_id", ""),
         )
+        return flagged_chunks
 
     # Module 17 retired -- kept for rollback, not deleted.
     # async def ingest_to_search(self, file_path: str) -> Dict[str, Any]:

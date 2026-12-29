@@ -19,6 +19,14 @@ A TKG v2 request names the event the answer is relative to -- `reference: {"fact
       - none: `not_found`.
 A resolved event without a usable date is `undated`: nothing can be placed relative to it.
 
+**Reading only what can be supported.** The store does not hand every fact over. Each fact stores
+`ref_terms`, the keys of the words it has (`fact_keys`), under an index: a reference word has a fact
+exactly when the word's key (`term_key`) is one of the fact's keys. So the store counts, for each word,
+the facts that have it. A supported fact has at least `needed(terms)` of the words, so it has one of the
+`len(terms) - needed + 1` rarest: only the facts having one of those are read. The counts give the same
+rarity weights as reading everything. Facts written before the keys existed get their keys here, from
+their text, until the backfill stores them.
+
 **Relating** a fact to the resolved event uses allen.possible_relations over both endpoint ranges, so a
 date known only to the month or year is honoured on both sides. `certainty: possible` keeps a fact
 that can have one of the requested relations; `certain` one whose every possible relation is requested.
@@ -34,7 +42,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.temporal.allen import RELATIONS, IntervalDomain, possible_relations
-from app.temporal.contract import query_terms
+from app.temporal.contract import _HAN_RUN, query_terms
 
 MIN_COVERAGE = 0.6                       # share of the reference's content words a supporting fact must have
 MAX_CANDIDATES = 5                       # reported with an ambiguous reference
@@ -76,13 +84,49 @@ def _fields(fact: dict[str, Any]) -> list[tuple[float, list[str], str]]:
     return [(w, _words(t), (t or "").casefold()) for w, t in texts]
 
 
-def rarity(terms: list[str], facts: list[dict[str, Any]]) -> dict[str, float]:
+def rarity(terms: list[str], facts: list[dict[str, Any]],
+           counts: tuple[dict[str, int], int] | None = None) -> dict[str, float]:
     """How much each term tells facts apart in this tenant: 1 + ln((N + 1) / (1 + facts having it)). In a
-    history of Android every fact says "Google" and "Android"; "acquired" is what names the acquisition."""
+    history of Android every fact says "Google" and "Android"; "acquired" is what names the acquisition.
+    *counts* -- (facts having each term, N), counted by the store -- stand in for reading every fact."""
+    if counts is not None:
+        having, n = counts
+        return {t: 1.0 + math.log((n + 1) / (1 + having.get(t, 0))) for t in terms}
     prepared = [_fields(f) for f in facts]
     n = len(facts)
     return {t: 1.0 + math.log((n + 1) / (1 + sum(any(_matches(t, ws, tx) for _, ws, tx in p) for p in prepared)))
             for t in terms}
+
+
+def term_key(term: str) -> str:
+    """The key a fact has when it has *term* by `_matches`: a Chinese piece itself, a word of _STEM letters or
+    more by its stem, a shorter word whole."""
+    if not term.isascii():
+        return "h:" + term
+    return "p:" + term[:_STEM] if len(term) >= _STEM else "w:" + term
+
+
+def fact_keys(fact: dict[str, Any]) -> list[str]:
+    """Every key a reference word can find this fact by (`term_key`), from the fields `support` reads:
+    each word's, and every Chinese character and two-character piece (a reference piece is one or two)."""
+    keys: set[str] = set()
+    for _, words, text in _fields(fact):
+        keys.update("p:" + w[:_STEM] if len(w) >= _STEM else "w:" + w for w in words)
+        for run in _HAN_RUN.findall(text):
+            keys.update("h:" + c for c in run)
+            keys.update("h:" + run[i:i + 2] for i in range(len(run) - 1))
+    return sorted(keys)
+
+
+def needed(terms: list[str]) -> int:
+    """How many of the terms a supported fact has at least (MIN_COVERAGE, as `by_text` compares it)."""
+    return next(i for i in range(len(terms) + 1) if terms and i / len(terms) >= MIN_COVERAGE)
+
+
+def to_read(terms: list[str], having: dict[str, int]) -> list[str]:
+    """The rarest terms, one of which every supported fact has: it has `needed` of them, so it can miss at
+    most len(terms) - needed."""
+    return sorted(terms, key=lambda t: (having.get(t, 0), t))[:len(terms) - needed(terms) + 1]
 
 
 def support(fact: dict[str, Any], terms: list[str], weights: dict[str, float] | None = None) -> tuple[float, float]:
@@ -120,13 +164,14 @@ def by_fact_id(row: dict[str, Any] | None, domain: IntervalDomain | None) -> Res
     return Resolution("resolved", fact=row, domain=domain, same_event={row["fact_id"]})
 
 
-def by_text(text: str, facts: list[tuple[dict[str, Any], IntervalDomain | None]]) -> Resolution:
+def by_text(text: str, facts: list[tuple[dict[str, Any], IntervalDomain | None]],
+            counts: tuple[dict[str, int], int] | None = None) -> Resolution:
     """Resolve reference text among the tenant's active facts (each with its endpoint ranges, None when
-    they can't be read)."""
+    they can't be read). With *counts* (see `rarity`), *facts* need only be those `to_read` selects."""
     terms = query_terms(text)
     if not terms:
         return Resolution("not_found", reason="the reference names nothing to look for")
-    weights = rarity(terms, [row for row, _ in facts])
+    weights = rarity(terms, [row for row, _ in facts], counts)
     scored = []
     for row, domain in facts:
         coverage, score = support(row, terms, weights)

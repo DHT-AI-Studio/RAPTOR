@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from importlib.metadata import version as _pkg_version
 
+from app import request_scope
 from app.context import current_bearer
 from app.core.config import get_settings
 from app.mcp_server import mcp
@@ -12,6 +13,7 @@ from app.services.token_manager import TokenManager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from raptor_tracing import init_tracing
 from starlette.responses import Response
 
 _logger = logging.getLogger(__name__)
@@ -36,6 +38,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # FastMCP lifespan (yields settings + token_manager into lifespan_context)
     # is bound to mcp._mcp_server via lifespan_wrapper; StreamableHTTPSessionManager
     # runs it automatically when session_manager.run() is entered.
+    request_scope.bind(mcp._mcp_server)
     session_manager = StreamableHTTPSessionManager(mcp._mcp_server)
     app.state.session_manager = session_manager
     # Token manager for the agent-auth router. Shares Redis with the
@@ -52,9 +55,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="Raptor MCP Server",
     description="Exposes Raptor 0.4 APIs as MCP tools, resources, and prompts.",
-    version="0.5.0",
+    version="0.5.1",
     lifespan=lifespan,
 )
+init_tracing(app, "mcp-server")
 
 from app.routers.auth import router as auth_router
 
@@ -63,6 +67,7 @@ app.include_router(auth_router, prefix="/mcp/auth")
 
 async def _dispatch_mcp(request: Request) -> _AlreadySentResponse:
     bearer = _extract_bearer(request)
+    request_scope.stash(request.scope, bearer)
     token = current_bearer.set(bearer)
     try:
         await request.app.state.session_manager.handle_request(

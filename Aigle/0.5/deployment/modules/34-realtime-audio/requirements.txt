@@ -1,6 +1,7 @@
 # torch / torchaudio come from the raptor/media-worker base image (see Dockerfile);
 # silero-vad is installed there with --no-deps so it never pulls a second torch.
 fastapi>=0.110
+python-multipart>=0.0.18  # fastapi Form/File in app/main.py (the shared media-worker image already has it)
 uvicorn[standard]>=0.30
 httpx>=0.27
 redis==8.1.0
@@ -27,3 +28,11 @@ grpcio-tools==1.85.1
 
 # tests (tests/unit runs without torch / silero)
 fakeredis[lua]==2.41.0
+
+# Tracing (TRACING_ENABLED); same versions as the other traced modules (and the media-worker base)
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1
+opentelemetry-instrumentation-aiokafka==0.67b1

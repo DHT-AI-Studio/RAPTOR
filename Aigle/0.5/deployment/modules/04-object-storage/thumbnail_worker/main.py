@@ -37,7 +37,7 @@ FFPROBE_TIMEOUT_SECONDS = 15
 FFMPEG_TIMEOUT_SECONDS = 30
 FFMPEG_CPU_FALLBACK_TIMEOUT_SECONDS = 20
 
-app = FastAPI()
+app = FastAPI(version="0.5.1")
 
 
 class ExtractRequest(BaseModel):
@@ -58,6 +58,7 @@ async def _probe_duration(url: str) -> float:
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
+        logger.warning(f"ffprobe timed out after {FFPROBE_TIMEOUT_SECONDS}s probing thumbnail source duration")
         raise HTTPException(status_code=502, detail="Timed out probing video duration")
 
     if proc.returncode != 0 or not stdout.strip():
@@ -66,6 +67,7 @@ async def _probe_duration(url: str) -> float:
     try:
         return float(stdout.strip())
     except ValueError:
+        logger.error(f"ffprobe returned an unparsable duration: {stdout.strip()[:100]!r}")
         raise HTTPException(status_code=502, detail="Could not parse video duration")
 
 

@@ -1,0 +1,14 @@
+# Build context is deployment/modules/ (for common/raptor_tracing), so patterns match at any depth
+**/.env
+**/.env.*
+**/.git*
+**/__pycache__/
+**/*.pyc
+**/*.log
+**/.vscode/
+**/.idea/
+**/*.swp
+**/*.swo
+**/.DS_Store
+06-authentication/realm-import/
+06-authentication/create-permanent-admin.sh

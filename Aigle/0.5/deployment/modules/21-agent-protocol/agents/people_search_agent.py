@@ -28,6 +28,7 @@ from a2a.utils import get_message_text, new_agent_text_message
 from a2a_helpers import pack_result, unpack_request
 from loguru import logger
 from models import PeopleSearchRequest, SearchHit, SearchResult
+from raptor_tracing import instrument_asgi
 
 PORT = 52006
 _PAGE = 200                  # Module 13's /identity/identities limit
@@ -136,7 +137,7 @@ agent_card = AgentCard(
     name="people_search_agent",
     description="People Search (MTR-25): the segments of the user's videos where the people a question "
                 "names appear -- by the names and aliases the user gave them (Module 13 /search/people).",
-    version="0.5.0",
+    version="0.5.1",
     url=f"http://raptor-people-agent:{PORT}",
     defaultInputModes=["text"],
     defaultOutputModes=["text"],
@@ -155,4 +156,4 @@ if __name__ == "__main__":
     handler = DefaultRequestHandler(agent_executor=PeopleSearchExecutor(), task_store=InMemoryTaskStore())
     app = A2AStarletteApplication(agent_card, handler)
     logger.info("PeopleSearchAgent starting on port {}", PORT)
-    uvicorn.run(app.build(), host="0.0.0.0", port=PORT)
+    uvicorn.run(instrument_asgi(app.build(), "people-agent"), host="0.0.0.0", port=PORT)

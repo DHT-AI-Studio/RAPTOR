@@ -1,11 +1,9 @@
 -- GD-1 / VIE01-246: Cross-Store Right-to-Erasure Orchestrator (Module 33)
 --
--- Like every other service database in 001_init.sql, this only runs
--- automatically on a brand-new Postgres data volume (docker-entrypoint-initdb.d
--- scripts never re-run against an already-initialized one) -- on an existing
--- deployment, apply it manually: `psql -h $POSTGRES_HOST -U $POSTGRES_USER -f 002_gdpr.sql`
+-- Applied on a fresh volume and again on every deploy (postgres-migrate); keep every statement re-runnable.
 
-CREATE DATABASE privacy_compliance; -- 33-privacy-compliance-service
+-- 33-privacy-compliance-service
+SELECT 'CREATE DATABASE privacy_compliance' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'privacy_compliance')\gexec
 
 \connect privacy_compliance
 
@@ -27,8 +25,7 @@ CREATE INDEX IF NOT EXISTS idx_gdpr_erasure_jobs_requested_at ON gdpr_erasure_jo
 -- GD-5 / VIE01-250: consent history. Append-only legal record of every
 -- consent change (GDPR Art. 7(1): the controller must be able to demonstrate
 -- consent) -- kept 7 years per GD-3's seeded gdpr_consent_history policy
--- (auto_delete=false). Existing deployments get the same DDL from
--- 006_gdpr_consent.sql, since this file only runs on a fresh volume.
+-- (auto_delete=false). 006_gdpr_consent.sql repeats the same DDL.
 CREATE TABLE IF NOT EXISTS gdpr_consent_history (
     id             BIGSERIAL PRIMARY KEY,
     user_id        VARCHAR(255) NOT NULL,
@@ -119,3 +116,20 @@ CREATE TABLE IF NOT EXISTS gdpr_legal_holds (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_gdpr_legal_holds_open
     ON gdpr_legal_holds (user_id) WHERE released_at IS NULL;
+
+-- PRIV-X6: one row per CCPA request (correction, limit_sensitive,
+-- opt_out_of_sale) with its 45-day response deadline (CCPA § 1798.130(a)(2)).
+-- detail holds only non-sensitive keys (the corrected field's name, never its
+-- value). Kept as a legal record. Existing deployments: 011_ccpa_rights.sql.
+CREATE TABLE IF NOT EXISTS ccpa_request_log (
+    id              BIGSERIAL PRIMARY KEY,
+    user_id         VARCHAR(255) NOT NULL,
+    request_type    VARCHAR(32)  NOT NULL,
+    status          VARCHAR(16)  NOT NULL DEFAULT 'pending',
+    requested_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    response_due_at TIMESTAMPTZ  NOT NULL DEFAULT now() + INTERVAL '45 days',
+    completed_at    TIMESTAMPTZ,
+    detail          JSONB        NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_ccpa_request_log_user
+    ON ccpa_request_log (user_id, requested_at DESC);

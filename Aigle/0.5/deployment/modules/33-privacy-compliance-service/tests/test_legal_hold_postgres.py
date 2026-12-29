@@ -38,6 +38,10 @@ from app.services.consent_store import UserNotFound
 from app.services.erasure_orchestrator import ErasureOrchestrator
 from app.services.legal_hold import LegalHoldService
 from app.services.legal_hold_state import lock_user, today_utc
+from app.services.request_confirmation import (
+    REQUEST_CONFIRMATION_DDL,
+    RequestConfirmation,
+)
 from fastapi import FastAPI
 from raptor_audit import AUDIT_EVENTS_DDL
 
@@ -46,7 +50,9 @@ DSN = os.environ.get("TEST_PG_DSN", "")
 pytestmark = pytest.mark.skipif(not DSN, reason="requires TEST_PG_DSN (a throwaway PostgreSQL)")
 
 INIT_SQL = Path(__file__).resolve().parents[2] / "03-database" / "init" / "postgresql"
-# gdpr_erasure_jobs as 002_gdpr.sql + 003_gdpr_export.sql + 005_gdpr_dsar.sql leave it.
+# gdpr_erasure_jobs as 002_gdpr.sql + 003_gdpr_export.sql + 005_gdpr_dsar.sql
+# + 013_gdpr_erasure_evidence.sql leave it; the pool fixture adds 012's
+# columns with REQUEST_CONFIRMATION_DDL.
 _JOBS_DDL = """
 CREATE TABLE gdpr_erasure_jobs (
     job_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -61,7 +67,8 @@ CREATE TABLE gdpr_erasure_jobs (
     download_urls  JSONB,
     size_bytes     BIGINT,
     expires_at     TIMESTAMPTZ,
-    result         JSONB
+    result         JSONB,
+    evidence       JSONB
 );
 """
 _TABLES = "gdpr_erasure_jobs, gdpr_legal_holds, gdpr_retention_policies, gdpr_retention_log, audit_events"
@@ -82,6 +89,7 @@ async def pool():
     async with pool.acquire() as conn:
         await conn.execute(f"DROP TABLE IF EXISTS {_TABLES}")
         await conn.execute(_JOBS_DDL)
+        await conn.execute(REQUEST_CONFIRMATION_DDL)
         await conn.execute(_init_sql("010_gdpr_legal_hold.sql"))
         await conn.execute(_init_sql("004_gdpr_retention.sql"))
         await conn.execute(AUDIT_EVENTS_DDL)
@@ -142,11 +150,18 @@ class _Env:
             pool=pool, consent_store=self.keycloak, orchestrator=orch,
             start_erasure=lambda job_id: start_erasure(app, job_id),
         )
+        # PRIV-X2: no email on file, so a self-submitted erasure runs at once,
+        # as it does when confirmation isn't configured.
+        app.state.request_confirmation = RequestConfirmation(pool=pool, user_email=self._no_email)
         app.include_router(erasure_router)
         app.include_router(admin_router)
         self.app = app
         self.holds: LegalHoldService = app.state.legal_hold_service
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://m33")
+
+    @staticmethod
+    async def _no_email(user_id):
+        return None
 
     async def place(self, user=USER, **body):
         payload = {"user_id": user, "reason": "regulatory_audit", "hold_until": FUTURE, "authority": "DPO", **body}
@@ -427,13 +442,14 @@ async def test_every_erasure_response_lists_everything_kept_with_retention_and_b
         # GD-3 seed rows: 1095 and 2555 days with auto_delete=false (never purged), 365 days purged.
         "gdpr_erasure_jobs_3yr", "gdpr_consent_history_7yr", "gdpr_access_log_1yr",
         "gdpr_restriction_log_indefinite", "gdpr_objection_log_indefinite", "gdpr_legal_holds_indefinite",
+        "gdpr_authorized_agent_requests_3yr", "ccpa_request_log_indefinite",
         "audit_events_3yr",  # GD_AUDIT_RETENTION_DAYS, 1095 by default
     ]
     first = (await env.erase()).json()["exception_fields"]
     assert all(isinstance(f, str) for f in first)  # the ticket's array of strings
     assert _tokens(first) == expected
     assert all(len(f.split(": ", 1)[1]) > 10 for f in first)  # each cites its basis
-    assert [f.endswith(NOT_PURGED) for f in first] == [True, True, False, False, False, False, False]
+    assert [f.endswith(NOT_PURGED) for f in first] == [True, True] + [False] * 7
     await env.settle()
     assert (await env.erase()).json()["exception_fields"] == first  # already_erased
     env.keycloak.users["held"] = {"id": "held", "attributes": {}}

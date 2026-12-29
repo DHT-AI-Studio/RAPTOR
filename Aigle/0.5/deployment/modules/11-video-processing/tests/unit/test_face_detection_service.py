@@ -137,6 +137,46 @@ async def test_fetch_video_links_the_orchestrator_temp_file(face, tmp_path):
     assert dest.read_bytes() == b"video-bytes"            # our copy survives it
 
 
+@pytest.mark.asyncio
+async def test_fetch_video_download_fallback_asks_module_04_for_an_internal_url(face, tmp_path, monkeypatch):
+    seen = []
+
+    class _Resp:
+        def __init__(self, body=None):
+            self.status, self.body = 200, body
+            self.content = self
+
+        async def json(self):
+            return self.body
+
+        async def iter_chunked(self, n):
+            yield b"video-bytes"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        def get(self, url, headers=None, params=None):
+            seen.append((url, params))
+            return _Resp({"primary_file": {"url": "http://internal/x"}}) if "filedownload" in url else _Resp()
+
+    monkeypatch.setattr(face.asset_client.aiohttp, "ClientSession", lambda *a, **kw: _Session())
+    dest = tmp_path / "face" / "copy.mp4"
+    await face.asset_client.fetch_video(str(dest), None, "a", "v", {}, {"return_file_content": "false"})
+    assert dest.read_bytes() == b"video-bytes"
+    assert seen[0][1] == {"return_file_content": "false", "internal": "true"}
+    assert seen[1] == ("http://internal/x", None)
+
+
 # ── uploading representatives ─────────────────────────────────
 
 def _representatives(n):

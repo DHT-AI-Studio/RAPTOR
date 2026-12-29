@@ -23,7 +23,7 @@ Architecture and service list: [../README.md](../README.md). This file is just t
 |---|---|---|
 | `HYBRID_SEARCH_INGEST_URL` | `http://raptor-hybridsearch-api:8000/api/v1/ingest/file` | shared worker env |
 | `ASSET_MANAGEMENT_URL` | `http://raptor-asset-management:8000` | `image-orchestrator` |
-| `GUARDRAIL_URL` | `http://raptor-guardrail-service:8026` | `image-orchestrator` (CM-2 moderation, only while enabled) |
+| `GUARDRAIL_URL` | `http://raptor-guardrail-service:8026` | `image-orchestrator` (moderation, only while enabled) |
 | `IMAGE_MODERATION_ENABLED` | `false` | `image-orchestrator` |
 | `IMAGE_MODERATION_MODEL` | `shieldgemma-2` | `image-orchestrator` |
 | `IMAGE_MODERATION_TIMEOUT` | `180` | `image-orchestrator` |

@@ -15,7 +15,9 @@ class Settings(BaseSettings):
     # Redis settings (unified naming: REDIS_HOST / REDIS_PORT / REDIS_PASSWORD)
     redis_host: str = "raptor-redis-standalone"
     redis_port: int = 6379
-    redis_password: str = "dht888888"
+    # BF05-15: required, no default -- Settings() (and so the service) fails at
+    # startup when REDIS_PASSWORD is missing instead of falling back to a shared value.
+    redis_password: str
 
     @computed_field
     @property
@@ -35,6 +37,12 @@ class Settings(BaseSettings):
 
     # FastAPI settings
     fastapi_port: int = 8009
+
+    # Shared secret Module 13 presents as X-Internal-Token after verifying the
+    # caller's JWT itself -- this service has no session/JWT verification of its
+    # own, so it trusts X-Branch-ID only when this token matches. Empty means every
+    # call is rejected (fail closed), not silently trusted.
+    training_internal_token: str = ""
 
 
 # Global settings instance

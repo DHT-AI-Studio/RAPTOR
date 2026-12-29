@@ -28,6 +28,7 @@ Verified ArcadeDB templates:
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import logging
 import re
 import time
@@ -51,6 +52,7 @@ from app.services.reranker import rerank
 from app.services.temporal_normalize import (
     WORLD_TIMELINE,
     DateParseError,
+    describe_confirmation,
     describe_dates,
     parse_bound,
 )
@@ -564,7 +566,7 @@ def _intersection_window(time_start: str | None, time_end: str | None,
 
 
 # read to classify the fact (temporal_match) and to describe its dates (_with_dates); not returned
-_DATE_COLUMNS = (*temporal_match.STATE_COLUMNS, "timezone")
+_DATE_COLUMNS = (*temporal_match.STATE_COLUMNS, "confirmed_active_hi", "timezone")
 _FACT_COLUMNS = ("fact_id, entity, entity_id, relation, value, time_start, time_end, "
                  "confidence, source_version_id, precision, "
                  # P09: a fact's evidence travels with it (P11/P12/P13 write these; older rows have none)
@@ -586,6 +588,47 @@ def _endpoint_range(fact: dict, p: str, side: str, tz: str) -> tuple[int, int] |
     return (b.lo_ms, b.hi_ms) if b else None
 
 
+# v2 (P09, §5.9): read with every v2 fact to build its `interval` and `provenance`; not returned as such
+_V2_COLUMNS = (", timeline_id, media_start_ms, media_end_ms, "
+               "out('OBSERVED_IN').chunk_id AS _chunks, out('OBSERVED_IN').page_numbers AS _pages")
+_V2_ONLY = ("timeline_id", "media_start_ms", "media_end_ms", "_chunks", "_pages")
+
+
+def _iso(ms: int | None) -> str | None:
+    if ms is None:
+        return None
+    return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _interval(fact: dict, tz: str) -> dict:
+    """§5.9: the fact's interval as stored -- each endpoint's state and range (UTC), the end's confirmation
+    when it is ongoing. A row not normalised yet is read from its strings, as the classifier reads it."""
+    def side(p: str, name: str) -> dict:
+        if fact.get(f"{p}_state") == "ongoing":
+            return {"state": "ongoing", "confirmed_active_at": _iso(fact.get("confirmed_active_at"))}
+        rng = _endpoint_range(fact, p, name, tz)
+        return {"state": "known", "lo": _iso(rng[0]), "hi": _iso(rng[1])} if rng else {"state": "unknown"}
+    return {"timeline_id": fact.get("timeline_id") or WORLD_TIMELINE, "extent": fact.get("extent"),
+            "precision": fact.get("precision"), "start": side("s", "start"), "end": side("e", "end")}
+
+
+def _first(value):
+    """The first item, through nesting: a traversal returns a list per chunk, and a chunk's pages are a list."""
+    while isinstance(value, list):
+        value = value[0] if value else None
+    return value
+
+
+def _provenance(fact: dict) -> dict:
+    """§5.9: where the fact was read -- its source, the chunk that states it and that chunk's pages, where in
+    a recording it was said, and how its date was anchored."""
+    start, end = fact.get("media_start_ms"), fact.get("media_end_ms")
+    return {"source_version_id": fact.get("source_version_id"), "chunk_id": _first(fact.get("_chunks")),
+            "page": _first(fact.get("_pages")) or None,
+            "media_ms": [start, end] if start is not None or end is not None else None,
+            "anchor": fact.get("anchor")}
+
+
 def _with_dates(fact: dict) -> dict:
     """D8: `when` -- the fact's dates at the precision it has ("2024-07", "2008 to 2013"),
     for whatever writes an answer from it. time_start / time_end pad a month or a year to a
@@ -596,12 +639,110 @@ def _with_dates(fact: dict) -> dict:
     if fact.get("derived") and fact.get("date_text"):
         when = fact["date_text"]                  # P15: its sound bounds, labelled "(derived)" -- never a stated date
     else:
-        when = describe_dates(_endpoint_range(fact, "s", "start", tz), _endpoint_range(fact, "e", "end", tz), tz)
+        when = describe_dates(_endpoint_range(fact, "s", "start", tz), _endpoint_range(fact, "e", "end", tz), tz,
+                              ongoing=fact.get("e_state") == "ongoing")
     return {**{k: v for k, v in fact.items() if k not in _DATE_COLUMNS}, "when": when}
 
 
+class _Scan:
+    """P08 (v2): one page's bounded read of the candidates, in time-key order (contract.time_key).
+
+    Each read takes the facts after `after`, ordered by key, at most `budget` of them. A read that had
+    more stops there, and `cut` is the smallest key a read stopped at: every candidate up to `cut` has
+    been read by every read, and nothing after it is used. Rows not normalised yet (written before
+    TMP-3) can't be ordered in SQL; they are read whole and kept by key the same way."""
+
+    def __init__(self, after: list | None, budget: int, tz: str):
+        self.after, self.budget, self.tz = after, max(1, budget), tz
+        self.cut: list | None = None
+
+    def key(self, row: dict) -> list:
+        domain = temporal_match.fact_domain(row, self.tz)
+        return contract.time_key({contract.START_KEY: domain.start.lo_ms if domain else None,
+                                  "fact_id": row.get("fact_id")})
+
+    def dated(self) -> tuple[list[str], dict] | None:
+        """Keyset clauses for rows with a known start; None when the read starts after all of them."""
+        if self.after is None:
+            return [], {}
+        if self.after[0]:
+            return None
+        return (["(s_lo > :scan_ms OR (s_lo = :scan_ms AND fact_id > :scan_id))"],
+                {"scan_ms": self.after[1], "scan_id": self.after[2]})
+
+    def undated(self) -> tuple[list[str], dict]:
+        if self.after is None or not self.after[0]:
+            return [], {}
+        return ["fact_id > :scan_id"], {"scan_id": self.after[2]}
+
+    def order(self, dated: bool) -> str:
+        return (" ORDER BY s_lo, fact_id" if dated else " ORDER BY fact_id") + f" LIMIT {self.budget + 1}"
+
+    def took(self, rows: list[dict]) -> list[dict]:
+        """A read's rows, at most the budget; notes where a read that had more stopped."""
+        if len(rows) <= self.budget:
+            return rows
+        rows = rows[:self.budget]
+        last = self.key(rows[-1])
+        self.cut = last if self.cut is None or last < self.cut else self.cut
+        return rows
+
+    def only(self, rows: list[dict]) -> list[dict]:
+        """The rows inside this read's slice: after `after`, up to `cut`."""
+        out = []
+        for r in rows:
+            k = self.key(r)
+            if (self.after is None or k > self.after) and (self.cut is None or k <= self.cut):
+                out.append(r)
+        return out
+
+
+_ALL = 100_000_000          # an explicit LIMIT: without one, ArcadeDB's HTTP API returns 20 000 rows at most
+
+
+async def _scan_read(client: ArcadeDBClient, db: str, columns: str, where: list[str], params: dict,
+                     scan: _Scan | None, start: str) -> list[dict]:
+    """One SELECT; with a scan (v2), bounded and ordered for the rows' start state (`known` | `unknown` |
+    `legacy`, the last read whole)."""
+    order = ""
+    if scan is not None:
+        columns += _V2_COLUMNS
+    if scan is not None and start != "legacy":
+        keyset = scan.dated() if start == "known" else scan.undated()
+        if keyset is None:
+            return []
+        where, params = [*where, *keyset[0]], {**params, **keyset[1]}
+        order = scan.order(start == "known")
+    sql = f"SELECT {columns} FROM TemporalFact WHERE {' AND '.join(where)}{order or f' LIMIT {_ALL}'}"  # nosec B608 -- fixed fragments only; every value is a bound parameter, LIMIT an int
+    rows = [_clean(r) for r in await client.query(db, sql, params=params)]
+    return scan.took(rows) if scan is not None and start != "legacy" else rows
+
+
+async def _entity_rows(client: ArcadeDBClient, db: str, entity_ids: list[str], window_clauses: list[str],
+                       window_params: dict, scan: _Scan | None) -> list[dict]:
+    """The matched entities' active facts in the window. v1: one read in time_start order; v2: bounded
+    reads by start state (_Scan)."""
+    # status IS NULL treated as active, not excluded -- TemporalFact.status
+    # is a new property (see schema_init.py); existing per-user databases
+    # created before it existed have no way to backfill it, so NULL means
+    # "predates the migration", not "archived".
+    where = ["entity_id IN :eids", "(status IS NULL OR status = 'active')", *window_clauses]
+    params = {"eids": entity_ids, **window_params}
+    if scan is None:
+        sql = (f"SELECT {_FACT_COLUMNS} FROM TemporalFact WHERE {' AND '.join(where)} "  # nosec B608 -- _FACT_COLUMNS is a fixed constant, clauses built above from hardcoded literals + *window_clauses (same pattern)
+               f"ORDER BY time_start ASC LIMIT {_ALL}")
+        return [_clean(r) for r in await client.query(db, sql, params=params)]
+    rows: dict[str, dict] = {}
+    for state, start in (("s_state = 'known'", "known"), ("s_state = 'unknown'", "unknown"),
+                         ("s_state IS NULL", "legacy")):
+        for r in await _scan_read(client, db, _FACT_COLUMNS, [*where, state], params, scan, start):
+            rows.setdefault(r.get("fact_id") or r.get("@rid"), r)
+    return list(rows.values())
+
+
 async def _window_candidates(client: ArcadeDBClient, db: str, window_clauses: list[str],
-                             window_params: dict, with_evidence: bool, intersect: bool = False) -> list[dict]:
+                             window_params: dict, with_evidence: bool, intersect: bool = False,
+                             scan: _Scan | None = None) -> list[dict]:
     """TMP-4 (D13): every active fact in the tenant inside the window -- no entity gate.
 
     Three disjoint reads, each with the plain predicate its rows need -- the combined
@@ -628,15 +769,13 @@ async def _window_candidates(client: ArcadeDBClient, db: str, window_clauses: li
                        ([("s_lo <= :te_ms")] if upper else [])  # never ">=": see _ENDPOINT_CHECK
     known_start = ["timeline_id = :tl", "s_state = 'known'", *start_checks, *end_checks, active]
     unknown_start = ["s_state = 'unknown'", "timeline_id = :tl", *end_checks, active]
-    reads = [known_start, unknown_start]
+    reads = [(known_start, "known"), (unknown_start, "unknown")]
     if await client.query(db, "SELECT fact_id FROM TemporalFact WHERE timeline_id IS NULL LIMIT 1"):
-        reads.append(["timeline_id IS NULL", active, *window_clauses])
+        reads.append((["timeline_id IS NULL", active, *window_clauses], "legacy"))
     rows: dict[str, dict] = {}
-    for scope in reads:
-        # fixed fragments only; every value is a bound parameter
-        sql = f"SELECT {columns} FROM TemporalFact WHERE {' AND '.join(scope)}"  # nosec B608
-        for r in await client.query(db, sql, params=params):
-            rows.setdefault(r.get("fact_id") or r.get("@rid"), _clean(r))
+    for scope, start in reads:
+        for r in await _scan_read(client, db, columns, scope, params, scan, start):
+            rows.setdefault(r.get("fact_id") or r.get("@rid"), r)
     return list(rows.values())
 
 
@@ -663,13 +802,13 @@ def _by_time_start(fact: dict) -> tuple:
     return (fact.get("time_start") is None, fact.get("time_start") or "", fact.get("fact_id") or "")
 
 
-_STATED_NOTE = re.compile(r"\s*\((?:no (?:start|end) date stated|derived)\)\s*$", re.IGNORECASE)
+_STATED_NOTE = re.compile(r"\s*\((?:no (?:start|end) date stated|derived|ongoing)\)\s*$", re.IGNORECASE)
 
 
 def claimed_range(text: str, tz: str) -> tuple[int, int] | None:
     """A claimed date as (lo_ms, hi_ms), or None when unreadable. Besides what the date grammar reads, it
     takes a date written the way TKG writes one (D8 `when`, which an answer copies): "2013-07..2013-09"
-    (some time in that range) and a trailing "(no end date stated)" note."""
+    (some time in that range) and a trailing "(no end date stated)" or "(ongoing)" note."""
     text = _STATED_NOTE.sub("", text or "").strip()
     parts = text.split("..")
     try:
@@ -695,12 +834,85 @@ async def verify_claims(client: ArcadeDBClient, branch_id: str, claims: list[dic
     facts = {}
     for r in rows:
         r = _clean(r)
-        facts[r["fact_id"]] = ({**r, "when": _with_dates(r)["when"]}, temporal_match.fact_domain(r, tz))
+        zone = r.get("timezone") or settings.temporal_default_timezone
+        facts[r["fact_id"]] = ({**r, "when": _with_dates(r)["when"], "confirmed_active_at": _iso(r.get("confirmed_active_at")),
+                                "confirmed_active_when": describe_confirmation(r.get("confirmed_active_at"),
+                                                                               r.get("confirmed_active_hi"), zone)},
+                               temporal_match.fact_domain(r, tz))
 
     verdicts = claims_mod.verify(claims, set(evidence), facts, complete, lambda text: claimed_range(text, tz))
     shown = {fid: {k: row.get(k) for k in ("fact_id", "entity", "relation", "value", "when", "source_version_id")}
              for fid, (row, _) in facts.items()}
     return {"verdicts": verdicts, "all_verified": all(v["verified"] for v in verdicts), "facts": shown}
+
+
+# The facts the index counts can't tell apart (reference.fact_keys): written before the keys, retired, not on
+# the world timeline, or without a known / unknown start. Few, and each read alone: ArcadeDB runs each of these
+# as one cheap scan, but reads every fact through an index for an OR of them, or for an equality on timeline_id
+# or s_state.
+_SPECIAL = ("ref_terms IS NULL", "status <> 'active'", "timeline_id <> 'world'",
+            "ifnull(s_state, '') NOT IN ['known', 'unknown']")
+
+
+def _reference_candidate(row: dict) -> bool:
+    """A fact _window_candidates reads (unwindowed): active, and on the world timeline with a known or
+    unknown start, or written before the timeline existed."""
+    return (row.get("status") in (None, "active")
+            and (row.get("timeline_id") is None
+                 or (row.get("timeline_id") == WORLD_TIMELINE and row.get("s_state") in ("known", "unknown"))))
+
+
+async def _reference_candidates(client: ArcadeDBClient, db: str, text: str, scope: frozenset[str] | None,
+                                ) -> tuple[list[dict], tuple[dict[str, int], int] | None]:
+    """The facts a reference text can resolve to, and the counts its words are weighted by
+    (reference.to_read). The facts and each word's facts are counted through indexes; only the facts having
+    one of the rarest words are read. The few facts the index can't tell apart (_SPECIAL) are read and
+    settled here: a retired fact is taken out of the counts, and a fact with no keys yet is keyed from its text."""
+    terms = contract.query_terms(text)
+    if not terms or scope == frozenset():
+        return [], None
+    in_scope = "source_version_id IN :scope"
+    params: dict = {"scope": sorted(scope)} if scope is not None else {}
+
+    special: dict[str, dict] = {}
+    for clause in _SPECIAL:
+        rows = await client.query(db, f"SELECT {_FACT_COLUMNS}, status, timeline_id, ref_terms FROM TemporalFact "  # nosec B608 -- fixed fragments, bound values
+                                      f"WHERE {clause}{f' AND {in_scope}' if scope is not None else ''} LIMIT {_ALL}",
+                                  params=params)
+        for r in rows:
+            special.setdefault(r.get("fact_id"), r)
+    excluded = {fid for fid, r in special.items() if not _reference_candidate(r)}
+    unkeyed = {fid: reference.fact_keys(r) for fid, r in special.items()
+               if fid not in excluded and r.get("ref_terms") is None}
+    keyed_out = [set(r.get("ref_terms") or ()) for fid, r in special.items() if fid in excluded]
+
+    async def count(clause: str, p: dict) -> int:
+        rows = await client.query(db, f"SELECT count(*) AS n FROM TemporalFact{clause}", params=p)  # nosec B608 -- fixed fragments, bound values
+        return int(rows[0].get("n") or 0) if rows else 0
+
+    n = await count(f" WHERE {in_scope}" if scope is not None else "", params) - len(excluded)
+    having = {}
+    for t in terms:
+        k = reference.term_key(t)
+        indexed = await count(f" WHERE ref_terms CONTAINS :k{f' AND {in_scope}' if scope is not None else ''}",
+                              {**params, "k": k})
+        having[t] = indexed - sum(k in keys for keys in keyed_out) + sum(k in keys for keys in unkeyed.values())
+
+    found: dict[str, dict] = {}
+    for t in reference.to_read(terms, having):
+        if not having[t]:
+            continue
+        k = reference.term_key(t)
+        rows = await client.query(db, f"SELECT {_FACT_COLUMNS} FROM TemporalFact WHERE ref_terms CONTAINS :k"  # nosec B608 -- fixed fragments, bound values
+                                      f"{f' AND {in_scope}' if scope is not None else ''} LIMIT {_ALL}",
+                                  params={**params, "k": k})
+        for r in rows:
+            if r.get("fact_id") not in excluded:
+                found.setdefault(r.get("fact_id"), _clean(r))
+        for fid, keys in unkeyed.items():
+            if k in keys:
+                found.setdefault(fid, _clean({c: v for c, v in special[fid].items() if c not in ("status", "timeline_id", "ref_terms")}))
+    return list(found.values()), (having, n)
 
 
 async def _resolve_reference(client: ArcadeDBClient, db: str, req: TKGRequest, tz: str,
@@ -717,10 +929,8 @@ async def _resolve_reference(client: ArcadeDBClient, db: str, req: TKGRequest, t
             row = None
         res = reference.by_fact_id(row, temporal_match.fact_domain(row, tz) if row else None)
     else:
-        rows = await _window_candidates(client, db, [], {}, False)
-        if scope is not None:
-            rows = [r for r in rows if r.get("source_version_id") in scope]
-        res = reference.by_text(req.reference["text"], [(r, temporal_match.fact_domain(r, tz)) for r in rows])
+        rows, counts = await _reference_candidates(client, db, req.reference["text"], scope)
+        res = reference.by_text(req.reference["text"], [(r, temporal_match.fact_domain(r, tz)) for r in rows], counts)
     fact_out = _with_dates(res.fact) if res.fact else None
     return res, reference.describe(res, {**req.reference, "relations": req.reference_relations}, fact_out)
 
@@ -766,9 +976,13 @@ async def tkg_search(client: ArcadeDBClient, branch_id: str, req: TKGRequest) ->
     db = await _ensure_ready(client, branch_id)
     # parsed before any query runs: a bad bound is a 400 even when no entity matches
     tz = (req.timezone if v2 and req.timezone else None) or settings.temporal_default_timezone
+    # v2: the view the question is asked in, returned with the answer -- never evidence (§5.1)
+    asked_at = (contract.as_of_ms(req, tz) or int(time.time() * 1000)) if v2 else None
     w0, w1 = temporal_match.window_ms(req.time_start, req.time_end, tz)
     windowed = w0 is not None or w1 is not None
-    by_allen = windowed and bool(req.match or req.relations)
+    # v1 without match/relations keeps its containment read; v2 always selects by Allen relation,
+    # `inside` by default (§5.9), so `certainty` applies to every windowed v2 request
+    by_allen = windowed and (v2 or bool(req.match or req.relations))
     accepted = temporal_match.relation_set(req.match, req.relations)
     intersect = by_allen and temporal_match.needs_intersection(accepted)
     if not by_allen:
@@ -781,28 +995,39 @@ async def tkg_search(client: ArcadeDBClient, branch_id: str, req: TKGRequest) ->
     scope = frozenset(req.source_filter) if v2 and req.source_filter else None    # P21
     ref, ref_block = (await _resolve_reference(client, db, req, tz, scope)) if v2 and req.reference else (None, None)
     ref_accepted = frozenset(req.reference_relations or ())
+    invalid: dict[str, str] = {}                       # v2: fact_id -> why it could not be classified (§5.4)
 
     def judged(facts: list[dict]) -> list[dict]:
-        """Classify against the window; with `match`/`relations`, keep only accepted facts. With a
-        reference, also against the event (P16) -- and nothing at all when it did not resolve."""
+        """Classify against the window; with `match`/`relations` (always in v2), keep only accepted facts.
+        With a reference, also against the event (P16) -- and nothing at all when it did not resolve."""
         if ref is not None and ref.status != "resolved":
             return []
         out = []
         for f in facts:
             if scope is not None and f.get("source_version_id") not in scope:
                 continue                               # P21: outside the requested sources
+            domain = temporal_match.fact_domain(f, tz) if v2 or ref is not None else None
             keep, allen = temporal_match.judge(f, w0, w1, accepted, req.certainty, tz) if windowed else (True, None)
+            if v2 and windowed and allen is None:
+                invalid[f.get("fact_id")] = temporal_match.invalid_reason(domain)
             if not keep and by_allen:
                 continue
             if ref is not None:
                 if f.get("fact_id") in ref.same_event:
                     continue                           # the event itself is not relative to itself
-                ref_keep, vs_ref = reference.relate(temporal_match.fact_domain(f, tz), ref.domain,
-                                                    ref_accepted, req.certainty)
+                ref_keep, vs_ref = reference.relate(domain, ref.domain, ref_accepted, req.certainty)
+                if v2 and vs_ref is None:
+                    invalid[f.get("fact_id")] = temporal_match.invalid_reason(domain)
                 if not ref_keep:
                     continue
                 allen = {**(allen or {}), "reference": vs_ref}
-            out.append({**_with_dates(f), **({"allen": allen} if windowed or ref is not None else {})})
+            fact = {**_with_dates(f), **({"allen": allen} if windowed or ref is not None else {})}
+            if v2:
+                fact = {**{k: v for k, v in fact.items() if k not in _V2_ONLY},
+                        "interval": _interval(f, tz), "provenance": _provenance(f),
+                        # v2 orders by the start in ms, not by the day-padded time_start string
+                        contract.START_KEY: domain.start.lo_ms if domain else None}
+            out.append(fact)
         return out
     entity = (req.entity or "").strip() or None
     keywords = [k.strip() for k in (req.keywords or []) if k and k.strip()]
@@ -842,24 +1067,22 @@ async def tkg_search(client: ArcadeDBClient, branch_id: str, req: TKGRequest) ->
     temporal_facts: list[dict] = []
     complete = True
     pool: list[dict] = []                              # v2: every match, ranked and paged below
+    # v2 (P08): every read bounded by the budget, in time-key order from the cursor's position
+    scan = _Scan(contract.scan_after(req), settings.tkg_candidate_budget, tz) if v2 else None
     if entity or entities:
         retrieval = "entity"
         entity_ids = [e["entity_id"] for e in entities]
         if entity_ids:
-            # status IS NULL treated as active, not excluded -- TemporalFact.status
-            # is a new property (see schema_init.py); existing per-user databases
-            # created before it existed have no way to backfill it, so NULL means
-            # "predates the migration", not "archived".
-            clauses = ["entity_id IN :eids", "(status IS NULL OR status = 'active')", *window_clauses]
-            sql = (f"SELECT {_FACT_COLUMNS} FROM TemporalFact WHERE {' AND '.join(clauses)} "  # nosec B608 -- _FACT_COLUMNS is a fixed constant, clauses built above from hardcoded literals + *window_clauses (same pattern)
-                   f"ORDER BY time_start ASC")
-            temporal_facts = judged([_clean(r) for r in await client.query(
-                db, sql, params={"eids": entity_ids, **window_params})])
+            own_rows = await _entity_rows(client, db, entity_ids, window_clauses, window_params, scan)
             names = keywords or ([entity] if entity else [])
+            read = (await _window_candidates(client, db, window_clauses, window_params, True, intersect, scan)
+                    if names else [])
+            if scan is not None:                       # the slice every read covered
+                own_rows, read = scan.only(own_rows), scan.only(read)
+            temporal_facts = judged(own_rows)
             if names:
                 # facts of other entities whose evidence mentions the name, same rule as `keywords` alone
-                own = {f.get("fact_id") for f in temporal_facts}
-                read = await _window_candidates(client, db, window_clauses, window_params, True, intersect)
+                own = {f.get("fact_id") for f in own_rows}
                 mentions = judged([f for f in read if f.get("fact_id") not in own and _mentions_all(f, names)])
                 complete = len(mentions) <= req.limit
                 pool = temporal_facts + mentions
@@ -869,7 +1092,10 @@ async def tkg_search(client: ArcadeDBClient, branch_id: str, req: TKGRequest) ->
                 pool = list(temporal_facts)
     else:
         retrieval = "keywords" if keywords else "temporal"
-        candidates = await _window_candidates(client, db, window_clauses, window_params, bool(keywords), intersect)
+        candidates = await _window_candidates(client, db, window_clauses, window_params, bool(keywords), intersect,
+                                              scan)
+        if scan is not None:
+            candidates = scan.only(candidates)
         if keywords:
             candidates = [f for f in candidates if _mentions_all(f, keywords)]
         candidates = judged(candidates)
@@ -880,8 +1106,8 @@ async def tkg_search(client: ArcadeDBClient, branch_id: str, req: TKGRequest) ->
 
     next_cursor, total = None, None
     if v2:                                             # P08: the whole result ranked, then one page of it
-        shown, next_cursor, total = contract.page(pool, req)
-        temporal_facts = [{k: v for k, v in f.items() if k != "evidence"} for f in shown]
+        shown, next_cursor, total = contract.page(pool, req, scan.cut)
+        temporal_facts = [{k: v for k, v in f.items() if k not in ("evidence", contract.START_KEY)} for f in shown]
         complete = next_cursor is None
 
     return TKGResponse(
@@ -892,6 +1118,9 @@ async def tkg_search(client: ArcadeDBClient, branch_id: str, req: TKGRequest) ->
         retrieval=retrieval, complete=complete,
         version=2 if v2 else 1, sort=(req.sort or "time") if v2 else None, cursor=next_cursor, total=total,
         reference=ref_block,
+        invalid_facts=([{"fact_id": k, "reason": v} for k, v in sorted(invalid.items())]
+                       if v2 and (windowed or ref is not None) else None),
+        as_of=_iso(asked_at) if v2 else None,
     )
 
 

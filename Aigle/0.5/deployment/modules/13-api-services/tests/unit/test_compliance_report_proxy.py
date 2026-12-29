@@ -139,11 +139,13 @@ def test_module_33_errors_pass_through(fake, code):
     assert client.get(REPORT, params=PERIOD, headers=AUTH).status_code == code
 
 
-def test_unreachable_module_33_is_a_502(fake):
+def test_unreachable_module_33_is_a_503(fake):
     _auditor()
 
     async def down(*args, **kwargs):
         raise httpx.ConnectError("refused")
 
     fake.request = down
-    assert client.get(REPORT, params=PERIOD, headers=AUTH).status_code == 502
+    r = client.get(REPORT, params=PERIOD, headers=AUTH)
+    assert r.status_code == 503 and r.json()["type"] == "urn:raptor:error:upstream_unavailable"   # VIE01-442
+    assert "refused" not in r.text

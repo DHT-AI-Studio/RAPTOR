@@ -7,6 +7,9 @@ Run from the 13-api-services/ directory:
 Behind the proxy the gateway sees plain http from the proxy, so the discovery metadata must use
 GATEWAY_PUBLIC_URL -- the https address the MCP client actually used -- or the client rejects it.
 Without GATEWAY_PUBLIC_URL nothing changes: the request's own base URL is used, as before.
+
+BF05-12: the A2A agent cards (/.well-known/agent.json, /.well-known/agent-card) use the same address,
+not the internal Docker hostname http://raptor-api-gateway:8012 they used to advertise.
 """
 import os
 import sys
@@ -68,3 +71,22 @@ def test_a_401_points_the_client_at_the_public_metadata(gateway):
 def test_without_a_public_url_the_request_base_url_is_used_as_before(gateway):
     meta = gateway.get("/.well-known/oauth-protected-resource").json()
     assert meta["resource"] == f"http://10.0.0.5:8012/api/{V}/mcp"
+
+
+CARDS = [("/.well-known/agent.json", "url"), ("/.well-known/agent-card", "endpoint")]
+
+
+@pytest.mark.parametrize("gateway", [PUBLIC, PUBLIC + "/"], indirect=True)
+@pytest.mark.parametrize(("path", "field"), CARDS)
+def test_agent_cards_advertise_the_public_url(gateway, path, field):
+    assert gateway.get(path).json()[field] == PUBLIC
+
+
+@pytest.mark.parametrize("gateway", [""], indirect=True)
+@pytest.mark.parametrize(("path", "field"), CARDS)
+def test_without_a_public_url_agent_cards_use_the_request_base_url(gateway, path, field):
+    assert gateway.get(path).json()[field] == "http://10.0.0.5:8012"
+
+
+def test_no_setting_still_carries_the_internal_gateway_hostname():
+    assert "raptor-api-gateway" not in get_settings().model_dump_json()

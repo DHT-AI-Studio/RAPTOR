@@ -24,3 +24,10 @@ langchain-ollama>=1.1.0
 langchain-classic>=1.0.8
 smolagents>=1.26.0
 litellm>=1.92.0
+
+# Tracing (TRACING_ENABLED); same versions as the other traced modules
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1

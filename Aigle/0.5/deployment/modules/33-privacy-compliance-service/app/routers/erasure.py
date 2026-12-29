@@ -8,12 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
+from datetime import datetime
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
-from app.models.job import ErasureSubmitResponse, JobStatus
+from app.models.job import ConfirmResponse, ErasureSubmitResponse, JobStatus, JobType
 from app.services.erasure_orchestrator import ErasureOrchestrator
 from app.services.legal_hold_state import active_hold
+from app.services.request_confirmation import (
+    AGENT_UNCONFIRMABLE,
+    ConfirmationError,
+    EmailNotSent,
+    RequestConfirmation,
+)
 
 logger = logging.getLogger("privacy_compliance.erasure_router")
 router = APIRouter(prefix="/erasure", tags=["erasure"])
@@ -30,6 +38,7 @@ async def submit_erasure(
     request: Request,
     x_user_id: str = Header(None, alias="X-User-ID"),
     x_requested_by: str = Header(None, alias="X-Requested-By"),
+    x_public_base_url: str = Header(None, alias="X-Public-Base-URL"),
 ):
     """Submit an erasure job for x_user_id. Idempotent: an already-erased
     (or in-flight, or deferred) user returns the existing job instead of
@@ -37,10 +46,23 @@ async def submit_erasure(
 
     PRIV-X4 / VIE01-358: under an active legal hold the request is recorded
     as a deferred job and answered DEFERRED; it runs once the hold ends.
-    Every answer lists in exception_fields what an erasure keeps by law."""
+    Every answer lists in exception_fields what an erasure keeps by law.
+
+    PRIV-X2: the user's own request waits PENDING_CONFIRMATION for the link
+    emailed to them (X-Public-Base-URL, from Module 13, is where it points);
+    asking again sends a fresh link. A gdpr-admin's request runs at once and
+    replaces a waiting one."""
     user_id = _require_user(x_user_id)
-    requested_by = x_requested_by or user_id
-    orchestrator: ErasureOrchestrator = request.app.state.orchestrator
+    return await submit_erasure_job(request.app, user_id, x_requested_by or user_id, x_public_base_url)
+
+
+async def submit_erasure_job(app, user_id: str, requested_by: str, base_url: str | None, *,
+                             agent_id: str | None = None, confirm: bool = True) -> ErasureSubmitResponse:
+    """The erasure request itself, also made when a gdpr-admin approves an
+    authorized agent's request (agent_id; confirm=False for a power of
+    attorney, which needs no word from the data subject)."""
+    orchestrator: ErasureOrchestrator = app.state.orchestrator
+    confirmation: RequestConfirmation = app.state.request_confirmation
     retained = await orchestrator.retained_records()
 
     existing = await orchestrator.find_active_or_completed_job(user_id)
@@ -56,16 +78,54 @@ async def submit_erasure(
             estimated_completion_at=existing.estimated_completion_at, exception_fields=retained,
         )
 
+    agent = agent_id is not None
+    email = await _confirmation_email(confirmation, user_id, requested_by, base_url, agent=agent) if confirm else None
+    if agent and confirm and not email:
+        raise HTTPException(status_code=409, detail=AGENT_UNCONFIRMABLE)   # never run without the subject's word
+    if email:
+        if (existing is not None and existing.status == JobStatus.PENDING_CONFIRMATION
+                and existing.agent_id == agent_id):
+            job_id = existing.job_id                      # asked again: a fresh link replaces the old one
+        else:
+            await confirmation.supersede(user_id, JobType.ERASURE.value)
+            job_id = (await orchestrator.create_job(user_id, requested_by, status=JobStatus.PENDING_CONFIRMATION,
+                                                    agent_id=agent_id)).job_id
+        expires_at = await _send_link(confirmation, JobType.ERASURE.value, job_id, email, base_url, agent=agent)
+        return ErasureSubmitResponse(job_id=job_id, status=JobStatus.PENDING_CONFIRMATION.value,
+                                     confirmation_expires_at=expires_at, exception_fields=retained)
+    await confirmation.supersede(user_id, JobType.ERASURE.value)
+
     if await active_hold(orchestrator.pool, user_id) is not None:
-        job = await orchestrator.create_job(user_id, requested_by, status=JobStatus.DEFERRED)
+        job = await orchestrator.create_job(user_id, requested_by, status=JobStatus.DEFERRED, agent_id=agent_id)
         return await _deferred(orchestrator, job.job_id, user_id, retained)
 
-    job = await orchestrator.create_job(user_id, requested_by)
-    start_erasure(request.app, job.job_id)
+    job = await orchestrator.create_job(user_id, requested_by, agent_id=agent_id)
+    start_erasure(app, job.job_id)
     return ErasureSubmitResponse(
         job_id=job.job_id, status="pending", estimated_completion_at=job.estimated_completion_at,
         exception_fields=retained,
     )
+
+
+async def _confirmation_email(confirmation: RequestConfirmation, user_id: str, requested_by: str,
+                              base_url: str | None, *, agent: bool = False) -> str | None:
+    """PRIV-X2: the address to confirm with, or None to run at once. 503 when the
+    account's email can't be read -- never skipped on a transient failure."""
+    try:
+        return await confirmation.needed(user_id, requested_by, base_url, agent=agent)
+    except Exception as exc:  # Keycloak lookup: UserNotFound, ConsentStoreError, httpx errors alike
+        logger.error("could not read the account's email for a confirmation: %s", exc)
+        raise HTTPException(status_code=503, detail="Could not read your account's email address; "
+                                                    "try again later") from exc
+
+
+async def _send_link(confirmation: RequestConfirmation, job_type: str, job_id: str, email: str,
+                     base_url: str, *, agent: bool = False) -> datetime:
+    try:
+        return await confirmation.send_link(job_type, job_id, email, base_url, agent=agent)
+    except EmailNotSent as exc:
+        raise HTTPException(status_code=503, detail="The confirmation email could not be sent; "
+                                                    "try again later") from exc
 
 
 async def _deferred(
@@ -95,18 +155,38 @@ async def _run_and_untrack(app, orchestrator: ErasureOrchestrator, job_id: str) 
         app.state.background_tasks.discard(job_id)
 
 
+@router.post("/confirm/{token}", response_model=ConfirmResponse)
+async def confirm_erasure(token: str, request: Request):
+    """PRIV-X2: the emailed link was used -- start the erasure. A legal hold
+    placed meanwhile still defers it (ErasureOrchestrator.run checks)."""
+    confirmation: RequestConfirmation = request.app.state.request_confirmation
+    try:
+        done = await confirmation.confirm(JobType.ERASURE.value, token)
+    except ConfirmationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    # Two quick submits can leave two links: once one is used, the other stops working.
+    await confirmation.supersede(done.user_id, JobType.ERASURE.value, keep=done.job_id)
+    start_erasure(request.app, done.job_id)
+    return ConfirmResponse(job_id=done.job_id, job_type=done.job_type, status=JobStatus.PENDING.value,
+                           confirmed_at=done.confirmed_at)
+
+
+# BF05-9: job ids are UUIDs (gdpr_erasure_jobs.job_id is a UUID column). Typing
+# them here answers a malformed id with 422 before any query -- it used to reach
+# asyncpg and come back as a 500 carrying the driver's error text.
 @router.get("/jobs/{job_id}")
-async def get_job(job_id: str, request: Request):
+async def get_job(job_id: uuid.UUID, request: Request):
     orchestrator: ErasureOrchestrator = request.app.state.orchestrator
-    job = await orchestrator.get_job(job_id)
+    job = await orchestrator.get_job(str(job_id))
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return job
 
 
 @router.post("/jobs/{job_id}/retry")
-async def retry_job(job_id: str, request: Request):
+async def retry_job(job_id: uuid.UUID, request: Request):
     orchestrator: ErasureOrchestrator = request.app.state.orchestrator
+    job_id = str(job_id)
     job = await orchestrator.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")

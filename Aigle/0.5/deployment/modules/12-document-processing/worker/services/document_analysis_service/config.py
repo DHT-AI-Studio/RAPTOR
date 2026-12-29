@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 # Kafka 配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_TOPIC_ANALYSIS_REQUEST = "document-analysis-requests"
 KAFKA_TOPIC_ANALYSIS_RESULT = "document-analysis-results"
 KAFKA_TOPIC_DLQ = "document-analysis-dlq"
@@ -43,7 +42,6 @@ Path(TEMP_FILE_DIR).mkdir(parents=True, exist_ok=True)
 Path(ANALYSIS_RESULTS_DIR).mkdir(parents=True, exist_ok=True)
 
 # VLM API 配置
-# VLM_API_URL = "http://192.168.57.156:8002" 
 
 # Contextual chunking config
 CHUNK_TOKENS_BY_TYPE = {"pdf": 400, "office": 600, "spreadsheet": 200}

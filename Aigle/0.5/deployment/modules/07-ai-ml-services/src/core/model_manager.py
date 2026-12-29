@@ -122,7 +122,6 @@ class ModelManager:
         lakefs_access_key = config.get_config("lakefs", "access_key")
         lakefs_secret_key = config.get_config("lakefs", "secret_key")
         print(f"[ModelManager] Initializing LakeFS client with endpoint: {lakefs_endpoint}")
-        print(f"[ModelManager] LakeFS access_key: {lakefs_access_key[:10] if lakefs_access_key else None}...")
         self.lakefs_client = Client(host=lakefs_endpoint,
                                             username=lakefs_access_key, 
                                             password=lakefs_secret_key)

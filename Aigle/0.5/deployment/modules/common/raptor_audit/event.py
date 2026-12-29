@@ -20,6 +20,7 @@ EventType = Literal[
     # V05-10 / VIE01-364: Module 33's other privacy actions.
     "gdpr.export", "gdpr.access", "gdpr.rectification", "gdpr.restriction",
     "gdpr.objection", "gdpr.consent", "gdpr.legal_hold",
+    "ccpa.correction", "ccpa.limit_sensitive", "ccpa.opt_out",
     # CM-5 / VIE01-408: a moderation_flags row's lifecycle transition
     # (created, cleared, removed) -- which one is in metadata["status"],
     # same convention as guardrail.decision's non-CF-4 actions (metadata["decision"]).

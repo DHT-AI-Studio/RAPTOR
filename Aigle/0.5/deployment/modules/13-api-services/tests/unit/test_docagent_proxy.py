@@ -63,7 +63,7 @@ def test_upstream_timeout_is_a_clean_504_not_an_unhandled_exception(monkeypatch)
     response = TestClient(app).post(f"{PREFIX}/process", content=b"a document",
                                      headers={"Authorization": "Bearer token"})
     assert response.status_code == 504
-    assert response.json() == {"error": "doc_agent_timeout"}
+    assert response.json()["type"] == "urn:raptor:error:upstream_timeout"
 
 
 def test_upstream_unreachable_is_503(monkeypatch):
@@ -78,7 +78,8 @@ def test_upstream_unreachable_is_503(monkeypatch):
     response = TestClient(app).post(f"{PREFIX}/process", content=b"a document",
                                      headers={"Authorization": "Bearer token"})
     assert response.status_code == 503
-    assert response.json() == {"error": "doc_agent_unavailable"}
+    assert response.json()["type"] == "urn:raptor:error:upstream_unavailable"
+    assert "refused" not in response.text
 
 
 def test_other_request_errors_are_a_clean_502(monkeypatch):
@@ -93,4 +94,28 @@ def test_other_request_errors_are_a_clean_502(monkeypatch):
     response = TestClient(app).post(f"{PREFIX}/process", content=b"a document",
                                      headers={"Authorization": "Bearer token"})
     assert response.status_code == 502
-    assert response.json() == {"error": "doc_agent_error"}
+    assert response.json()["type"] == "urn:raptor:error:upstream_error"
+    assert "peer closed" not in response.text
+
+
+@pytest.mark.parametrize("method,raw", [
+    ("GET", "%2e%2e/%2e%2e/%2e%2e/openapi.json"),
+    ("GET", "%2E%2E/docs"),
+    ("GET", "x/%2e/formats"),
+    ("GET", "formats%5C..%5Chealth"),
+    ("POST", "x/%2e%2e/process"),
+])
+def test_dot_segments_are_rejected_before_reaching_upstream(monkeypatch, method, raw):
+    calls = []
+    original = httpx.AsyncClient
+
+    def handle(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(docagent.httpx, "AsyncClient",
+                        lambda **kw: original(transport=httpx.MockTransport(handle), **kw))
+    response = TestClient(app).request(method, f"{PREFIX}/{raw}",
+                                       headers={"Authorization": "Bearer token"})
+    assert response.status_code == 400
+    assert calls == []

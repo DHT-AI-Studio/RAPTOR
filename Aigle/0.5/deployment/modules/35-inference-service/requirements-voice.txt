@@ -13,3 +13,10 @@ PyYAML>=6
 # Preserve Module 08's SM_120-enabled CUDA wheels.
 torch==2.7.1
 torchaudio==2.7.1
+
+# Tracing (TRACING_ENABLED); same versions as the other traced modules
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1

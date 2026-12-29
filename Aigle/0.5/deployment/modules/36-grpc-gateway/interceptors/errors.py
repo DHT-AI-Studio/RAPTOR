@@ -101,6 +101,8 @@ _MAX_CLIENT_MESSAGE = 300
 def _http_client_message(detail) -> str:
     """The part of a 4xx answer that is meant for the caller. StorageService wraps the asset
     service's JSON body as `Asset service error: {"detail": "..."}`; unwrap it."""
+    if isinstance(detail, dict) and isinstance(detail.get("message"), str):
+        return detail["message"][:_MAX_CLIENT_MESSAGE]  # module 13's {"error": code, "message": ...}
     text = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
     if text.startswith(_ASSET_SERVICE_PREFIX):
         text = text[len(_ASSET_SERVICE_PREFIX):]

@@ -17,6 +17,35 @@ Paths such as `Aigle/0.3/...` in the entries for 0.1 – 0.4 refer to folders th
 
 ---
 
+## [Aigle 0.5.1] - 2026-12
+
+### 🔧 Maintenance release of Aigle 0.5
+
+### Added
+
+- **Backup, restore and rollback tools**: `deployment/tools/restore-verify/` (backup → restore → verify drill with RPO/RTO), `deployment/tools/rollback/` (0.5 → 0.4), `deployment/tools/data-migration/` (0.4 → 0.5)
+- **Restart after a reboot** (opt-in systemd unit, `deployment/systemd/install.sh`)
+- **Tracing**: OpenTelemetry traces in Tempo for the chat, A2A, MCP and media-processing paths
+- **gRPC** (module 36): `GetAsset` and `Chat` implemented; realtime audio over gRPC (module 34); a `raptor-grpc-client` package
+
+### Changed
+
+- **Guardrail**: all six registered entry points are screened, including the gRPC interceptor; strict mode fails closed when screening is unavailable
+- **Media pipeline**: faster speech recognition (amd64 and ARM64), long videos no longer fail in audio analysis, single-pass keyframe extraction
+- **Security**: default secrets removed from code (these settings are now required), weak-default secret scan in CI, OpenSearch certificate checks on by default
+- **gRPC** (module 36): `GetJobStatus` and `StreamVideo` removed (breaking); use `GetJob`/`WatchJob` and `StreamVideoSegment`
+- Every module reports version 0.5.1
+
+### Known Limitations
+
+- Module 16 (training service) is amd64-only
+- Media-pipeline dead-letter queues have no consumer or retry
+- MCP over stdio acts as one fixed account
+- MCP memory-write, memory-retrieve and temporal tools call gateway routes that are not screened
+- Full list and upgrade notes: [`Aigle/0.5/docs/CHANGELOG.md`](../Aigle/0.5/docs/CHANGELOG.md)
+
+---
+
 ## [Aigle 0.5] - 2026-11
 
 ### 🚀 Community Beta — Interfaces, Media & Compliance

@@ -63,6 +63,7 @@ git submodule update --init --recursive
 echo "== Step 7: install packaging deps =="
 pip install -r "$HOME/Paddle/python/requirements.txt"
 
+# The resulting wheel dlopens unversioned libcudnn.so/libcublas.so/...; 08's Dockerfile links them (arm64 step).
 echo "== Step 8: configure (the Eigen/ARM-NEON workaround is required) =="
 mkdir -p "$HOME/Paddle/build"
 cd "$HOME/Paddle/build"

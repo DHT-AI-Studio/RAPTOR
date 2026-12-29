@@ -8,3 +8,8 @@ aiohttp==3.12.15
 python-dotenv==1.1.1
 redis
 opencc-python-reimplemented==0.1.7
+aiofiles==24.1.0
+Requests==2.32.5
+tenacity==9.1.4
+fastapi>=0.100.0
+python-multipart>=0.0.9

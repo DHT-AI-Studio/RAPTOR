@@ -10,10 +10,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /server
 
-COPY requirements.txt .
+COPY 27-mcp-server/requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY app/ ./app/
+COPY 27-mcp-server/app/ ./app/
+# Shared tracing helper; outside the app dir so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
 
 EXPOSE 8027
 

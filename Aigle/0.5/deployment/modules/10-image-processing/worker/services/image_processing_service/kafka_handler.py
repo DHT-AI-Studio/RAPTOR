@@ -20,6 +20,7 @@ from config import (
 from dotenv import load_dotenv
 from image_processor import ImageProcessor
 from message_utils import MessageBuilder
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -75,7 +76,7 @@ class ImageProcessingKafkaHandler:
         
         try:
             async for message in consumer:
-                await self.handle_request(message.topic, message.value, producer)
+                await consume(message, self.handle_request(message.topic, message.value, producer))
         finally:
             await consumer.stop()
             await producer.stop()

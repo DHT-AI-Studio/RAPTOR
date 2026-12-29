@@ -52,6 +52,7 @@ class FakeRegistry:
         self.down = False
 
     def resolve(self, name, model_version=None, model_alias=None):
+        self.calls = getattr(self, "calls", 0) + 1
         if self.down:
             raise RegistryUnavailableError("MLflow registry request failed: connection refused")
         m = self.models.get(name)
@@ -77,9 +78,13 @@ class FakeAdapter:
         self.stream_error = None
         self.response = "hello"
         self.context_length = None  # get_context_length() return value for the ollama-fallback auto-fill test
+        self.on_daemon: set[str] = set()  # tags has_model() reports as already pulled
 
     def get_context_length(self, name):
         return self.context_length
+
+    def has_model(self, name):
+        return name in self.on_daemon
 
     def run(self, spec, data, options):
         self.calls.append((spec.version, dict(options)))
@@ -108,6 +113,7 @@ def env(monkeypatch):
     reg, fake = FakeRegistry(), FakeAdapter()
     materialized = []
     monkeypatch.setattr(inference_service, "_resolver", reg.resolve)
+    monkeypatch.setattr(inference_service, "_unregistered", {})
     monkeypatch.setattr(inference_service, "_engine_configs",
                         {"ollama": {"model_limits": {"raw:tag": {"max_output_tokens": 50}}}})
     monkeypatch.setattr(inference_service, "_materialize", lambda spec: materialized.append(spec.version))
@@ -142,6 +148,58 @@ def test_non_text_task_has_null_usage_and_untouched_options(env):
     r = _infer(env, model_name="whisper", data={"audio": "/a.wav"}, options={"task": "transcribe", "max_length": 5})
     assert r.status_code == 200 and r.json()["usage"] is None
     assert env.fake.calls[-1][1] == {"task": "transcribe", "max_length": 5}
+
+
+# ----- GB-6: on_output_block -----
+
+def _block_output_only(content, direction, task=None, request_id=None):
+    """A fake guardrail_hook.check(): allows input, blocks output with category S5."""
+    if direction != "output":
+        return None
+    return {"decision": "block", "reason": "rule: S5", "categories": ["S5"],
+            "policy_version": "1.0", "request_id": request_id, "latency_ms": 1.0,
+            "redacted_content": None}
+
+
+def test_output_block_defaults_to_raising_like_before(env, monkeypatch):
+    monkeypatch.setattr(inference_api.guardrail_hook, "check", _block_output_only)
+    r = _infer(env)
+    assert r.status_code == 400
+    detail = r.json()["detail"]
+    assert detail["error_type"] == "PolicyViolationError"
+    assert detail["category"] == "S5" and detail["direction"] == "output"
+
+
+def test_output_block_flag_keeps_the_generated_text_instead_of_discarding_it(env, monkeypatch):
+    monkeypatch.setattr(inference_api.guardrail_hook, "check", _block_output_only)
+    r = _infer(env, on_output_block="flag")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["result"]["response"] == "hello"  # kept, not discarded
+    assert body["guardrail_flag"] == {"category": "S5", "direction": "output"}
+
+
+def test_on_output_block_flag_has_no_effect_when_output_is_not_blocked(env):
+    r = _infer(env, on_output_block="flag")
+    assert r.status_code == 200
+    assert "guardrail_flag" not in r.json()
+
+
+def test_on_output_block_rejects_unknown_values(env):
+    r = _infer(env, on_output_block="something_else")
+    assert r.status_code == 422
+
+
+def test_on_output_block_flag_never_bypasses_an_input_block(env, monkeypatch):
+    def _block_everything(content, direction, task=None, request_id=None):
+        return {"decision": "block", "reason": "rule: S1", "categories": ["S1"],
+                "policy_version": "1.0", "request_id": request_id, "latency_ms": 1.0,
+                "redacted_content": None}
+
+    monkeypatch.setattr(inference_api.guardrail_hook, "check", _block_everything)
+    r = _infer(env, on_output_block="flag")
+    assert r.status_code == 400
+    assert r.json()["detail"]["direction"] == "input"
 
 
 def test_options_are_normalized_before_the_adapter(env):
@@ -243,9 +301,49 @@ def test_ollama_fallback_only_for_plain_not_found(env):
     assert info["limits"]["max_output_tokens"] == 50 and info["runtime_model"] == "raw:tag"
     assert _infer(env, model_name="raw:tag", engine="ollama", options={"max_tokens": 51}).status_code == 422
 
-    assert _infer(env, model_name="raw:tag").status_code == 404  # no engine -> no fallback
+    assert _infer(env, model_name="raw:tag").status_code == 404  # no engine, not on the daemon -> no fallback
     r = _infer(env, model_name="raw:tag", engine="ollama", model_version="1")
     assert r.status_code == 404 and r.json()["detail"]["code"] == "model_not_found"
+
+
+def test_no_engine_falls_back_only_to_a_tag_the_daemon_has(env):
+    env.fake.on_daemon = {"gemma4:12b"}
+    r = _infer(env, model_name="gemma4:12b")
+    assert r.status_code == 200 and r.json()["model_version"] == "unregistered"
+    assert _infer(env, model_name="not-pulled:tag").status_code == 404
+    assert _infer(env, model_name="gemma4:12b", model_version="1").status_code == 404  # a selector never falls back
+    assert _infer(env, model_name="gemma4:12b", engine="hf-transformers").status_code == 404
+
+
+def test_v1_chat_completions_serves_a_daemon_tag_without_engine(env):
+    env.fake.on_daemon = {"gemma4:12b"}
+    r = env.client.post("/v1/chat/completions", json={"model": "gemma4:12b", "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == "hello"
+
+
+def test_unregistered_ollama_model_skips_the_registry_for_a_while(env, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(service_mod.time, "monotonic", lambda: clock[0])
+    for _ in range(3):
+        assert _infer(env, model_name="raw:tag", engine="ollama").status_code == 200
+    assert env.reg.calls == 1
+    assert _infer(env, model_name="raw:tag").status_code == 404  # no engine: still asks the registry
+    assert env.reg.calls == 2
+    clock[0] += service_mod.UNREGISTERED_TTL_S + 1
+    assert _infer(env, model_name="raw:tag", engine="ollama").status_code == 200
+    assert env.reg.calls == 3
+
+
+def test_registering_a_model_clears_the_unregistered_cache(env, monkeypatch):
+    from src.api import models_api
+
+    assert _infer(env, model_name="raw:tag", engine="ollama").status_code == 200
+    assert _infer(env, model_name="raw:tag", engine="ollama").status_code == 200
+    assert env.reg.calls == 1
+    monkeypatch.setattr(models_api.model_manager, "register_ollama_to_mlflow", lambda **kw: {"version": "1"})
+    models_api.register_ollama_model_endpoint(models_api.RegisterOllamaRequest(local_model_name="raw:tag"))
+    assert _infer(env, model_name="raw:tag", engine="ollama").status_code == 200
+    assert env.reg.calls == 2
 
 
 def test_ollama_fallback_without_a_configured_limit_asks_the_daemon(env):

@@ -7,6 +7,8 @@
 x-worker-common: &worker-common
   image: raptor/media-worker:${RAPTOR_VERSION}
   environment: &worker-env
+    TRACING_ENABLED: ${TRACING_ENABLED:-true}
+    OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
     KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka-broker1:9092,kafka-broker2:9092,kafka-broker3:9092}
     REDIS_HOST: ${REDIS_HOST:-raptor-redis-standalone}
     REDIS_PORT: ${REDIS_PORT:-6379}
@@ -15,6 +17,7 @@ x-worker-common: &worker-common
     INFERENCE_MODEL: ${DOCUMENT_INFERENCE_MODEL:-gemma4:12b}
     INFERENCE_URL: ${INFERENCE_URL:-http://raptor-ai-lifecycle-api:8010}
     INFERENCE_THINK: ${DOCUMENT_INFERENCE_THINK:-false}
+    INFERENCE_NUM_CTX: ${DOCUMENT_INFERENCE_NUM_CTX:-262144}
     HYBRID_SEARCH_INGEST_URL: ${HYBRID_SEARCH_INGEST_URL:-http://raptor-hybridsearch-api:8000/api/v1/ingest/file}
     HF_TOKEN: ${HF_TOKEN}
     HF_HOME: /hf_cache

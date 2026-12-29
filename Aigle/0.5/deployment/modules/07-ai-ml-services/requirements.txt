@@ -86,3 +86,9 @@ psutil
 # Monitoring
 # ========================================
 prometheus-fastapi-instrumentator==7.1.0
+
+# Tracing (TRACING_ENABLED); otel 1.38.0 / 0.59b0 is what mlflow 3.5.1 already pins
+opentelemetry-exporter-otlp-proto-http==1.38.0
+opentelemetry-instrumentation-fastapi==0.59b0
+opentelemetry-instrumentation-httpx==0.59b0
+opentelemetry-instrumentation-requests==0.59b0

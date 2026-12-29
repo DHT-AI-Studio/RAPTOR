@@ -353,6 +353,11 @@ services:
   redis-standalone-backup:
     image: offen/docker-volume-backup:v2.50.0
     container_name: raptor-redis-standalone-backup-${RAPTOR_VERSION}
+    # own exec-label too: without it offen silently skips the copy-post hook on itself
+    labels:
+      - "docker-volume-backup.exec-label=02-redis-standalone"
+      # a failed seal only warns (as in 01): a failing copy-post fails the run and skips pruning
+      - "docker-volume-backup.copy-post=sh -c 'sh /scripts/backup-seal.sh || echo backup-seal: checksum not recorded >&2'"
     environment:
       EXEC_LABEL: "02-redis-standalone"
       BACKUP_CRON_EXPRESSION: ${REDIS_BACKUP_CRON:-0 3 * * *}
@@ -380,6 +385,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - redis-standalone-backup-staging:/backup/redis-standalone
       - ${BACKUP_LOCAL_ARCHIVE_PATH:-./backup-archive-default}:/archive
+      - ../common/backup/backup-seal.sh:/scripts/backup-seal.sh:ro
     depends_on:
       redis-standalone:
         condition: service_healthy

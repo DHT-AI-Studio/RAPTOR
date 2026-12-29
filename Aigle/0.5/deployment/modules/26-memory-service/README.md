@@ -103,7 +103,7 @@ cd deployment/modules/26-memory-service
 MEM_STORAGE_ROOT=/tmp/mv_demo \
 MEM_REDIS_HOST=localhost \
 MEM_REDIS_PORT=6381 \
-MEM_REDIS_PASSWORD=dht888888 \
+MEM_REDIS_PASSWORD=<your_redis_password> \
 MEM_MODULE07_URL=http://localhost:8010 \
 PYTHONPATH=app \
 python -m uvicorn main:app --host 0.0.0.0 --port 8026

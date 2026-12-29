@@ -5,7 +5,7 @@ WORKDIR /app
 RUN groupadd --gid 10026 memsvc \
     && useradd --uid 10026 --gid memsvc --no-create-home --shell /usr/sbin/nologin memsvc
 
-COPY requirements.txt .
+COPY 26-memory-service/requirements.txt .
 # sentence-transformers pulls in torch with no pin of its own -- PyPI's
 # default wheel bundles a CUDA runtime newer than this deployment's host
 # driver supports, so torch.cuda.is_available() silently comes back False
@@ -35,11 +35,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl gcc libc6-
 # 2.0.152 to 2.0.160 has the same gap, so there's no real library to
 # preload our way out of this one. Build it ourselves: standard ABI
 # (gcc/libgcc/config/aarch64/lse.S), a plain atomic compare-and-swap.
-COPY outline_atomics_shim.c /tmp/outline_atomics_shim.c
+COPY 26-memory-service/outline_atomics_shim.c /tmp/outline_atomics_shim.c
 RUN gcc -shared -fPIC -O2 -o /usr/local/lib/liboutline_atomics_shim.so /tmp/outline_atomics_shim.c \
     && rm /tmp/outline_atomics_shim.c
 
-COPY app/ .
+COPY 26-memory-service/app/ .
+# Shared tracing helper; outside /app so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
 RUN chown -R memsvc:memsvc /app
 # memvid_storage (MEM_STORAGE_ROOT) is an NFS-backed volume (see
 # docker-compose.yml) -- don't pre-create/chown it here. On a fresh, empty

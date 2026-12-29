@@ -6,10 +6,12 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, ValidationError
 
 from app.api.dependencies import get_current_user, get_http_client, get_storage_service
 from app.core.config import Settings, get_settings
+from app.core.openapi_bodies import json_request_body
 from app.middlewares.guardrail import (
     _KNOWN_PATHS,
     _field,
@@ -101,15 +103,50 @@ async def chat_chat_guardrail_dependency(
     try:
         validated = ChatRequest.model_validate(body)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])} for e in exc.errors()]) from exc
     body["message"] = validated.message
     cleaned = await _run_input_guardrail(request, body, "/chat/chat", _field("message"), _set_field("message"))
     return validated.model_copy(update={"message": cleaned["message"]})
 
 
+class CompletionMessage(BaseModel):
+    """One message of a ``chat/completions`` request (OpenAI shape)."""
+    model_config = {"extra": "allow"}
+
+    role: str = Field(..., description="`system`, `user`, `assistant` or `tool`")
+    content: str | list[dict[str, Any]] | None = Field(None, description="Text, or a list of content parts")
+
+
+class ChatCompletionRequest(BaseModel):
+    """Documents the ``chat/completions`` body for Swagger and generated clients only.
+
+    The gateway forwards the body to Module 07, which owns the real validation; this model is not
+    used to validate a request (see ``guardrail_input_dependency``), so the two cannot disagree on
+    what is accepted. It mirrors Module 07's ``ChatCompletionRequest``; unknown fields are allowed.
+    """
+    model_config = {"extra": "allow"}
+
+    model: str = Field(..., description="A model registered in Module 07, or any tag when `engine` is set")
+    messages: list[CompletionMessage] = Field(..., description="The conversation so far, oldest first")
+    engine: str | None = Field(None, description="Runtime to call directly when the model is not registered, e.g. `ollama`")
+    temperature: float | None = None
+    top_p: float | None = None
+    max_tokens: int | None = None
+    stop: str | list[str] | None = None
+    stream: bool = Field(False, description="Ignored: the gateway always forwards `false`")
+    keep_alive: int | float | str | None = Field(None, description="Ollama extension: seconds the model stays loaded")
+    tools: list[dict[str, Any]] | None = Field(None, description="OpenAI function-calling definitions (Ollama only)")
+    tool_choice: str | dict[str, Any] | None = Field(None, description="Accepted for client compatibility, not enforced")
+    num_ctx: int | None = Field(None, description="Ollama extension: context window size")
+    think: bool | None = Field(None, description="Ollama extension: set false to skip thinking mode")
+    response_format: dict[str, Any] | None = Field(
+        None, description='`{"type": "json_object"}` or `{"type": "json_schema", "json_schema": {...}}`')
+
+
 @router.post(
     "/chat",
     response_model=ChatResponse,
+    openapi_extra=json_request_body(ChatRequest),
     tags=["Chat"],
     summary="Chat (RAG)",
     description="""
@@ -168,11 +205,11 @@ async def chat(
 
         chat_data["session_id"] = payload.session_id or chat_data.get("session_id")
         return ChatResponse(**chat_data)
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
     except Exception as e:
         _logger.error(f"Chat proxy error: {e}", exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="An unexpected error occurred") from e
 
 
 @router.get(
@@ -214,10 +251,10 @@ async def get_own_memory(
         )
         resp.raise_for_status()
         return resp.json()
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
-    except (httpx.HTTPError, ValueError) as e:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="An upstream service returned an invalid reply") from e
 
 
 @router.delete(
@@ -253,16 +290,11 @@ async def clear_own_memory(
 ) -> None:
     user_id = current_user["sub"]
     params = {"session_id": session_id} if session_id else {}
-    try:
-        resp = await http_client.delete(
-            f"{settings.chat_service_url}/api/v1/chat/memory/{user_id}",
-            params=params,
-        )
-        resp.raise_for_status()
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+    resp = await http_client.delete(
+        f"{settings.chat_service_url}/api/v1/chat/memory/{user_id}",
+        params=params,
+    )
+    resp.raise_for_status()
 
 
 @router.post(
@@ -293,13 +325,14 @@ response shape — only whether it can arrive incrementally.
 `{"type": "json_schema", "json_schema": {"name", "schema"}}`) is forwarded as is. Module 07
 constrains generation with it and validates the output: a model that cannot honour it is
 `400` (`unsupported_capability`), an output that is not valid JSON for the schema is `502`
-(`structured_output_error`, with `violations`). Module 07's error object is returned unchanged
-under `detail`.
+(`structured_output_error`). Module 07's error code becomes the problem document's `type`
+(`urn:raptor:error:<code>`); its message and other fields are logged, not returned.
 
 Guardrail checks (when enabled) happen in `guardrail_input_dependency` (input,
 chained after auth so an unauthenticated caller's content never reaches it) and
 `GuardrailMiddleware` (output) — this endpoint itself is still a plain proxy.
 """,
+    openapi_extra=json_request_body(ChatCompletionRequest),
 )
 async def chat_completions(
     body: dict[str, Any] = Depends(guardrail_input_dependency),
@@ -314,18 +347,8 @@ async def chat_completions(
             )
         resp.raise_for_status()
         return resp.json()
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=e.response.status_code, detail=_upstream_detail(e.response))
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
     except Exception as e:
         _logger.error(f"Chat completions proxy error: {e}", exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
-
-
-def _upstream_detail(resp: httpx.Response) -> Any:
-    """Module 07's error object (`{"error": {"code", ...}}`) as structured data, so callers can read
-    its code; the raw text only when the body is not JSON."""
-    try:
-        body = resp.json()
-    except ValueError:
-        return resp.text
-    return body.get("detail", body) if isinstance(body, dict) else body
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="An unexpected error occurred") from e

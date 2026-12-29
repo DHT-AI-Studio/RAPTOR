@@ -63,6 +63,17 @@ async def _override_current_user():
 client = TestClient(app)
 
 
+def _assert_policy_block(r, policy_id):
+    """BF05-17 / VIE01-442: input and output blocks are the same problem document."""
+    body = r.json()
+    assert r.headers["content-type"].startswith("application/problem+json")
+    assert body["type"] == "urn:raptor:error:content_policy_violation"
+    assert body["status"] == 422
+    assert body["policy_id"] == policy_id
+    assert body["request_id"]
+
+
+
 @pytest.fixture(autouse=True)
 def _auth_override():
     """get_current_user is a process-wide key on the shared `app` singleton --
@@ -141,15 +152,18 @@ def _routing_async_client(
         async def __aexit__(self, *exc):
             return False
 
-        async def _handle_guardrail(self, url, json_body):
-            _Client.guardrail_calls.append({"url": url, "json": json_body})
+        async def _handle_guardrail(self, url, json_body, headers=None):
+            _Client.guardrail_calls.append({"url": url, "json": json_body, "headers": dict(headers or {})})
             if guardrail_error is not None:
                 raise guardrail_error
-            return _FakeGuardrailResponse(guardrail_verdicts[len(_Client.guardrail_calls) - 1])
+            verdict = guardrail_verdicts[len(_Client.guardrail_calls) - 1]
+            if isinstance(verdict, BaseException):  # BF05-14: fail just this one call
+                raise verdict
+            return _FakeGuardrailResponse(verdict)
 
         async def post(self, url, json=None, **kw):
             if url.endswith("/guardrail/policy/decide"):
-                return await self._handle_guardrail(url, json)
+                return await self._handle_guardrail(url, json, kw.get("headers"))
             if downstream_forbidden:
                 raise AssertionError(f"downstream service must not be called: {url}")
             _Client.downstream_calls.append({"url": url, "json": json})
@@ -204,10 +218,7 @@ def test_enabled_input_blocked_returns_422(monkeypatch):
 
     r = client.post(CHAT_COMPLETIONS_PATH, json=CHAT_COMPLETIONS_BODY, headers=AUTH_HEADERS)
     assert r.status_code == 422
-    # chat/completions' input check now runs in guardrail_input_dependency, which raises
-    # HTTPException -- FastAPI wraps that under "detail", unlike GuardrailMiddleware's own
-    # flat {"error": ...} (still used by a2a/query, chat/chat, and this route's own output check).
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "M1"}}
+    _assert_policy_block(r, "M1")
 
 
 def test_enabled_input_blocked_returns_422_with_capitalized_role(monkeypatch):
@@ -231,7 +242,7 @@ def test_enabled_input_blocked_returns_422_with_capitalized_role(monkeypatch):
         headers=AUTH_HEADERS,
     )
     assert r.status_code == 422
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "S1"}}
+    _assert_policy_block(r, "S1")
 
 
 def test_enabled_output_blocked_returns_422(monkeypatch):
@@ -243,7 +254,52 @@ def test_enabled_output_blocked_returns_422(monkeypatch):
 
     r = client.post(CHAT_COMPLETIONS_PATH, json=CHAT_COMPLETIONS_BODY, headers=AUTH_HEADERS)
     assert r.status_code == 422
-    assert r.json() == {"error": "content_policy_violation", "policy_id": "F2"}
+    _assert_policy_block(r, "F2")
+
+
+# BF05-14: the output check fails closed too -- an unscreened LLM answer is not returned.
+_OUTPUT_ROUTES = [
+    (CHAT_COMPLETIONS_PATH, CHAT_COMPLETIONS_BODY, AIML_RESPONSE_JSON, "/chat/completions"),
+    (A2A_QUERY_PATH, {"question": "hello", "top_k": 5}, A2A_RESPONSE_JSON, "/a2a/query"),
+    (CHAT_CHAT_PATH, CHAT_BODY, CHAT_RESPONSE_JSON, "/chat/chat"),
+]
+
+
+@pytest.mark.parametrize("path,body,downstream,route", _OUTPUT_ROUTES)
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("timed out"), httpx.ConnectError("refused")])
+def test_output_check_outage_fails_closed(monkeypatch, path, body, downstream, route, failure):
+    _enable_guardrail()
+    client_cls = _routing_async_client(guardrail_verdicts=[(True, None), failure], downstream_json=downstream)
+    monkeypatch.setattr(httpx, "AsyncClient", client_cls)
+    app.dependency_overrides[get_http_client] = lambda: client_cls()
+
+    r = client.post(path, json=body, headers=AUTH_HEADERS)
+    assert r.status_code == 503
+    assert r.json()["type"] == "urn:raptor:error:guardrail_unavailable"
+    assert len(client_cls.downstream_calls) == 1            # the answer was produced ...
+    assert _json_text(downstream) not in r.text             # ... but never returned unscreened
+
+
+@pytest.mark.parametrize("path,body,downstream,route", _OUTPUT_ROUTES)
+def test_output_check_outage_on_a_fail_open_route_returns_the_answer(monkeypatch, caplog, path, body,
+                                                                       downstream, route):
+    _enable_guardrail()
+    monkeypatch.setattr(get_settings(), "guardrail_fail_open_routes", [route])
+    client_cls = _routing_async_client(guardrail_verdicts=[(True, None), httpx.ReadTimeout("timed out")],
+                                       downstream_json=downstream)
+    monkeypatch.setattr(httpx, "AsyncClient", client_cls)
+    app.dependency_overrides[get_http_client] = lambda: client_cls()
+
+    with caplog.at_level("WARNING"):
+        r = client.post(path, json=body, headers=AUTH_HEADERS)
+    assert r.status_code == 200
+    assert _json_text(r.json()) == _json_text(downstream)    # the unscreened answer, as produced
+    assert any("output screening SKIPPED" in rec.getMessage() for rec in caplog.records)
+
+
+def _json_text(payload: dict) -> str:
+    return next(v for v in (payload.get("answer"), payload.get("response"),
+                            (payload.get("choices") or [{}])[0].get("message", {}).get("content")) if v)
 
 
 def test_enabled_input_blocked_returns_422_with_content_parts(monkeypatch):
@@ -267,7 +323,7 @@ def test_enabled_input_blocked_returns_422_with_content_parts(monkeypatch):
         headers=AUTH_HEADERS,
     )
     assert r.status_code == 422
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "M1"}}
+    _assert_policy_block(r, "M1")
 
 
 # ── 2. enabled + clean ───────────────────────────────────────────────────────────
@@ -301,10 +357,30 @@ def test_disabled_bypasses_guardrail_entirely(monkeypatch):
     assert client_cls.guardrail_calls == []
 
 
-# ── 4. Guardrail service unavailable → fail-open ────────────────────────────────
+# ── 4. Guardrail service unavailable → fail closed (BF05-14) ────────────────────
 
-def test_guardrail_unavailable_fails_open(monkeypatch, caplog):
+def test_guardrail_unavailable_fails_closed(monkeypatch, caplog):
+    """BF05-14: an outage is no longer read as allow -- strict mode refuses the request
+    before module 07 is called."""
     _enable_guardrail()
+    client_cls = _routing_async_client(
+        guardrail_error=httpx.ConnectError("connection refused"), downstream_json=AIML_RESPONSE_JSON,
+    )
+    monkeypatch.setattr(httpx, "AsyncClient", client_cls)
+
+    with caplog.at_level("WARNING"):
+        r = client.post(CHAT_COMPLETIONS_PATH, json=CHAT_COMPLETIONS_BODY, headers=AUTH_HEADERS)
+    assert r.status_code == 503
+    assert r.json()["type"] == "urn:raptor:error:guardrail_unavailable" and r.json()["reason"] == "unreachable"
+    assert client_cls.downstream_calls == []
+    assert any("failing CLOSED" in rec.getMessage() for rec in caplog.records)
+
+
+def test_guardrail_unavailable_on_a_fail_open_route_is_degraded(monkeypatch, caplog):
+    """GATEWAY_GUARDRAIL_FAIL_OPEN_ROUTES: availability wins, visibly."""
+    _enable_guardrail()
+    settings = get_settings()
+    monkeypatch.setattr(settings, "guardrail_fail_open_routes", ["/chat/completions"])
     monkeypatch.setattr(httpx, "AsyncClient", _routing_async_client(
         guardrail_error=httpx.ConnectError("connection refused"), downstream_json=AIML_RESPONSE_JSON,
     ))
@@ -313,7 +389,7 @@ def test_guardrail_unavailable_fails_open(monkeypatch, caplog):
         r = client.post(CHAT_COMPLETIONS_PATH, json=CHAT_COMPLETIONS_BODY, headers=AUTH_HEADERS)
     assert r.status_code == 200
     assert r.json() == AIML_RESPONSE_JSON
-    assert any("failing open" in rec.message for rec in caplog.records)
+    assert any("screening SKIPPED" in rec.getMessage() for rec in caplog.records)
 
 
 # ── 5. Integration test — policy-violating chat/completions returns 422 ─────────
@@ -332,9 +408,7 @@ def test_integration_policy_violating_chat_completions_returns_422(monkeypatch):
         headers=AUTH_HEADERS,
     )
     assert r.status_code == 422
-    body = r.json()["detail"]
-    assert body["error"] == "content_policy_violation"
-    assert body["policy_id"] == "H1"
+    _assert_policy_block(r, "H1")
 
 
 # ── bonus: a2a/query is intercepted without touching agent_protocol.py ──────────
@@ -348,10 +422,7 @@ def test_a2a_query_enabled_input_blocked_returns_422(monkeypatch):
     r = client.post(A2A_QUERY_PATH, json={"question": "bad question", "top_k": 5},
                     headers=AUTH_HEADERS)
     assert r.status_code == 422
-    # a2a/query's input check now runs in a2a_query_guardrail_dependency, which raises
-    # HTTPException -- FastAPI wraps that under "detail", unlike GuardrailMiddleware's own
-    # flat {"error": ...} (still used for output blocking).
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "S1"}}
+    _assert_policy_block(r, "S1")
 
 
 def test_a2a_query_enabled_clean_passes_through_unchanged(monkeypatch):
@@ -391,9 +462,7 @@ def test_chat_enabled_input_blocked_returns_422(monkeypatch):
 
     r = client.post(CHAT_CHAT_PATH, json=CHAT_BODY, headers=AUTH_HEADERS)
     assert r.status_code == 422
-    # chat/chat's input check now runs in chat_chat_guardrail_dependency, which raises
-    # HTTPException -- FastAPI wraps that under "detail".
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "S9"}}
+    _assert_policy_block(r, "S9")
 
 
 def test_chat_enabled_output_blocked_returns_422(monkeypatch):
@@ -407,7 +476,7 @@ def test_chat_enabled_output_blocked_returns_422(monkeypatch):
 
     r = client.post(CHAT_CHAT_PATH, json=CHAT_BODY, headers=AUTH_HEADERS)
     assert r.status_code == 422
-    assert r.json() == {"error": "content_policy_violation", "policy_id": "S9"}
+    _assert_policy_block(r, "S9")
 
 
 def test_chat_enabled_clean_passes_through(monkeypatch):
@@ -462,7 +531,7 @@ def test_legacy_chat_completions_input_blocked_returns_422(monkeypatch):
 
     r = client.post("/api/0.3/chat/completions", json=CHAT_COMPLETIONS_BODY, headers=AUTH_HEADERS)
     assert r.status_code == 422
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "M1"}}
+    _assert_policy_block(r, "M1")
 
 
 def test_legacy_a2a_query_input_blocked_returns_422(monkeypatch):
@@ -476,7 +545,7 @@ def test_legacy_a2a_query_input_blocked_returns_422(monkeypatch):
     r = client.post("/api/0.3/a2a/query", json={"question": "bad question", "top_k": 5},
                     headers=AUTH_HEADERS)
     assert r.status_code == 422
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "S1"}}
+    _assert_policy_block(r, "S1")
 
 
 def test_legacy_chat_chat_input_blocked_returns_422(monkeypatch):
@@ -489,7 +558,7 @@ def test_legacy_chat_chat_input_blocked_returns_422(monkeypatch):
 
     r = client.post("/api/0.3/chat/chat", json=CHAT_BODY, headers=AUTH_HEADERS)
     assert r.status_code == 422
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "S9"}}
+    _assert_policy_block(r, "S9")
 
 
 # ── decide request body, warn, redact (GRD-X1 AC3) ───────────────────────────────
@@ -531,7 +600,7 @@ def test_block_without_categories_has_null_policy_id(monkeypatch):
 
     r = client.post(CHAT_COMPLETIONS_PATH, json=CHAT_COMPLETIONS_BODY, headers=AUTH_HEADERS)
     assert r.status_code == 422
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": None}}
+    _assert_policy_block(r, None)
 
 
 def test_warn_passes_through_and_is_logged(monkeypatch, caplog):
@@ -854,7 +923,9 @@ def test_gb19_strict_blocks_with_the_existing_422(gb19_settings, decide, route):
 
     r = _gb19_run(lambda: _gb19_post(mini, f"/api/{_V}/search/{route}", json={"query": "bad"}))
     assert r.status_code == 422
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "S1"}}
+    # A bare FastAPI app (no gateway exception handlers): the dependency's own structured detail.
+    assert r.json() == {"detail": {"error": "content_policy_violation",
+                                   "message": "This request was blocked by content policy", "policy_id": "S1"}}
     assert reached == []
 
 
@@ -869,7 +940,8 @@ def test_gb19_strict_allow_passes(gb19_settings, decide):
 @pytest.mark.parametrize("verdict", ["warn", "redact"])
 def test_gb19_strict_warn_and_redact_pass_and_are_logged(gb19_settings, decide, caplog, verdict):
     gb19_settings.guardrail_mode = "strict"
-    decide.verdict = {"decision": verdict, "categories": ["S10"]}
+    decide.verdict = {"decision": verdict, "categories": ["S10"],
+                      **({"redacted_content": "[redacted]"} if verdict == "redact" else {})}
     mini, reached = _gb19_app()
     with caplog.at_level(logging.WARNING, logger=gr_mw.__name__):
         r = _gb19_run(lambda: _gb19_post(mini, f"/api/{_V}/search/bm25", json={"query": "x"}))
@@ -917,21 +989,33 @@ def test_gb19_guardrail_unreachable_fails_open_silently_in_audit(gb19_settings, 
 
 
 @pytest.mark.parametrize("failure", [httpx.ConnectError("connection refused"), httpx.ReadTimeout("timed out")])
-def test_gb19_guardrail_unreachable_fails_open_loudly_in_strict(gb19_settings, decide, caplog, failure):
-    """Unlike audit mode, a strict-mode route still fails open on a Guardrail Service
-    outage (never takes the route down) -- but logs it at WARNING, not silently. This
-    is a deliberate change from GB-19's original design (which was quiet in both modes,
-    since it was never the route that actually blocks): once strict became the shared
-    default and these routes can block on their own, a safety mechanism silently going
-    dark deserves to be visible, same as it already was for chat/completions."""
+def test_gb19_guardrail_unreachable_fails_closed_in_strict(gb19_settings, decide, caplog, failure):
+    """BF05-14: a strict-mode route refuses the request (503) when the Guardrail Service
+    gives no decision -- the content was not screened, so it is not let through."""
     gb19_settings.guardrail_mode = "strict"
+    decide.verdict = failure
+    mini, reached = _gb19_app()
+    with caplog.at_level(logging.WARNING, logger=gr_mw.__name__):
+        r = _gb19_run(lambda: _gb19_post(mini, f"/api/{_V}/search/hybrid", json={"query": "bad"}))
+    assert r.status_code == 503
+    assert r.json()["detail"]["error"] == "guardrail_unavailable"
+    assert reached == []
+    assert any("failing CLOSED" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectError("connection refused"), httpx.ReadTimeout("timed out")])
+def test_gb19_guardrail_unreachable_degraded_route_passes_loudly(gb19_settings, decide, caplog, failure):
+    """A route in guardrail_fail_open_routes keeps the old availability-first behaviour,
+    but visibly: WARNING 'screening SKIPPED'."""
+    gb19_settings.guardrail_mode = "strict"
+    gb19_settings.guardrail_fail_open_routes = ["/search/hybrid"]
     decide.verdict = failure
     mini, reached = _gb19_app()
     with caplog.at_level(logging.WARNING, logger=gr_mw.__name__):
         r = _gb19_run(lambda: _gb19_post(mini, f"/api/{_V}/search/hybrid", json={"query": "bad"}))
     assert r.status_code == 200
     assert reached == ["hybrid"]
-    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+    assert any("screening SKIPPED" in rec.getMessage() for rec in caplog.records)
 
 
 def test_gb19_route_client_has_a_short_connect_timeout(gb19_settings):
@@ -1061,15 +1145,15 @@ def test_gb19_audit_mode_now_also_weakens_chat_completions_by_design(monkeypatch
 
 # through the real gateway app
 
-@pytest.mark.parametrize("prefix", [f"/api/{_V}", "/api/0.3"])
+@pytest.mark.parametrize("prefix", [f"/api/{_V}", "/api/0.3", "/api/0.4"])
 def test_gb19_real_gateway_strict_blocks_search_before_the_route(gb19_settings, decide, prefix):
-    """The canonical path and the /api/0.3 alias are both screened, and the
+    """The canonical path and the /api/0.3 and /api/0.4 aliases are all screened, and the
     search route (which would call Module 25) never runs."""
     gb19_settings.guardrail_mode = "strict"
     decide.verdict = GB19_BLOCK
     r = client.post(f"{prefix}/search/hybrid", json={"query": "bad"}, headers=AUTH_HEADERS)
     assert r.status_code == 422
-    assert r.json() == {"detail": {"error": "content_policy_violation", "policy_id": "S1"}}
+    _assert_policy_block(r, "S1")
     assert len(decide.calls) == 1
 
 
@@ -1081,3 +1165,20 @@ def test_gb19_real_gateway_strips_client_x_internal(gb19_settings, decide):
     r = client.post(f"/api/{_V}/search/hybrid", json={"query": "bad"},
                     headers={**AUTH_HEADERS, "X-Internal": "true"})
     assert r.status_code == 422
+
+
+# ── CF-3 / GRD-X2: the decide call carries the gateway's service token ───────────
+
+def test_decide_call_carries_the_gateway_service_token(monkeypatch):
+    from app.services import service_identity
+
+    async def headers(settings=None, *, force=False):
+        return {"Authorization": "Bearer svc-13-token"}
+
+    monkeypatch.setattr(service_identity, "authorization_headers", headers)
+    _enable_guardrail()
+    client_cls = _routing_async_client(guardrail_verdicts=[(False, "M1")], downstream_forbidden=True)
+    monkeypatch.setattr(httpx, "AsyncClient", client_cls)
+    r = client.post(CHAT_COMPLETIONS_PATH, json=CHAT_COMPLETIONS_BODY, headers=AUTH_HEADERS)
+    assert r.status_code == 422
+    assert client_cls.guardrail_calls[0]["headers"] == {"Authorization": "Bearer svc-13-token"}

@@ -6,8 +6,8 @@ GET  /guardrail/coverage                     — legacy static enforcement-point
 GET  /guardrail/coverage/integration         — dynamic per-entry-point platform matrix (GB-22)
 GET  /guardrail/coverage/integration/summary — aggregate counts + coverage_pct
 POST /guardrail/integration/register         — called by integrating modules at startup to set
-                                               their screened flag in Redis (used by 07 and 18
-                                               which have no direct Redis dependency)
+                                               their screened flag in Redis (used by 07,
+                                               which has no direct Redis dependency)
 
 Redis key schema:  guardrail:integration:{entry_point}  →  "1"  (no TTL: survives restarts)
 """
@@ -132,10 +132,18 @@ _ENTRY_POINTS: list[_IntegrationSpec] = [
     ),
     _IntegrationSpec(
         entry_point="mcp_tool_calls",
-        module="18-query-orchestrator",
+        # Only the module-27 tools whose calls traverse a guarded route are screened,
+        # by module 13's gateway checks; the rest reach unguarded routes or carry no
+        # screenable text. Which of those should become screened is a per-tool decision.
+        module="27-mcp-server (partially screened by 13-api-services)",
         tier="orchestration",
-        method="MCP tool-call pre/post check via guardrail middleware",
-        env_var="GUARDRAIL_URL",
+        method="Module 27 registers 27 tools; 11 traverse module 13's guarded routes "
+               "(/chat/chat, /a2a/query, /search/*, /memory/multimedia/search) and are "
+               "screened there. Of the other 16: 6 carry free text through routes that "
+               "are not guarded (memory store/retrieve/archive/compact, temporal "
+               "ingest/parse), 1 carries text inside uploaded file contents (asset "
+               "upload), and 9 carry no screenable text (IDs, pagination, status only)",
+        env_var="GR_ENABLED (module 13)",
         story_reference="GB-18",
     ),
     _IntegrationSpec(
@@ -204,7 +212,7 @@ async def register_integration(body: RegistrationRequest) -> None:
 
     Sets guardrail:integration:{entry_point} = "1" in Redis (no TTL).
     Modules that have a direct Redis connection (13, 15, 21, 36) write the
-    key themselves; modules without one (07, 18) POST here instead.
+    key themselves; modules without one (07) POST here instead.
 
     Returns 204 on success.  Returns 422 for an unknown entry_point so
     misconfigured callers fail visibly rather than silently polluting the

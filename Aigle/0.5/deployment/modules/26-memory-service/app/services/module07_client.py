@@ -31,6 +31,7 @@ async def summarize(prompt: str) -> str:
                     "temperature": 0,
                     "max_tokens": settings.compact_summary_max_tokens,
                     "clean_input": False,
+                    "num_ctx": settings.inference_num_ctx,
                     "think": settings.inference_think,
                 },
             },

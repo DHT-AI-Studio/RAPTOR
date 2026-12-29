@@ -10,8 +10,10 @@ from typing import Any
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from audio_converter import AudioConverter
 from config import (
+    ASR_CHUNK_WINDOW,
     AUDIO_MERGED_RESULTS_DIR,
     #KAFKA_BOOTSTRAP_SERVERS,
+    KAFKA_CONSUMER_CONFIG,
     KAFKA_GROUP_ID,
     KAFKA_TOPIC_CLASSIFIER_REQUEST,
     KAFKA_TOPIC_CLASSIFIER_RESULT,
@@ -31,6 +33,7 @@ KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
 import os
 
 from dotenv import load_dotenv
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -59,8 +62,7 @@ class AudioAnalysisKafkaHandler:
             bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
             group_id=KAFKA_GROUP_ID,
             value_deserializer=lambda x: json.loads(x.decode('utf-8')),
-            enable_auto_commit=True,
-            auto_offset_reset='latest'
+            **KAFKA_CONSUMER_CONFIG,
         )
         
         producer = AIOKafkaProducer(
@@ -75,7 +77,7 @@ class AudioAnalysisKafkaHandler:
             logger.info(f"{SERVICE_NAME} started, listening for messages...")
             async for message in consumer:
                 try:
-                    await self.handle_message(message, producer)
+                    await consume(message, self.handle_message(message, producer))
                 except Exception as e:  # noqa: BLE001 -- per-message safety net, must keep consumer loop alive on any failure
                     logger.error(f"Error handling message: {e}")
                     
@@ -124,7 +126,7 @@ class AudioAnalysisKafkaHandler:
             logger.info(f"Starting audio analysis for request: {request_id}")
             
             # 音頻轉換（如果是影片則提取音頻；無音軌影片回傳 None）
-            audio_file_path = self.audio_converter.extract_audio_if_video(file_path)
+            audio_file_path = await asyncio.to_thread(self.audio_converter.extract_audio_if_video, file_path)
 
             if audio_file_path is None:
                 logger.warning(f"No audio track in video, returning empty result: {file_path}")
@@ -138,7 +140,7 @@ class AudioAnalysisKafkaHandler:
                 logger.info(f"Empty audio result sent for: {request_id}")
                 return
 
-            audio_info = self.audio_converter.get_audio_info(audio_file_path)
+            audio_info = await asyncio.to_thread(self.audio_converter.get_audio_info, audio_file_path)
 
             logger.info(f"Audio conversion completed: {audio_file_path}")
             logger.info(f"Audio info: duration={audio_info.get('duration', 0):.2f}s, "
@@ -148,14 +150,7 @@ class AudioAnalysisKafkaHandler:
             moments = parameters.get("moments", [])
             chunk_infos = []  # [{start_offset, path}, ...]
             if moments:
-                base = os.path.splitext(audio_file_path)[0]
-                for i, moment in enumerate(moments):
-                    start = float(moment.get("start_time", 0))
-                    end = float(moment.get("end_time", 0))
-                    if end > start:
-                        chunk_path = f"{base}_asr_chunk_{i}.wav"
-                        self.audio_converter.extract_audio_segment(audio_file_path, start, end, chunk_path)
-                        chunk_infos.append({"start_offset": start, "path": chunk_path})
+                chunk_infos = await asyncio.to_thread(self._extract_asr_chunks, audio_file_path, moments)
                 logger.info(f"Extracted {len(chunk_infos)} ASR audio chunks for: {request_id}")
 
             # 保存處理狀態
@@ -174,6 +169,7 @@ class AudioAnalysisKafkaHandler:
                 "recognizer_chunks_total": len(chunk_infos),
                 "recognizer_chunk_results": [],
                 "recognizer_chunk_request_map": {},
+                "recognizer_chunk_pending": [],
                 "created_at": time.time()
             }
             if not self.redis_manager.set_state(correlation_id, state):
@@ -188,6 +184,18 @@ class AudioAnalysisKafkaHandler:
             logger.error(f"Audio analysis request failed: {e}")
             await self.send_error_response(message, producer, str(e), "AUDIO_CONVERSION_FAILED")
     
+    def _extract_asr_chunks(self, audio_file_path: str, moments: list) -> list:
+        base = os.path.splitext(audio_file_path)[0]
+        chunk_infos = []
+        for i, moment in enumerate(moments):
+            start = float(moment.get("start_time", 0))
+            end = float(moment.get("end_time", 0))
+            if end > start:
+                chunk_path = f"{base}_asr_chunk_{i}.wav"
+                self.audio_converter.extract_audio_segment(audio_file_path, start, end, chunk_path)
+                chunk_infos.append({"start_offset": start, "path": chunk_path})
+        return chunk_infos
+
     async def send_parallel_analysis_requests(
         self,
         original_message: dict[str, Any],
@@ -240,20 +248,18 @@ class AudioAnalysisKafkaHandler:
 
         # Recognizer — 分段或全段
         if chunk_infos:
+            first, pending = chunk_infos[:ASR_CHUNK_WINDOW], chunk_infos[ASR_CHUNK_WINDOW:]
             chunk_map = {}
-            for chunk in chunk_infos:
-                req = MessageBuilder.create_processing_request(
-                    original_message=original_message,
-                    target_service="audio_recognizer_service",
-                    action="audio_recognition",
-                    parameters={**base_parameters, "temp_file_path": chunk["path"]},
-                    file_path=chunk["path"]
-                )
+            for chunk in first:
+                req = self._build_chunk_request(original_message, base_parameters, chunk)
                 chunk_map[req["payload"]["request_id"]] = chunk["start_offset"]
                 tasks.append(producer.send(KAFKA_TOPIC_RECOGNIZER_REQUEST, req))
-            # 記錄 request_id → start_offset 對應
-            self.redis_manager.update_state(correlation_id, {"recognizer_chunk_request_map": chunk_map})
-            logger.info(f"Sending {len(chunk_infos)} chunked ASR requests for: {payload['request_id']}")
+            self.redis_manager.update_state(correlation_id, {
+                "recognizer_chunk_request_map": chunk_map,
+                "recognizer_chunk_pending": pending,
+                "recognizer_base_parameters": base_parameters,
+            })
+            logger.info(f"Sending {len(first)} of {len(chunk_infos)} chunked ASR requests for: {payload['request_id']}")
         else:
             recognizer_msg = MessageBuilder.create_processing_request(
                 original_message=original_message,
@@ -267,6 +273,16 @@ class AudioAnalysisKafkaHandler:
         await asyncio.gather(*tasks)
         logger.info(f"All audio analysis requests sent for: {payload['request_id']}")
     
+    @staticmethod
+    def _build_chunk_request(original_message: dict[str, Any], base_parameters: dict[str, Any], chunk: dict[str, Any]) -> dict[str, Any]:
+        return MessageBuilder.create_processing_request(
+            original_message=original_message,
+            target_service="audio_recognizer_service",
+            action="audio_recognition",
+            parameters={**base_parameters, "temp_file_path": chunk["path"]},
+            file_path=chunk["path"]
+        )
+
     async def handle_classifier_result(self, message: dict[str, Any], producer: AIOKafkaProducer):
         """處理音頻分類結果"""
         correlation_id = message["correlation_id"]
@@ -357,8 +373,17 @@ class AudioAnalysisKafkaHandler:
         done = len(current_results)
         total = state["recognizer_chunks_total"]
 
-        self.redis_manager.update_state(correlation_id, {"recognizer_chunk_results": current_results})
+        updates: dict[str, Any] = {"recognizer_chunk_results": current_results}
+        pending = state.get("recognizer_chunk_pending") or []
+        next_req = None
+        if pending:
+            next_req = self._build_chunk_request(state["original_message"], state["recognizer_base_parameters"], pending[0])
+            updates["recognizer_chunk_pending"] = pending[1:]
+            updates["recognizer_chunk_request_map"] = {**chunk_map, next_req["payload"]["request_id"]: pending[0]["start_offset"]}
+        self.redis_manager.update_state(correlation_id, updates)
         logger.info(f"ASR chunk {done}/{total} received for: {correlation_id}")
+        if next_req is not None:
+            await producer.send(KAFKA_TOPIC_RECOGNIZER_REQUEST, next_req)
 
         if done < total:
             return  # 等待其餘 chunk

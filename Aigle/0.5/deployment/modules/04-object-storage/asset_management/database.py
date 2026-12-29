@@ -55,10 +55,30 @@ class Database:
     def __init__(self):
         self.pool = None
 
+    @staticmethod
+    async def _ensure_database():
+        """Create the database if missing: module 03 only creates it on a fresh volume or a redeploy."""
+        kw = {"host": settings.postgres_host, "port": settings.postgres_port,
+              "user": settings.postgres_user, "password": settings.postgres_password}
+        try:
+            conn = await asyncpg.connect(database=settings.postgres_db, **kw)
+        except asyncpg.InvalidCatalogNameError:
+            admin = await asyncpg.connect(database="postgres", **kw)
+            try:
+                await admin.execute(f'CREATE DATABASE "{settings.postgres_db}"')
+                logger.info("created PostgreSQL database %s", settings.postgres_db)
+            except asyncpg.DuplicateDatabaseError:
+                pass
+            finally:
+                await admin.close()
+        else:
+            await conn.close()
+
     async def init_db(self):
         """
         initialize the database schema if not exists
         """
+        await self._ensure_database()
         self.pool = await asyncpg.create_pool(
             host=settings.postgres_host,
             port=settings.postgres_port,

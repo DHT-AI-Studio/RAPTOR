@@ -5,7 +5,6 @@ import os
 SERVICE_NAME = "video_frame_description_service"
 
 # Kafka配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_GROUP_ID = 'video-frame-description-service-group'
 
 # Topic配置

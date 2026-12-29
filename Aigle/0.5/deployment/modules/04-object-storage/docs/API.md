@@ -142,7 +142,7 @@ curl -X POST "http://<host>:8000/add-associated-files/document/txt/test123" \
 Fetch the metadata and generated presigned URLs for all files in an asset.
 
 - **URL**: `GET /filedownload/{asset_path:path}/{version_id}`
-- **Query Params**: `return_file_content` (bool)
+- **Query Params**: `return_file_content` (bool): when `true`, each file in the response also carries `content`, the file base64-encoded; the response stays JSON.
 
 **cURL Example:**
 ```bash
@@ -168,7 +168,7 @@ curl -X GET "http://<host>:8000/filedownload/document/txt/test123/5da85b77b4f7c8
     "filename": "test123.txt",
     "content_type": "text/plain",
     "version_id": "5da85b...",
-    "url": "http://192.168.157.123:8333/lakefs/data/..."
+    "url": "http://<storage-host>:8333/lakefs/data/..."
   },
   "associated_file_1": {
     "filename": "test.jpg",
@@ -305,7 +305,7 @@ curl -X GET "http://<host>:8000/fileversions/document/txt/test123/test123.txt" \
     "version_id": "5da85b77b4f7c8651f33989ba141bd4c7fa74ec9a5ca5c30a72812de24aea3ec",
     "upload_date": "2025-12-31T13:18:05.166625+08:00",
     "status": "archived",
-    "url": "http://192.168.157.123:8333/lakefs/data/..."
+    "url": "http://<storage-host>:8333/lakefs/data/..."
   },
   ...
 ]
@@ -563,7 +563,7 @@ curl -X POST "http://<host>:8000/presign-urls-batch" \
 
 ---
 
-### 2.16 Identity Seed Photo (dev plan v1.4 §4.5) -- internal
+### 2.16 Identity Seed Photo -- internal
 Called by Module 13's `POST /api/{v}/identity/{identity_id}/profile-image` after Module 11 has found a face in the photo. Stores the photo at the fixed key `identity/{branch}/{identity_id}.{ext}` as one LakeFS commit -- it is **not** an asset: no metadata row, no status, never indexed. The caller cannot choose the key. Re-uploading identical bytes makes no new commit (the branch is returned as the ref, serving the same content).
 
 - **URL**: `POST /identity-photo/{identity_id}` (multipart field `photo`; not in the OpenAPI schema)

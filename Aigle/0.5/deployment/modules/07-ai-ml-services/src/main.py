@@ -1,4 +1,5 @@
 # src/main.py
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -6,6 +7,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 from prometheus_fastapi_instrumentator import Instrumentator
+from raptor_tracing import init_tracing
 
 from .api import (
     config_api,
@@ -14,9 +16,12 @@ from .api import (
     inference_api,
     models_api,
     openai_api,
+    service_identity,
 )
 from .api.guardrail_hook import _enabled as _guardrail_enabled
+from .api.guardrail_hook import authorization_headers as _guardrail_auth_headers
 from .api.guardrail_hook import guardrail_url as _guardrail_hook_url
+from .api.guardrail_hook import logger as _guardrail_logger
 from .core.gpu_manager import gpu_manager
 
 logger = logging.getLogger(__name__)
@@ -37,24 +42,41 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     hook simply being disabled, just means screened=false, which is correct.
     """
     _guardrail_url = _guardrail_hook_url() if _guardrail_enabled() else None
+    _identity_retry: asyncio.Task | None = None
+    if _guardrail_url and service_identity.has_admin_credentials():
+        # CF-3 / GRD-X2: create this module's Keycloak client (svc-07-aiml) via raptor-keycloak-api.
+        # One quick attempt here so the registration below can carry a token; if keycloak-api isn't
+        # up yet, keep retrying in the background. Fail-open, never blocks startup for long.
+        ready = await asyncio.to_thread(service_identity.ensure_client, 1, 0.0)
+        if not ready:
+            _identity_retry = asyncio.create_task(asyncio.to_thread(service_identity.ensure_client))
     if _guardrail_url:
         try:
             async with httpx.AsyncClient(timeout=5.0) as _client:
+                # CF-3 / GRD-X2: Module 23 may require a service token. The token fetch is a
+                # sync call, so keep it off the event loop; {} when auth isn't configured.
+                _headers = await asyncio.to_thread(_guardrail_auth_headers)
                 resp = await _client.post(
-                    f"{_guardrail_url.rstrip('/')}/api/0.4/guardrail/integration/register",
+                    f"{_guardrail_url.rstrip('/')}/api/0.5/guardrail/integration/register",
                     json={"entry_point": "module_07_hook", "module": "07-ai-ml-services"},
+                    headers=_headers,
                 )
+                # On the hook's logger: only it gets a handler from GUARDRAIL_LOG_LEVEL=DEBUG.
+                _guardrail_logger.debug("[GB-22] registration -> HTTP %s (Bearer attached: %s) %s",
+                                        resp.status_code, "Authorization" in _headers, resp.text[:200])
                 resp.raise_for_status()
         except Exception as exc:  # noqa: BLE001 — fail-open, coverage matrix shows false
             logger.warning(
                 "[GB-22] guardrail startup registration failed (screened=false): %s", exc
             )
     yield
+    if _identity_retry is not None and not _identity_retry.done():
+        _identity_retry.cancel()
 
 app = FastAPI(
     title="AI 模型生命週期管理平台",
     description="一個用於管理 AI 模型從訓練到部署的綜合性 MLOps 平台，提供完整的模型、數據集、推理和資源管理功能。",
-    version="3.0.0",
+    version="0.5.1",
     docs_url="/docs",
     redoc_url="/redoc",
     openapi_url="/openapi.json", 
@@ -64,6 +86,7 @@ Instrumentator(
     should_instrument_requests_inprogress=True,
     inprogress_labels=True,
 ).instrument(app).expose(app)
+init_tracing(app, "ai-lifecycle-api", requests_too=True)  # requests: the Ollama and guardrail-hook calls
 
 # 引入所有 API 路由
 app.include_router(models_api.router)
@@ -80,7 +103,7 @@ def read_root():
         return {
             "message": "歡迎使用 AI 模型生命週期管理 API v3.0",
             "platform": "AI Model Lifecycle Management Platform",
-            "version": "3.0.0",
+            "version": "0.5.1",
             "status": "running",
             "gpu_available": gpu_manager.is_gpu_available(),
             "gpu_count": gpu_manager.get_device_count(),
@@ -102,7 +125,7 @@ def read_root():
             "message": "AI 模型生命週期管理 API",
             "status": "running_with_warnings",
             "error": str(e),
-            "version": "3.0.0"
+            "version": "0.5.1"
         }
 
 @app.get("/health", tags=["系統狀態 (System Status)"])

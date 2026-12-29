@@ -20,6 +20,8 @@ from core.config import settings
 from memvid_sdk.embeddings import EmbeddingProvider
 from sentence_transformers import SentenceTransformer
 
+from services.hf_models import load_cached_first
+
 # Per-path locks. Search runs in forked worker processes (see get_search_pool),
 # so a threading.Lock alone can't serialise across them — flock on a sidecar
 # .lock file is kernel-held and works across processes.
@@ -90,7 +92,7 @@ class LocalEmbeddings(EmbeddingProvider):
 
     def __init__(self, model_name: str) -> None:
         self._model_name = model_name
-        self._model = SentenceTransformer(model_name)
+        self._model = load_cached_first(SentenceTransformer, model_name)
 
     @property
     def dimension(self) -> int:

@@ -71,6 +71,12 @@ def fact_domain(row: dict, tz: str) -> IntervalDomain | None:
     return IntervalDomain(EndpointRange(*start), EndpointRange(*end), extent, row.get("confirmed_active_at"))
 
 
+def invalid_reason(domain: IntervalDomain | None) -> str:
+    """Why a fact has no Allen relation to anything (§5.4: reported, never certain): its dates can't be
+    read, or its endpoint ranges contradict each other."""
+    return "unreadable_dates" if domain is None else "contradictory_dates"
+
+
 def classify(domain: IntervalDomain, w0: int | None, w1: int | None) -> frozenset[str]:
     """Every Allen relation the fact can have to the window [w0, w1].
 

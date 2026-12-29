@@ -7,6 +7,8 @@
 x-worker-common: &worker-common
   image: raptor/media-worker:${RAPTOR_VERSION}
   environment: &worker-env
+    TRACING_ENABLED: ${TRACING_ENABLED:-true}
+    OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
     KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka-broker1:9092,kafka-broker2:9092,kafka-broker3:9092}
     REDIS_HOST: ${REDIS_HOST:-raptor-redis-standalone}
     REDIS_PORT: ${REDIS_PORT:-6379}
@@ -14,9 +16,11 @@ x-worker-common: &worker-common
     INFERENCE_URL: ${INFERENCE_URL:-http://raptor-ai-lifecycle-api:8010}
     INFERENCE_MODEL: ${AUDIO_INFERENCE_MODEL:-gemma4:12b}
     INFERENCE_THINK: ${AUDIO_INFERENCE_THINK:-false}
+    INFERENCE_NUM_CTX: ${AUDIO_INFERENCE_NUM_CTX:-262144}
     HYBRID_SEARCH_INGEST_URL: ${HYBRID_SEARCH_INGEST_URL:-http://raptor-hybridsearch-api:8000/api/v1/ingest/file}
     HF_TOKEN: ${HF_TOKEN}
     HF_HOME: /hf_cache
+    TORCH_HOME: /hf_cache/torch
     TZ: ${TIMEZONE:-Asia/Taipei}
   volumes:
     - ${HF_CACHE_PATH:-~/.cache/huggingface}:/hf_cache
@@ -176,6 +180,7 @@ services:
       WORKER_TYPE: audio_recognizer
       CUDA_VISIBLE_DEVICES: "0"
       WHISPER_MODEL: ${WHISPER_MODEL:-large-v3}
+      WHISPER_HF_BATCH_SIZE: ${WHISPER_HF_BATCH_SIZE:-8}
       DIARIZATION_SYNC_URL: http://raptor-audio-diarization:8029
       CLASSIFIER_SYNC_URL: http://raptor-audio-classifier:8039
       CROSS_SERVICE_TIMEOUT: ${CROSS_SERVICE_TIMEOUT:-600}

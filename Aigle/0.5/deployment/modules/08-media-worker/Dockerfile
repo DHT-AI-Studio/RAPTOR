@@ -130,6 +130,22 @@ RUN if [ -f /tmp/arm64-wheels/.selected ]; then \
       pip install --no-cache-dir --force-reinstall --no-deps "$(cat /tmp/arm64-wheels/.selected)"; \
     fi
 
+# arm64 GPU wheel dlopens unversioned libcudnn.so etc., which the image ships only versioned; link the system
+# copies on LD_LIBRARY_PATH (below). cuDNN loads its sub-libraries from its own directory, so they match.
+RUN set -eu; \
+    if [ "$TARGETARCH" = "arm64" ] && [ -f /tmp/arm64-wheels/.selected ]; then \
+      mkdir -p /opt/paddle-cuda-libs; \
+      for n in cudnn cublas cublasLt cusolver cusparse cufft curand; do \
+        f=""; \
+        for d in /usr/lib/aarch64-linux-gnu /usr/local/cuda/lib64; do \
+          f="$(ls "$d"/lib$n.so.[0-9]* 2>/dev/null | head -n1)"; [ -n "$f" ] && break; \
+        done; \
+        [ -n "$f" ] || { echo "ERROR: no lib$n.so.* for the arm64 Paddle GPU wheel" >&2; exit 1; }; \
+        ln -sf "$f" "/opt/paddle-cuda-libs/lib$n.so"; \
+        echo "lib$n.so -> $f"; \
+      done; \
+    fi
+
 # EasyOCR (baked in at build time to avoid runtime downloads). Explicitly
 # installed here rather than assumed to come transitively from paddleocr[all]'s
 # extras -- it turns out that resolution is order-sensitive (confirmed on a
@@ -267,7 +283,8 @@ ENV LD_LIBRARY_PATH="/venv/lib/python3.12/site-packages/nvidia/cudnn/lib:\
 /venv/lib/python3.12/site-packages/nvidia/cuda_runtime/lib:\
 /venv/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib:\
 /venv/lib/python3.12/site-packages/nvidia/cufft/lib:\
-/venv/lib/python3.12/site-packages/nvidia/curand/lib:${LD_LIBRARY_PATH}"
+/venv/lib/python3.12/site-packages/nvidia/curand/lib:\
+/opt/paddle-cuda-libs:${LD_LIBRARY_PATH}"
 
 # Copy all service code (build context = deployment/modules/)
 COPY 09-audio-processing/worker/services/ /app/services/
@@ -279,7 +296,8 @@ COPY 08-media-worker/main.py /app/main.py
 # category to Module 23's review store. On /app (PYTHONPATH below), not under
 # /app/services/<service>/ -- importable regardless of which service_dir main.py prepends.
 COPY common/moderation_flag_reporter.py /app/moderation_flag_reporter.py
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
 
-ENV PYTHONPATH=/app
+ENV PYTHONPATH=/app:/opt/raptor-common
 
 CMD ["python3", "main.py"]

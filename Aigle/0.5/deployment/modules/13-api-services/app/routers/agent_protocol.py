@@ -5,12 +5,15 @@ import logging
 from typing import Any, Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, ValidationError
 
 from app.api.dependencies import get_current_user
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings, public_base_url
+from app.core.openapi_bodies import json_request_body
+from app.core.problem import upstream_problem, upstream_unreachable
 from app.middlewares.guardrail import (
     _KNOWN_PATHS,
     _field,
@@ -28,6 +31,21 @@ _KNOWN_PATHS.add("/a2a/query")
 # Two routers: root-level for /.well-known, versioned for everything else
 well_known_router = APIRouter()
 router            = APIRouter()
+
+# BF05-8: registering, deleting and heartbeating a peer agent card needs this realm role (UMA on
+# /a2a/* admits every user). Module 21 also records the caller's sub, sent as X-User-ID below, and
+# lets only that sub change the card again.
+A2A_ADMIN_ROLE = "a2a-admin"
+
+
+async def require_a2a_admin(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """get_current_user is cached per request, so the router-level one in app/main.py is reused."""
+    roles = (current_user.get("realm_access") or {}).get("roles", [])
+    if A2A_ADMIN_ROLE not in roles:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Requires the {A2A_ADMIN_ROLE} role")
+    if not current_user.get("sub"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Token has no subject")
+    return current_user
 
 
 # ── Request models (mirrors Module 21, used by Swagger UI) ───────────────────
@@ -97,11 +115,15 @@ class A2AMessageRequest(BaseModel):
 
 # ── Internal proxy helper ─────────────────────────────────────────────────────
 
-async def _proxy(request: Request, upstream_path: str, timeout: float = 60.0) -> Response:
-    """Forward the request to Module 21 at the given upstream path."""
+async def _proxy(request: Request, upstream_path: str, timeout: float = 60.0,
+                 user_sub: str | None = None) -> Response:
+    """Forward the request to Module 21 at the given upstream path. user_sub, when given, is sent
+    as X-User-ID (the client's own X-User-ID is already stripped at ingress)."""
     base = _settings.agent_protocol_url.rstrip("/")
     url  = f"{base}{upstream_path}"
-    headers = {k: v for k, v in request.headers.items() if k.lower() != "host"}
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "x-user-id")}
+    if user_sub:
+        headers["X-User-ID"] = user_sub
     body    = await request.body()
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -113,10 +135,14 @@ async def _proxy(request: Request, upstream_path: str, timeout: float = 60.0) ->
                 content=body,
             )
     except httpx.RequestError as exc:
-        _logger.error("A2A proxy error → %s: %s", url, exc)
-        raise HTTPException(status_code=502, detail=str(exc))
+        return upstream_unreachable(request, exc)
 
-    drop = {"content-length", "transfer-encoding", "connection", "keep-alive", "date", "server"}
+    if resp.status_code >= 400:                     # body logged against the request ID, not returned
+        return upstream_problem(request, resp.status_code, resp.content, url=url, headers=resp.headers)
+    # content-encoding too: httpx has already decoded the body, so the upstream
+    # Content-Encoding no longer matches it.
+    drop = {"content-encoding", "content-length", "transfer-encoding", "connection",
+            "keep-alive", "date", "server"}
     return Response(
         content=resp.content,
         status_code=resp.status_code,
@@ -126,19 +152,21 @@ async def _proxy(request: Request, upstream_path: str, timeout: float = 60.0) ->
 
 # ── /.well-known — root-level, A2A spec requires these paths ─────────────────
 
+# BF05-12: both cards advertise GATEWAY_PUBLIC_URL (request base URL when unset), never an internal
+# Docker hostname.
 @well_known_router.get("/.well-known/agent-card", include_in_schema=False)
-async def agent_card_legacy():
-    return _card_svc.build()
+async def agent_card_legacy(request: Request, settings: Settings = Depends(get_settings)):
+    return _card_svc.build(public_base_url(str(request.base_url), settings))
 
 
 @well_known_router.get("/.well-known/agent.json", include_in_schema=False)
-async def agent_card_json():
-    s = _settings
+async def agent_card_json(request: Request, settings: Settings = Depends(get_settings)):
+    s = settings
     return {
         "name":               s.agent_name,
         "description":        "Multimodal RAG + Knowledge Graph platform gateway",
-        "version":            "0.5.0",
-        "url":                s.agent_endpoint,
+        "version":            "0.5.1",
+        "url":                public_base_url(str(request.base_url), s),
         "defaultInputModes":  ["text"],
         "defaultOutputModes": ["text"],
         "capabilities":       {},
@@ -155,8 +183,8 @@ async def agent_card_json():
 
 # ── Versioned A2A proxy endpoints ─────────────────────────────────────────────
 # All routes below are included with prefix /api/{v}/a2a (canonical: /api/0.5/a2a/*).
-# Also reachable at /api/0.3/a2a/* via LegacyApiAliasMiddleware, which rewrites
-# to the canonical path and marks the response Deprecated.
+# Also reachable at /api/0.3/a2a/* and /api/0.4/a2a/* via LegacyApiAliasMiddleware,
+# which rewrites to the canonical path and marks the response Deprecated.
 
 @router.post("/jsonrpc", summary="JSON-RPC 2.0 A2A endpoint", tags=["A2A Protocol"], include_in_schema=False)
 async def a2a_jsonrpc(body: JSONRPCRequest, request: Request) -> Response:
@@ -169,18 +197,24 @@ async def list_agents(request: Request) -> Response:
 
 
 @router.post("/agents/register", summary="Register an external peer agent", status_code=201, tags=["A2A Protocol"], include_in_schema=False)
-async def register_peer(body: PeerAgentCard, request: Request) -> Response:
-    return await _proxy(request, "/a2a/agents/register")
+async def register_peer(
+    body: PeerAgentCard, request: Request, current_user: dict[str, Any] = Depends(require_a2a_admin),
+) -> Response:
+    return await _proxy(request, "/a2a/agents/register", user_sub=current_user["sub"])
 
 
 @router.delete("/agents/{agent_id}", summary="Deregister a peer agent", tags=["A2A Protocol"], include_in_schema=False)
-async def deregister_peer(agent_id: str, request: Request) -> Response:
-    return await _proxy(request, f"/a2a/agents/{agent_id}")
+async def deregister_peer(
+    agent_id: str, request: Request, current_user: dict[str, Any] = Depends(require_a2a_admin),
+) -> Response:
+    return await _proxy(request, f"/a2a/agents/{agent_id}", user_sub=current_user["sub"])
 
 
 @router.post("/agents/{agent_id}/heartbeat", summary="Renew peer agent TTL", tags=["A2A Protocol"], include_in_schema=False)
-async def peer_heartbeat(agent_id: str, request: Request) -> Response:
-    return await _proxy(request, f"/a2a/agents/{agent_id}/heartbeat")
+async def peer_heartbeat(
+    agent_id: str, request: Request, current_user: dict[str, Any] = Depends(require_a2a_admin),
+) -> Response:
+    return await _proxy(request, f"/a2a/agents/{agent_id}/heartbeat", user_sub=current_user["sub"])
 
 
 @router.get("/agents/cards", summary="Fetch AgentCard from every sub-agent", tags=["A2A Protocol"], include_in_schema=False)
@@ -213,11 +247,12 @@ async def a2a_query_guardrail_dependency(
     try:
         QueryRequest.model_validate(body)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])} for e in exc.errors()]) from exc
     return await _run_input_guardrail(request, body, "/a2a/query", _field("question"), _set_field("question"))
 
 
-@router.post("/query", summary="RAG query — direct / agent / tool mode", tags=["A2A Protocol"])
+@router.post("/query", summary="RAG query — direct / agent / tool mode", tags=["A2A Protocol"],
+             openapi_extra=json_request_body(QueryRequest))
 async def rag_query(
     request: Request,
     body: dict[str, Any] = Depends(a2a_query_guardrail_dependency),
@@ -238,9 +273,13 @@ async def rag_query(
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.request("POST", url, headers=headers, json=body)
     except httpx.RequestError as exc:
-        _logger.error("A2A proxy error → %s: %s", url, exc)
-        raise HTTPException(status_code=502, detail=str(exc))
-    drop = {"content-length", "transfer-encoding", "connection", "keep-alive", "date", "server"}
+        return upstream_unreachable(request, exc)
+    if resp.status_code >= 400:                     # body logged against the request ID, not returned
+        return upstream_problem(request, resp.status_code, resp.content, url=url, headers=resp.headers)
+    # content-encoding too: httpx has already decoded the body, so the upstream
+    # Content-Encoding no longer matches it.
+    drop = {"content-encoding", "content-length", "transfer-encoding", "connection",
+            "keep-alive", "date", "server"}
     return Response(
         content=resp.content,
         status_code=resp.status_code,

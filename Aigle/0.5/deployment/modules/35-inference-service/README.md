@@ -22,7 +22,7 @@ curl -X POST localhost:8012/api/0.5/inference/text/translate \
 本服務屬內部服務，對外經 Module 13 的 `/api/0.5/inference` JWT／UMA 代理。
 上述呼叫需要已啟動的 Gateway、有效的 ACCESS_TOKEN 與文字模型預設；35 不開 host port。
 
-預設主機埠為 **8036 → 容器 8035**，避免與 Module 34（PR #172）的主機埠 8035 衝突。
+預設主機埠為 **8036 → 容器 8035**，避免與 Module 34 的主機埠 8035 衝突。
 既有部署若指定 `PORT_INFERENCE_SERVICE=8035`，請選擇未占用的主機埠並同步更新 client／reverse-proxy upstream；
 容器間仍使用 `raptor-inference-service:8035`。
 
@@ -184,7 +184,7 @@ python -m pytest tests/unit -v
 422／400／413／503／504 映射、complete 參數原樣轉送與上限、摘要格式與分段、改寫結構回報、分派器。
 
 **舊分支整合紀錄（2026-09-29，本期未重跑）**：35 本機執行，接 07 測試環境（`aiml-test`，07 修正分支，MLflow 3.16.1）、
-Ollama 192.168.157.135 與臨時 Redis：
+Ollama（<ollama-host>）與臨時 Redis：
 
 - `GET /models` 列出 MLflow 6 個（production/staging 選版正確）＋ Ollama 28 個，daemon 已載入的模型顯示 `loaded`；
   07 位址錯誤時 `sources.mlflow=unavailable`、只列 Ollama、HTTP 200。

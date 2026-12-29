@@ -7,12 +7,14 @@ from enum import Enum
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Body, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from app.api.dependencies import get_current_user
 from app.core.config import get_settings
+from app.core.openapi_bodies import multipart_request_body
+from app.core.problem import proxy_json_response
+from app.services.ccpa_limit_check import require_no_sensitive_limit
 
 router = APIRouter(tags=["Benchmark Proxy"])
 
@@ -148,44 +150,36 @@ async def forward_request(request: Request, path: str, base: str | None = None,
     settings = get_settings()
     url = f"{base or settings.benchmark_service_url}{path}"
 
-    try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            headers = {
-                key: value for key, value in request.headers.items()
-                if key.lower() not in ("host", "x-user-id")
-            }
-            if user_id is not None:
-                headers["X-User-ID"] = user_id
-            if json_override is not None:
-                # The replacement body has a different length/type than the
-                # original request -- drop the stale Content-Length/Type so
-                # httpx computes fresh ones for the JSON it's actually sending.
-                headers = {k: v for k, v in headers.items()
-                          if k.lower() not in ("content-length", "content-type")}
-                response = await client.request(
-                    method=request.method, url=url, headers=headers,
-                    params=request.query_params, json=json_override,
-                )
-            else:
-                body = await request.body()
-                response = await client.request(
-                    method=request.method,
-                    url=url,
-                    headers=headers,
-                    params=request.query_params,
-                    content=body
-                )
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        headers = {
+            key: value for key, value in request.headers.items()
+            if key.lower() not in ("host", "x-user-id")
+        }
+        if user_id is not None:
+            headers["X-User-ID"] = user_id
+        if json_override is not None:
+            # The replacement body has a different length/type than the
+            # original request -- drop the stale Content-Length/Type so
+            # httpx computes fresh ones for the JSON it's actually sending.
+            headers = {k: v for k, v in headers.items()
+                      if k.lower() not in ("content-length", "content-type")}
+            response = await client.request(
+                method=request.method, url=url, headers=headers,
+                params=request.query_params, json=json_override,
+            )
+        else:
+            body = await request.body()
+            response = await client.request(
+                method=request.method,
+                url=url,
+                headers=headers,
+                params=request.query_params,
+                content=body
+            )
 
-        return JSONResponse(
-            status_code=response.status_code,
-            content=response.json() if response.content else None
-        )
-
-    except httpx.RequestError as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Failed to connect to benchmark service: {e!s}"
-        )
+    # Failures: a service error becomes a problem document (body logged, not returned); an
+    # unreachable or timed-out service propagates to the gateway's 503/504 handler.
+    return proxy_json_response(request, response)
 
 
 # --- Proxy Endpoints: Schemas (module 22 app/routers/schemas.py) ---
@@ -193,7 +187,8 @@ async def forward_request(request: Request, path: str, base: str | None = None,
 @router.post(
     "/schemas",
     summary="Upload a marking schema (JSON body)",
-    description="Upload a user-defined marking schema (test cases + scoring rubric)."
+    description="Upload a user-defined marking schema (test cases + scoring rubric).",
+    dependencies=[Depends(require_no_sensitive_limit)]
 )
 async def upload_schema_proxy(
     payload: BenchmarkSchema = Body(...),
@@ -209,7 +204,11 @@ async def upload_schema_proxy(
     "/schemas/upload",
     summary="Upload a marking schema from a YAML or JSON file",
     description="Multipart file upload — the raw request body/headers are forwarded as-is, "
-                "so FastAPI's own multipart parsing is intentionally not used here."
+                "so FastAPI's own multipart parsing is intentionally not used here.",
+    openapi_extra=multipart_request_body(["file"], {
+        "file": {"type": "string", "format": "binary", "description": "A .yaml / .yml / .json schema file"},
+    }),
+    dependencies=[Depends(require_no_sensitive_limit)],
 )
 async def upload_schema_file_proxy(
     request: Request,
@@ -250,7 +249,8 @@ async def delete_schema_proxy(schema_id: str, request: Request):
 
 @router.post(
     "/runs",
-    summary="Start a benchmark run (async)"
+    summary="Start a benchmark run (async)",
+    dependencies=[Depends(require_no_sensitive_limit)]
 )
 async def submit_run_proxy(
     payload: RunSubmitRequest = Body(...),
@@ -321,7 +321,8 @@ async def compare_runs_proxy(
 
 @router.post(
     "/optimize",
-    summary="Create an auto-tuning experiment from a goal + plan"
+    summary="Create an auto-tuning experiment from a goal + plan",
+    dependencies=[Depends(require_no_sensitive_limit)]
 )
 async def create_optimize_proxy(
     payload: OptimizeRequest = Body(...),
@@ -361,7 +362,8 @@ async def get_optimize_plan_proxy(experiment_id: str, request: Request):
 
 @router.post(
     "/optimize/{experiment_id}/confirm",
-    summary="Confirm the plan and start the optimization loop"
+    summary="Confirm the plan and start the optimization loop",
+    dependencies=[Depends(require_no_sensitive_limit)]
 )
 async def confirm_optimize_proxy(experiment_id: str, request: Request):
     return await forward_request(request, f"/optimize/{experiment_id}/confirm")

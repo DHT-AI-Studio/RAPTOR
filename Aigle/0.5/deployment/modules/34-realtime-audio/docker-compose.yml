@@ -25,7 +25,8 @@
 services:
   realtime_audio:
     build:
-      context: .
+      context: ..
+      dockerfile: 34-realtime-audio/Dockerfile
       args:
         BASE_IMAGE: ${RT_BASE_IMAGE:-raptor/media-worker:${RAPTOR_VERSION}}
     image: raptor/realtime-audio:${RAPTOR_VERSION}
@@ -37,9 +38,12 @@ services:
       REDIS_PASSWORD:        ${REDIS_PASSWORD:-}
       REDIS_DB:              0
       KEYCLOAK_URL:          ${KEYCLOAK_URL:-http://raptor-keycloak:8080}
+      KEYCLOAK_PUBLIC_URL:   ${KEYCLOAK_PUBLIC_URL:-}  # issuer host of the JWTs; unset falls back to KEYCLOAK_URL
       RT_JWT_PUBLIC_KEY:     ${RT_JWT_PUBLIC_KEY:-}
       RT_JWT_AUDIENCE:       ${RT_JWT_AUDIENCE:-}
       RT_GRPC_ENABLED:       ${RT_GRPC_ENABLED:-true}
+      TRACING_ENABLED:       ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT:  ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       RT_GRPC_PORT:          8044
       RT_TICKET_TTL_S:       ${RT_TICKET_TTL_S:-30}
       RT_SESSION_TTL_S:      ${RT_SESSION_TTL_S:-1800}
@@ -160,6 +164,8 @@ services:
     container_name: raptor-realtime-audio-recording-${RAPTOR_VERSION}
     command: ["python", "-m", "app.recording_consumer"]
     environment:
+      TRACING_ENABLED:       ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT:  ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       RT_RECORDING_ENABLED:  ${RT_RECORDING_ENABLED:-false}
       REDIS_HOST:            ${REDIS_HOST:-raptor-redis-standalone}
       REDIS_PORT:            ${REDIS_PORT:-6379}

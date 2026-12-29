@@ -10,10 +10,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
+COPY 29-doc-processing-agent/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app/ ./app/
+COPY 29-doc-processing-agent/app/ ./app/
+# Shared tracing helper; outside the app dir so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
 
 ENV DA_HOST=0.0.0.0 \
     DA_PORT=8290 \

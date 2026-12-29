@@ -1,8 +1,8 @@
 services:
   query-orchestrator:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 18-query-orchestrator/Dockerfile
     image: raptor/query-orchestrator:${RAPTOR_VERSION}
     container_name: raptor-query-orchestrator-${RAPTOR_VERSION}
     hostname: raptor-query-orchestrator
@@ -12,14 +12,15 @@ services:
       - path: ../.env
         required: false
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       HF_HOME: /hf_cache
       TRANSFORMERS_OFFLINE: "1"
       HF_DATASETS_OFFLINE: "1"
       CUDA_VISIBLE_DEVICES: "0"
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     volumes:
       - ${HF_CACHE_PATH:-~/.cache/huggingface}:/hf_cache
-      - ./app:/app/app
     ports:
       - "${PORT_QUERY_ORCHESTRATOR:-8843}:8000"
     networks:

@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 # Kafka 配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_TOPIC_SUMMARY_REQUEST = "audio-summary-requests"
 KAFKA_TOPIC_SUMMARY_RESULT = "audio-summary-results"
 KAFKA_TOPIC_DLQ = "audio-summary-dlq"
@@ -40,7 +39,6 @@ Path(TEMP_FILE_DIR).mkdir(parents=True, exist_ok=True)
 Path(SUMMARY_RESULTS_DIR).mkdir(parents=True, exist_ok=True)
 
 # Ollama 配置
-#OLLAMA_URL = "http://192.168.57.156:8010"
 #OLLAMA_MODEL = "gemma4:12b"
 
 # AudioSummary 配置

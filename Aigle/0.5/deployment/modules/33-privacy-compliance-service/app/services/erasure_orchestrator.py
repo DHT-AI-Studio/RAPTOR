@@ -33,10 +33,12 @@ from redis.asyncio import Redis
 
 from app.core.config import settings
 from app.models.job import (
+    ErasureEvidence,
     ErasureJob,
     JobStatus,
     JobType,
     StoreStatus,
+    UnresolvableItem,
     initial_store_statuses,
 )
 from app.models.legal_hold import LegalHold
@@ -58,7 +60,29 @@ _RETAINED: tuple[tuple[str, str], ...] = (
     ("gdpr_restriction_log", "Legal record of restrictions of processing (GDPR Art. 18)"),
     ("gdpr_objection_log", "Legal record of objections to processing (GDPR Art. 21)"),
     ("gdpr_legal_holds", "Legal record of legal holds (GDPR Art. 17(3))"),
+    ("gdpr_authorized_agent_requests",
+     "Legal record of CCPA authorized-agent requests and their signed authorizations (CCPA regs § 7063)"),
+    ("ccpa_request_log", "Legal record of CCPA requests and their 45-day deadlines (CCPA § 1798.130, § 1798.185)"),
     ("audit_events", "Proof of erasure (CF-4 audit event); user ids stored only as SHA-256 hashes"),
+)
+
+# PRIV-X5: run at start-up (app/main.py), the same statement as 03-database's
+# 013_gdpr_erasure_evidence.sql, so an existing deployment needs no manual step.
+ERASURE_EVIDENCE_DDL = "ALTER TABLE gdpr_erasure_jobs ADD COLUMN IF NOT EXISTS evidence JSONB"
+
+# PRIV-X5: copies of the user's data that no erasure reaches, each with the
+# reason, recorded in every COMPLETED job's evidence. Remove an entry once
+# its store is pruned.
+_UNRESOLVABLE: tuple[tuple[str, str], ...] = (
+    ("lakefs_commit_history",
+     ("Module 04 deletes every version of the user's files, but older LakeFS commits still record each "
+     "file's path, size and MD5 checksum, and the LakeFS branch named after the user_id is not deleted")),
+    ("seaweedfs_filer_backup",
+     ("Module 04's seaweedfs-backup (filer.backup without -doDeleteFiles) keeps every file ever written, "
+     "including the user's, in the seaweedfs_backup volume")),
+    ("arcadedb_backups_volume",
+     ("Module 24's BACKUP DATABASE zips accumulate in the arcadedb_backups volume and are never pruned, "
+     "so they are also in every later ArcadeDB backup archive")),
 )
 
 
@@ -87,9 +111,11 @@ class ErasureOrchestrator:
             )
         return _row_to_job(row) if row else None
 
-    async def create_job(self, user_id: str, requested_by: str, status: JobStatus = JobStatus.PENDING) -> ErasureJob:
+    async def create_job(self, user_id: str, requested_by: str, status: JobStatus = JobStatus.PENDING,
+                         agent_id: str | None = None) -> ErasureJob:
         """PRIV-X4: status DEFERRED records a request made under a legal
-        hold -- no completion estimate until the hold ends."""
+        hold -- no completion estimate until the hold ends. PRIV-X2: agent_id
+        is the authorized agent the request came through."""
         job_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
         eta = now + timedelta(days=30) if status == JobStatus.PENDING else None
@@ -98,16 +124,17 @@ class ErasureOrchestrator:
             await conn.execute(
                 """
                 INSERT INTO gdpr_erasure_jobs
-                    (job_id, user_id, requested_at, requested_by, status, store_statuses, completed_at, notes)
-                VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL)
+                    (job_id, user_id, requested_at, requested_by, status, store_statuses, completed_at, notes,
+                     agent_id)
+                VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7)
                 """,
                 job_id, user_id, now, requested_by, status.value,
-                json.dumps({k: v.value for k, v in store_statuses.items()}),
+                json.dumps({k: v.value for k, v in store_statuses.items()}), agent_id,
             )
         return ErasureJob(
             job_id=job_id, user_id=user_id, requested_at=now, requested_by=requested_by,
             status=status, store_statuses=store_statuses,
-            estimated_completion_at=eta,
+            estimated_completion_at=eta, agent_id=agent_id,
         )
 
     async def retained_records(self) -> list[str]:
@@ -131,6 +158,8 @@ class ErasureOrchestrator:
         def entry(data: str, basis: str) -> str:
             if data == "audit_events":
                 return f"{data}_{_period(settings.audit_retention_days)}: {basis}"
+            if data == "gdpr_authorized_agent_requests":
+                return f"{data}_{_period(settings.agent_record_retention_days)}: {basis}"
             policy = policies.get(data)
             if policy is None:
                 return f"{data}_indefinite: {basis}"
@@ -154,6 +183,7 @@ class ErasureOrchestrator:
         self, job_id: str, *, status: JobStatus | None = None,
         store_statuses: dict[str, StoreStatus] | None = None,
         completed_at: datetime | None = None, notes: str | None = None,
+        evidence: ErasureEvidence | None = None,
     ) -> None:
         sets, args = [], []
         if status is not None:
@@ -168,6 +198,9 @@ class ErasureOrchestrator:
         if notes is not None:
             args.append(notes)
             sets.append(f"notes = ${len(args)}")
+        if evidence is not None:
+            args.append(evidence.model_dump_json())
+            sets.append(f"evidence = ${len(args)}")
         if not sets:
             return
         args.append(job_id)
@@ -294,10 +327,16 @@ class ErasureOrchestrator:
             )
 
         if all(s in _DONE for s in store_statuses.values()):
+            unresolvable = [UnresolvableItem(item=item, reason=reason) for item, reason in _UNRESOLVABLE]
             try:
                 await self._hard_delete_keycloak_account(job.user_id)
             except Exception as exc:  # noqa: BLE001 -- hard-delete can fail for any reason; job is already marked completed, already logged
                 logger.error("job=%s: hard-delete of Keycloak account failed: %s", job_id, exc)
+                unresolvable.insert(0, UnresolvableItem(
+                    item="keycloak_account",
+                    reason=f"Hard delete failed ({type(exc).__name__}); the account stays disabled -- delete it "
+                           "in the Keycloak admin console",
+                ))
             try:
                 await self.audit.emit(event("erase"), fail_closed=True)
             except AuditWriteError as exc:
@@ -310,9 +349,14 @@ class ErasureOrchestrator:
                 if notify_dpo:
                     await self._notify_dpo(job.user_id, job_id, ["audit_event"])
                 return
+            completed_at = datetime.now(timezone.utc)
             await self._update_job(
                 job_id, status=JobStatus.COMPLETED,
-                completed_at=datetime.now(timezone.utc), notes=_completion_notes(store_statuses),
+                completed_at=completed_at, notes=_completion_notes(store_statuses),
+                evidence=ErasureEvidence(
+                    backup_expiry_date=(completed_at + timedelta(days=settings.backup_retention_days)).date(),
+                    unresolvable_items=unresolvable,
+                ),
             )
         else:
             failed = [k for k, v in store_statuses.items() if v not in _DONE]
@@ -553,4 +597,15 @@ def _row_to_job(row: Any) -> ErasureJob:
         store_statuses={k: StoreStatus(v) for k, v in store_statuses_raw.items()},
         completed_at=row["completed_at"],
         notes=row["notes"],
+        confirmation_expires_at=row.get("confirmation_expires_at"),
+        confirmed_at=row.get("confirmed_at"),
+        agent_id=row.get("agent_id"),
+        evidence=_evidence(row),
     )
+
+
+def _evidence(row: Any) -> ErasureEvidence | None:
+    raw = row.get("evidence")
+    if raw is None:
+        return None
+    return ErasureEvidence.model_validate_json(raw) if isinstance(raw, str) else ErasureEvidence.model_validate(raw)

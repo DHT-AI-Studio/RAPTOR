@@ -7,12 +7,14 @@ import logging
 import uuid
 from pathlib import Path
 
+import raptor_tracing
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Document Sync API", version="0.1")
+app = FastAPI(title="Document Sync API", version="0.5.1")
+raptor_tracing.instrument_fastapi(app)
 
 
 def _read_json_file(path: str):
@@ -93,7 +95,7 @@ async def analyze_document(
             analysis_result_path,
         )
 
-        summary_text = str(summary_result)
+        summary_text, _guardrail_flag = summary_result  # sync mode has no asset/version context to report the flag against
 
         return JSONResponse({
             "filename": file.filename,

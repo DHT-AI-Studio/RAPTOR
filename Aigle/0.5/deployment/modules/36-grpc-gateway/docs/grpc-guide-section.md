@@ -181,7 +181,8 @@ print(len(segment) > 0)
 | `StreamVideoSegment` | server stream | real for the `asset` source; `video_id` source is `UNIMPLEMENTED` |
 | `JobSession` | bidirectional | subscribe direction is real; `cancel` and `control` only record intent |
 | `AnalyzeStream` | bidirectional | **off by default**: every call ends `UNIMPLEMENTED` ("disabled on this gateway"). Nothing consumes what it would forward, so it never returns an `AnalysisEvent`. A client that keeps sending may see `INTERNAL` instead; treat both as "not available" |
-| `GetAsset`, `Chat`, `GetJobStatus`, `StreamVideo` | | `UNIMPLEMENTED`, not built |
+| `Chat` | unary request, server stream | real: conversational RAG via the chat service. The whole reply is one `ChatToken` with `is_final = true` and the `session_id` used (`default` when none was sent); there is no token-by-token streaming. Search results the chat service finds are not returned. The reply is screened before it is sent and withheld (`UNAVAILABLE`) if it cannot be screened |
+| `GetAsset` | unary | real: `content_type`, `size_bytes` and a time-limited `download_url`; the file is not transferred. `version_id` is required. `content_type` is empty when the full object key was sent |
 | `grpc.health.v1.Health` (`Check`, `Watch`), server reflection | | real, no credentials needed |
 
 **Identifying an asset.** Use the `asset_path` the platform reports (REST, search results, and the
@@ -280,11 +281,10 @@ needs no relay is for the browser's backend to poll `GetJob`.
   `GRPC_GATEWAY_UPLOAD_TIMEOUT` (300, the call to the asset service).
 - **Behind a proxy:** both nginx and Envoy need HTTP/2 to the gateway; see `proxy-test/` (the nginx example
   must disable `client_max_body_size`, or uploads over 1 MiB fail with HTTP 413).
-- **Metrics and dashboard:** `grpc_server_*` on :9825; a Grafana dashboard for them is `grafana/raptor-grpc-gateway.json`
-  (added separately).
-- **Known issues:** `KNOWN_ISSUES.md`.
+- **Metrics and dashboard:** `grpc_server_*` on :9825; a Grafana dashboard for them is `grafana/raptor-grpc-gateway.json`.
+- **Known limitations:** the gRPC entry under Known Limitations in the release CHANGELOG.
 
 ## 8. Not covered here
 
 The client wrapper in Content AI (`RaptorClient`), the WebSocket relay, and the AudioService on :8044 (a
-separate server and proto package, `raptor.audio.v1`, still to be merged from module 34).
+separate server in module 34, proto package `raptor.audio.v1`; see module 34's README).

@@ -26,6 +26,7 @@ from config import (
 )
 from dotenv import load_dotenv
 from message_utils import MessageBuilder
+from raptor_tracing import consume
 from redis_manager import RedisStateManager
 from result_merger import ResultMerger
 
@@ -66,7 +67,7 @@ class VideoAnalysisKafkaHandler:
             logger.info(f"{SERVICE_NAME} started, listening for messages...")
             async for message in consumer:
                 try:
-                    await self.handle_message(message, producer)
+                    await consume(message, self.handle_message(message, producer))
                 except Exception as e:  # noqa: BLE001 -- last-resort guard so one malformed message doesn't kill the consumer loop
                     logger.error(f"Error handling message: {e}")
         finally:
@@ -324,6 +325,7 @@ class VideoAnalysisKafkaHandler:
                     "result_file_path": state["ocr_frame_result"]["file_path"],
                     "total_scenes": state["ocr_frame_result"]["parameters"].get("total_scenes", 0),
                     "ocr_detected_count": state["ocr_frame_result"]["parameters"].get("ocr_detected_count", 0),
+                    "ocr_failed_count": state["ocr_frame_result"]["parameters"].get("ocr_failed_count", 0),
                 },
                 "frame_description": {
                     "status": state["frame_description_result"]["parameters"]["status"],

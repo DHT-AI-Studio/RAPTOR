@@ -6,13 +6,15 @@ import logging
 import uuid
 from pathlib import Path
 
+import raptor_tracing
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Audio Classifier Sync API", version="0.1")
+app = FastAPI(title="Audio Classifier Sync API", version="0.5.1")
+raptor_tracing.instrument_fastapi(app)
 
 
 def _read_json_file(path: str):

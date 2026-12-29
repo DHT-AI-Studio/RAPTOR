@@ -5,6 +5,7 @@ import json
 import logging
 
 import asyncpg
+from raptor_pg import ensure_database
 
 from app.db.schema import DDL
 
@@ -20,6 +21,7 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
 
 async def init_db(host: str, port: int, user: str, password: str, database: str) -> None:
     global _pool
+    await ensure_database(host=host, port=port, user=user, password=password, database=database)
     _pool = await asyncpg.create_pool(
         host=host, port=port, user=user, password=password, database=database,
         min_size=1, max_size=10, init=_init_connection,

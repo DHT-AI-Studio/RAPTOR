@@ -7,14 +7,17 @@ ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 
 # 複製依賴檔案
-COPY requirements.txt .
+COPY 06-authentication/requirements.txt .
 
 # 安裝依賴
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
 # 複製專案程式碼
-COPY ./app app
+COPY 06-authentication/app app
+# Shared tracing helper; outside the app dir so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
 
 # 暴露 port
 EXPOSE 8800

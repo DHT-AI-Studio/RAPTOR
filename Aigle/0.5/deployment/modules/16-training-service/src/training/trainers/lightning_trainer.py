@@ -37,7 +37,8 @@ class LightningTrainer(BaseTrainer):
     """
     PyTorch Lightning implementation of the BaseTrainer interface.
     """
-    def __init__(self, config: TrainerConfig, cancel_token: Any = None, mlflow_uri: str | None = None):
+    def __init__(self, config: TrainerConfig, cancel_token: Any = None, mlflow_uri: str | None = None,
+                branch_id: str | None = None):
         super().__init__(config)
         # Seed every RNG before any model/dataloader is built so two runs of the
         # same config are reproducible (otherwise weight-init/dropout noise makes
@@ -49,6 +50,9 @@ class LightningTrainer(BaseTrainer):
         self.tokenizer: Any | None = None
         self.cancel_token = cancel_token
         self.mlflow_uri = mlflow_uri
+        # Whose model this is -- not a TrainerConfig field (placement, not a
+        # hyperparameter). Used only to namespace the final save path below.
+        self.branch_id = branch_id
         self.checkpoint_path = Path(self.config.checkpoint_dir) / self.config.experiment_name / (self.config.run_name or "version_0")
         self._initialize_trainer()
         self._initialize_module()
@@ -262,7 +266,21 @@ class LightningTrainer(BaseTrainer):
                             last_path = getattr(cb, "last_model_path", None)
 
                 final_model_path_to_load = best_path if best_path else last_path
-                final_output_path = Path(f"{self.config.model_name_or_path}_{self.config.experiment_name}_{self.config.run_name}")
+                # tmp/training_outputs/{branch_id}/... -- on the same shared NFS export as
+                # Module 07's own models_tmp_root (tmp/models), but deliberately a sibling
+                # directory, not inside it: Module 07's model pool is meant to be shared
+                # platform-wide with no owner concept, and a freshly trained model is
+                # private to its branch until someone explicitly promotes it there (copy +
+                # register) -- mixing the two would mean either bolting branch checks onto
+                # a resource designed to have none, or silently making every trained model
+                # shared the moment it's saved. Branch-id namespaced so one branch's models
+                # are never visible by just listing the tree; no branch_id (internal/unscoped
+                # callers) falls back to a visible "_unowned" bucket rather than silently
+                # landing in the root.
+                final_output_path = (
+                    Path("tmp/training_outputs") / (self.branch_id or "_unowned") /
+                    f"{self.config.model_name_or_path}_{self.config.experiment_name}_{self.config.run_name}"
+                )
 
                 if final_model_path_to_load and Path(final_model_path_to_load).exists():
                     logger.info(f"Loading final model from {final_model_path_to_load}")

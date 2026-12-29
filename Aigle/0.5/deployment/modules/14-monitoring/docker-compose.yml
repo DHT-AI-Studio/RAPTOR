@@ -51,8 +51,8 @@ services:
       - ./config/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - ./config/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
     environment:
-      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:?GRAFANA_ADMIN_USER is required, see .env.example}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required, see .env.example}
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_SERVER_ROOT_URL=http://raptor-grafana:3000
       - TZ=${TIMEZONE:-Asia/Taipei}
@@ -69,9 +69,33 @@ services:
           memory: 1g
           cpus: '0.5'
 
+  # One-shot: seeds the Loki queries into Grafana's Explore query history and stars
+  # them (one-click callable from the Starred tab). Idempotent: skips queries already
+  # present; retries until grafana is ready.
+  query-bootstrap:
+    image: python:3.12-slim
+    container_name: raptor-query-bootstrap-${RAPTOR_VERSION}
+    hostname: raptor-query-bootstrap
+    depends_on:
+      - grafana
+    volumes:
+      - ./config/grafana/query-bootstrap/bootstrap.py:/app/bootstrap.py:ro
+      - ./config/grafana/query-bootstrap/loki-queries.json:/app/loki-queries.json:ro
+    environment:
+      - GRAFANA_URL=http://raptor-grafana:3000
+      - GRAFANA_ADMIN_USER=${GRAFANA_ADMIN_USER:?GRAFANA_ADMIN_USER is required, see .env.example}
+      - GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required, see .env.example}
+      - TZ=${TIMEZONE:-Asia/Taipei}
+    command: python3 -u /app/bootstrap.py
+    networks:
+      raptor:
+        aliases:
+          - raptor-query-bootstrap
+    restart: "no"
+
   # Alertmanager - Alert Routing
   alertmanager:
-    image: prom/alertmanager:v0.27.0
+    image: prom/alertmanager:v0.26.0
     container_name: raptor-alertmanager-${RAPTOR_VERSION}
     hostname: raptor-alertmanager
     command:
@@ -132,9 +156,12 @@ services:
 
   # cAdvisor - Container Metrics
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:latest
+    image: gcr.io/cadvisor/cadvisor:v0.55.1
     container_name: raptor-cadvisor-${RAPTOR_VERSION}
     hostname: raptor-cadvisor
+    # --disable_metrics REPLACES the built-in disable list -- defaults kept explicitly, disk added (fs/IO scans are the slow part; the dashboard uses neither)
+    command:
+      - '--disable_metrics=advtcp,cpu_topology,cpuset,hugetlb,memory_numa,process,referenced_memory,resctrl,sched,tcp,udp,disk'
     privileged: true
     ports:
       - "${PORT_CADVISOR:-8085}:8080"
@@ -142,7 +169,7 @@ services:
       - /:/rootfs:ro
       - /var/run:/var/run:ro
       - /sys:/sys:ro
-      - /var/lib/docker/:/var/lib/docker:ro
+      - ${DOCKER_ROOT_DIR:-/var/lib/docker}:${DOCKER_ROOT_DIR:-/var/lib/docker}:ro  # identity mount, see DOCKER_ROOT_DIR in .env.example
       - /dev/disk/:/dev/disk:ro
     environment:
       - TZ=${TIMEZONE:-Asia/Taipei}
@@ -154,12 +181,12 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256m
-          cpus: '0.25'
+          memory: 512m
+          cpus: '1.0'
 
   # Loki - Log Aggregation
   loki:
-    image: grafana/loki:2.9.0
+    image: grafana/loki:3.6.24
     container_name: raptor-loki-${RAPTOR_VERSION}
     hostname: raptor-loki
     ports:
@@ -167,6 +194,7 @@ services:
     volumes:
       - loki-data:/loki
       - ./config/loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - ./config/loki/rules:/loki/rules/fake:ro
     command: -config.file=/etc/loki/local-config.yaml
     environment:
       - TZ=${TIMEZONE:-Asia/Taipei}
@@ -178,21 +206,51 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512m
+          memory: 1g    # 512m: a 30-day query reached ~376 MB
+          cpus: '2'     # 0.5: wide queries were CPU-throttled most of the time
+
+  # Tempo - Trace storage (OTLP/HTTP receiver for modules with TRACING_ENABLED=true)
+  tempo:
+    image: grafana/tempo:2.6.1
+    container_name: raptor-tempo-${RAPTOR_VERSION}
+    hostname: raptor-tempo
+    ports:
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_TEMPO:-3200}:3200"
+    volumes:
+      - tempo-data:/var/tempo
+      - ./config/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+    command: ["-config.file=/etc/tempo/tempo.yaml", "-config.expand-env=true"]
+    environment:
+      - TZ=${TIMEZONE:-Asia/Taipei}
+      - TEMPO_RETENTION=${TEMPO_RETENTION:-720h}
+    networks:
+      raptor:
+        aliases:
+          - raptor-tempo
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2g  # room to open a long video's trace (up to the 20 MB max_bytes_per_trace)
           cpus: '0.5'
 
   # Promtail - Log Collection Agent
   promtail:
-    image: grafana/promtail:2.9.0
+    image: grafana/promtail:2.9.17
     container_name: raptor-promtail-${RAPTOR_VERSION}
     hostname: raptor-promtail
     volumes:
       - /var/log:/var/log:ro
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ${DOCKER_ROOT_DIR:-/var/lib/docker}/containers:${DOCKER_ROOT_DIR:-/var/lib/docker}/containers:ro  # identity mount
+      - /var/run/docker.sock:/var/run/docker.sock:ro  # for docker_sd_configs; :ro doesn't limit the API calls it can make
       - ./config/promtail/promtail-config.yaml:/etc/promtail/config.yml:ro
-    command: -config.file=/etc/promtail/config.yml
+      - promtail-positions:/data  # not /tmp -- survives a container recreate, no re-tail/duplicate on redeploy
+    ulimits:
+      nofile: 65536  # default (often 1024) runs out once docker_sd_configs opens a handle per container's log
+    command: -config.file=/etc/promtail/config.yml -config.expand-env=true  # expands ${DOCKER_NETWORK} below in promtail-config.yaml
     environment:
       - TZ=${TIMEZONE:-Asia/Taipei}
+      - DOCKER_NETWORK=${DOCKER_NETWORK:-raptor}
     depends_on:
       - loki
     networks:
@@ -211,7 +269,7 @@ services:
   # which looks identical to "nothing is wrong". Broker list is overridable
   # via KAFKA_BROKER_1/2/3 (defaults match 05-kafka-cluster's compose names).
   kafka-exporter:
-    image: danielqsj/kafka-exporter:latest
+    image: danielqsj/kafka-exporter:v1.12.0
     container_name: raptor-kafka-exporter-${RAPTOR_VERSION}
     hostname: raptor-kafka-exporter
     command:
@@ -236,7 +294,7 @@ services:
 
   # Redis Exporter - Redis Metrics
   redis-exporter:
-    image: oliver006/redis_exporter:latest
+    image: oliver006/redis_exporter:v1.99.0
     container_name: raptor-redis-exporter-${RAPTOR_VERSION}
     hostname: raptor-redis-exporter
     environment:
@@ -260,13 +318,13 @@ services:
   # prometheus-exporter plugin scraped directly at raptor-opensearch-node1:9200/_prometheus/metrics
   # in Module 17; kept as a second source for literal AC compliance)
   elasticsearch-exporter:
-    image: prometheuscommunity/elasticsearch-exporter:latest
+    image: prometheuscommunity/elasticsearch-exporter:v1.11.0
     container_name: raptor-elasticsearch-exporter-${RAPTOR_VERSION}
     hostname: raptor-elasticsearch-exporter
     environment:
       - ES_URI=https://raptor-opensearch-node1:9200
-      - ES_USERNAME=admin
-      - ES_PASSWORD=${OPENSEARCH_PASSWORD}
+      - ES_USERNAME=${OPENSEARCH_USER:?OPENSEARCH_USER is required, see 17-hybrid-search/.env.example}
+      - ES_PASSWORD=${OPENSEARCH_PASSWORD:?OPENSEARCH_PASSWORD is required, see 17-hybrid-search/.env.example}
       - ES_SSL_SKIP_VERIFY=true
       - ES_ALL=true
       - TZ=${TIMEZONE:-Asia/Taipei}
@@ -285,11 +343,13 @@ services:
 
   # NVIDIA DCGM Exporter - GPU Metrics (GPU hosts only, `docker compose --profile gpu up -d`)
   dcgm-exporter:
-    image: nvcr.io/nvidia/k8s/dcgm-exporter:latest
+    image: nvcr.io/nvidia/k8s/dcgm-exporter:4.10.0
     container_name: raptor-dcgm-exporter-${RAPTOR_VERSION}
     hostname: raptor-dcgm-exporter
     profiles: [gpu]
     runtime: nvidia
+    # privileged + 1g: v4.10's image sets NVIDIA_MIG_MONITOR_DEVICES=all (some hosts' nvidia hooks reject that unprivileged); 256m OOM-killed GPU-entity init on a 4-card host
+    privileged: true
     environment:
       - TZ=${TIMEZONE:-Asia/Taipei}
     ports:
@@ -306,7 +366,40 @@ services:
             - driver: nvidia
               capabilities: [gpu]
         limits:
-          memory: 256m
+          memory: 1g
+          cpus: '0.25'
+
+  # Per-container GPU memory (nvidia-smi compute-apps; DCGM-independent -- works on unified-memory platforms too); gpu profile, same switch as dcgm-exporter
+  gpu-exporter:
+    image: python:3.12-slim
+    container_name: raptor-gpu-exporter-${RAPTOR_VERSION}
+    hostname: raptor-gpu-exporter
+    profiles: [gpu]
+    runtime: nvidia
+    pid: host
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=utility
+      - NVIDIA_VISIBLE_DEVICES=all
+      # scope the per-container metrics to this deployment's compose project
+      - GPU_EXPORTER_PROJECT=${COMPOSE_PROJECT_NAME}
+      # empty skips the Ollama metrics
+      - OLLAMA_HOST=${OLLAMA_HOST:-}
+      - TZ=${TIMEZONE:-Asia/Taipei}
+    volumes:
+      - ./config/gpu-exporter/exporter.py:/opt/exporter/exporter.py:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    command: python /opt/exporter/exporter.py
+    ports:
+      - "${PORT_GPU_EXPORTER:-9401}:9401"
+    networks:
+      raptor:
+        aliases:
+          - raptor-gpu-exporter
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128m
           cpus: '0.25'
 
 volumes:
@@ -314,6 +407,8 @@ volumes:
   grafana-data:
   alertmanager-data:
   loki-data:
+  tempo-data:
+  promtail-positions:
 
 networks:
   raptor:

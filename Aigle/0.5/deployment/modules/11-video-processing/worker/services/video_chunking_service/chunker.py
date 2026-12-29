@@ -73,6 +73,21 @@ def _probe_rotation(video_path: str) -> int:
     return 0
 
 
+# ffmpeg failures a retry cannot fix (unsupported pixel format/filter); go straight to the next tier
+_NON_TRANSIENT_FFMPEG_ERRORS = (
+    "Function not implemented",
+    "Impossible to convert between the formats",
+    "No such filter",
+)
+
+
+def _is_non_transient(result: subprocess.CompletedProcess | None) -> bool:
+    if result is None:
+        return False
+    err = result.stderr.decode(errors="replace")
+    return any(marker in err for marker in _NON_TRANSIENT_FFMPEG_ERRORS)
+
+
 def _run_gpu_tier(cmd: list[str], tier_name: str) -> subprocess.CompletedProcess | None:
     """Run one GPU-tier ffmpeg command, retrying up to NORMALIZE_GPU_RETRIES
     times (sleeping NORMALIZE_GPU_RETRY_DELAY_SEC between attempts) before
@@ -89,6 +104,9 @@ def _run_gpu_tier(cmd: list[str], tier_name: str) -> subprocess.CompletedProcess
         except subprocess.TimeoutExpired:
             result = None
         if result is not None and result.returncode == 0:
+            return result
+        if _is_non_transient(result):
+            logger.warning(f"{tier_name} failed with a non-transient error, not retrying")
             return result
         if attempt < NORMALIZE_GPU_RETRIES:
             logger.warning(
@@ -138,7 +156,7 @@ def normalize_video(video_path: str, request_id: str) -> str:
             logger.info(f"Video normalized to 720p H.264: {out_path}")
             return out_path
         logger.warning(
-            f"Full-GPU normalization failed after {NORMALIZE_GPU_RETRIES} attempt(s), "
+            f"Full-GPU normalization failed, "
             f"trying CPU decode + nvenc: "
             f"{result.stderr.decode(errors='replace') if result else 'timed out'}"
         )
@@ -165,7 +183,7 @@ def normalize_video(video_path: str, request_id: str) -> str:
 
     # Fallback 2: full CPU (libx264) -- not retried; both GPU tiers already were.
     logger.warning(
-        f"CPU decode + nvenc failed after {NORMALIZE_GPU_RETRIES} attempt(s), "
+        f"CPU decode + nvenc failed, "
         f"falling back to libx264: "
         f"{result.stderr.decode(errors='replace') if result else 'timed out'}"
     )

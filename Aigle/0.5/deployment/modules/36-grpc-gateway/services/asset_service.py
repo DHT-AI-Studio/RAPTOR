@@ -1,4 +1,7 @@
-"""DownloadAsset / UploadAsset RPC handlers — streaming asset transfer.
+"""GetAsset / DownloadAsset / UploadAsset RPC handlers.
+
+GetAsset: resolves the asset the same way DownloadAsset does and asks storage for one byte of it,
+only to learn the total size.
 
 DownloadAsset: one ranged GET against a presigned URL (resolved via
 StorageService, module 04's proxy) supplies both the MediaHeader fields
@@ -41,6 +44,7 @@ from interceptors.errors import (
     DataLossError,
     DeadlineExceededError,
     NotFoundError,
+    UnavailableError,
     ValidationError,
 )
 from raptor.v1 import raptor_pb2
@@ -55,6 +59,27 @@ _MIN_CHUNK_SIZE = 64 * 1024
 # receive limit, or a default client gets RESOURCE_EXHAUSTED for the biggest chunk it can ask for.
 _MAX_CHUNK_SIZE = 4 * 1024 * 1024 - 4096
 _DEFAULT_CHUNK_SIZE = 1024 * 1024
+_SIZE_LOOKUP_TIMEOUT_S = 30.0
+
+# Query parameters that make a presigned URL usable by whoever reads it.
+_SIGNATURE_PARAMS = {"x-amz-signature", "x-goog-signature", "signature", "sig"}
+
+
+class _RedactPresignedUrls(logging.Filter):
+    """httpx logs every request URL at INFO, which would put working download links in the log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                f"{arg.copy_with(query=None)}?<redacted>"
+                if isinstance(arg, httpx.URL) and _SIGNATURE_PARAMS & {k.lower() for k in arg.params}
+                else arg
+                for arg in record.args
+            )
+        return True
+
+
+logging.getLogger("httpx").addFilter(_RedactPresignedUrls())
 
 
 async def _iter_with_final_flag(byte_iterator) -> AsyncIterator[tuple[bytes, bool]]:
@@ -84,6 +109,54 @@ def _parse_size_and_seekability(resp: httpx.Response) -> tuple[int, bool]:
     content_length = resp.headers.get("content-length")
     seekable = resp.headers.get("accept-ranges") == "bytes"
     return (int(content_length), seekable) if content_length is not None else (-1, seekable)
+
+
+async def _stored_size(http_client: httpx.AsyncClient, url: str, asset_path: str) -> int:
+    """Total size of the object behind a presigned URL, transferring at most one byte of it.
+
+    A ranged GET, not HEAD: the URL is signed for GET only. No error raised or logged here may
+    carry httpx's own message, which contains the URL.
+    """
+    try:
+        async with http_client.stream(
+            "GET", url, headers={"Range": "bytes=0-0"}, timeout=_SIZE_LOOKUP_TIMEOUT_S
+        ) as resp:
+            status = resp.status_code
+            size, _ = _parse_size_and_seekability(resp)
+            content_range = resp.headers.get("content-range", "")
+    except httpx.TimeoutException:
+        raise DeadlineExceededError("Storage did not answer in time.") from None
+    except httpx.HTTPError as exc:
+        _logger.warning("size lookup failed: %s", type(exc).__name__)
+        raise UnavailableError("Storage is unavailable.") from None
+
+    if status == 404:
+        raise NotFoundError(f"Asset not found in storage: {asset_path}")
+    if status == 416 and content_range.endswith("/0"):
+        return 0  # an empty object has no first byte to ask for
+    if status not in (200, 206) or size < 0:
+        _logger.warning("size lookup answered HTTP %s without a usable size", status)
+        raise UnavailableError("Storage is unavailable.")
+    return size
+
+
+async def get_asset(
+    storage_service: StorageService,
+    http_client: httpx.AsyncClient,
+    request: raptor_pb2.GetAssetRequest,
+    user: dict[str, str],
+) -> raptor_pb2.AssetMetadata:
+    if not request.asset_path:
+        raise ValidationError("asset_path is required.")
+    storage_user = StorageUser(user_id=user["user_id"], branch_id=user["branch_id"])
+    resolved = await resolve_asset(storage_service, request.asset_path, request.version_id, storage_user)
+    return raptor_pb2.AssetMetadata(
+        asset_path=request.asset_path,
+        version_id=request.version_id,
+        content_type=resolved.content_type,
+        size_bytes=await _stored_size(http_client, resolved.url, request.asset_path),
+        download_url=resolved.url,
+    )
 
 
 async def download_asset(

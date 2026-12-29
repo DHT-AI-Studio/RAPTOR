@@ -48,7 +48,8 @@ SECTIONS = ("guardrail_violations", "moderation_flags", "gdpr_jobs", "gdpr_right
 # The GDPR requests recorded only as Module 33 audit events. gdpr.erasure,
 # gdpr.export and gdpr.access are left out: each of those is a job already
 # counted in gdpr_jobs.
-RIGHTS_EVENT_TYPES = ("gdpr.rectification", "gdpr.restriction", "gdpr.objection", "gdpr.consent", "gdpr.legal_hold")
+RIGHTS_EVENT_TYPES = ("gdpr.rectification", "gdpr.restriction", "gdpr.objection", "gdpr.consent", "gdpr.legal_hold",
+                      "ccpa.correction", "ccpa.limit_sensitive", "ccpa.opt_out")
 # The only metadata keys a rights event row carries over (all non-sensitive).
 _RIGHTS_METADATA = ("action", "purpose")
 

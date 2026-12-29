@@ -17,6 +17,7 @@ class OpenSearchService:
             use_ssl=True,
             verify_certs=settings.OPENSEARCH_VERIFY_CERTS,
             ssl_show_warn=False,
+            **({"ca_certs": settings.OPENSEARCH_CA_CERTS} if settings.OPENSEARCH_CA_CERTS else {}),
         )
 
     async def initialize(self):

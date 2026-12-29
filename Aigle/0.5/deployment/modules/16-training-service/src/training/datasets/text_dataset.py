@@ -48,6 +48,20 @@ class TextDataset(BaseDataset):
                 return_attention_mask=True,
                 return_special_tokens_mask=True
             )
+
+            # BaseDataset._filter_empty_samples() runs right after this (before the
+            # DataLoader, and so before _get_default_collate_fn()'s own collator ever
+            # runs) and needs 'labels' to already be here. Mirror exactly what
+            # DataCollatorForLanguageModeling(mlm=False) computes at batch time --
+            # input_ids with pad positions set to -100 -- so the filter's view of
+            # which samples have a real loss-contributing token matches training.
+            pad_id = self.tokenizer.pad_token_id
+            if pad_id is not None:
+                tokenized["labels"] = [
+                    [-100 if tok == pad_id else tok for tok in ids] for ids in tokenized["input_ids"]
+                ]
+            else:
+                tokenized["labels"] = [list(ids) for ids in tokenized["input_ids"]]
             return tokenized
         return tokenize_fn
 

@@ -58,7 +58,7 @@ for detail.
 
 ## Testing Status
 
-Not tracked as a single point-in-time table here — the module set and code have changed too much since the last full pass (2026-05-18, before Modules 23–27 existed and before the Module 17/19/20 retirement) for a static table to stay honest. Rely on CI and each module's own tests; PR descriptions on `main` record what was live-tested and when for that specific change.
+Not tracked as a single point-in-time table here — the module set and code have changed too much for a static table to stay honest. Rely on CI and each module's own tests; PR descriptions on `main` record what was live-tested and when for that specific change.
 
 ---
 
@@ -192,7 +192,7 @@ overridable and should be re-verified against the actual `.env` in use.
 | Keycloak           | `8080` |
 | MLflow             | `5555` |
 | Query Orchestrator | `8843` |
-| Agent Protocol     | `8030` |
+| Agent Protocol     | `8030` ¹ |
 | Guardrail Service  | `8023` ¹ |
 | ArcadeDB (HTTP)    | `2480` |
 | Personal DB        | `8025` ¹ |

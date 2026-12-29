@@ -49,6 +49,7 @@ x-inference-env: &inference-env
   MODULE34_API_URL:        ${INF_MODULE34_API_URL:-http://raptor-realtime-audio:8034}
   MODULE34_TIMEOUT_S:      ${INF_MODULE34_TIMEOUT_S:-60}
   DEFAULT_TEXT_MODEL:      ${INF_DEFAULT_TEXT_MODEL:-}
+  DEFAULT_TEXT_NUM_CTX:    ${INF_DEFAULT_TEXT_NUM_CTX:-262144}
   DEFAULT_STT_MODEL:       ${INF_DEFAULT_STT_MODEL:-}
   DEFAULT_TTS_MODEL:       ${INF_DEFAULT_TTS_MODEL:-}
   DEFAULT_CLONE_MODEL:     ${INF_DEFAULT_CLONE_MODEL:-}
@@ -91,17 +92,21 @@ x-inference-env: &inference-env
 services:
   inference-service:
     <<: *inference-common
-    build: .
+    build:
+      context: ..
+      dockerfile: 35-inference-service/Dockerfile
     image: raptor/inference-service:${RAPTOR_VERSION:-0.5}
     profiles: ["text"]
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       <<: *inference-env
 
   inference-service-voice:
     <<: *inference-common
     build:
-      context: .
-      dockerfile: Dockerfile.voice
+      context: ..
+      dockerfile: 35-inference-service/Dockerfile.voice
       args:
         BASE_IMAGE: ${INF_VOICE_BASE_IMAGE:-raptor/media-worker:${RAPTOR_VERSION:-0.5}}
         VOICE_BUNDLE_DIR: ${INF_VOICE_BUNDLE_DIR:-}
@@ -114,6 +119,8 @@ services:
     image: raptor/inference-service:${RAPTOR_VERSION:-0.5}-voice
     profiles: ["voice"]
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       <<: *inference-env
       VOICE_ENABLED: "true"
       VOICE_MODEL_DIR: /opt/voice-models

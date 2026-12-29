@@ -1,8 +1,8 @@
 -- PRIV-X3 / VIE01-357: Rectification, Restriction and Objection (Module 33)
 --
 -- 002_gdpr.sql defines these tables for fresh volumes; this file applies the
--- same, idempotent DDL to an existing deployment. Apply manually:
--- `psql -h $POSTGRES_HOST -U $POSTGRES_USER -f 008_gdpr_rights.sql`
+-- same, idempotent DDL to an existing deployment.
+-- Applied on a fresh volume and again on every deploy (postgres-migrate); keep every statement re-runnable.
 
 \connect privacy_compliance
 

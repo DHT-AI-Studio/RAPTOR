@@ -121,10 +121,12 @@ def test_chatterbox_text_converts_traditional_to_simplified_for_zh():
     """Confirmed live: Chatterbox's "zh" model mispronounces Traditional-specific
     glyphs (they Cangjie-encode to token sequences it rarely saw in training) --
     converting to Simplified first fixed every observed case."""
+    pytest.importorskip("opencc", reason="opencc is in requirements-chatterbox.txt, not requirements.txt")
     assert chatterbox_text("這是測試", "zh") == "这是测试"
 
 
 def test_chatterbox_text_leaves_already_simplified_text_unchanged():
+    pytest.importorskip("opencc", reason="opencc is in requirements-chatterbox.txt, not requirements.txt")
     assert chatterbox_text("这是测试", "zh") == "这是测试"
 
 

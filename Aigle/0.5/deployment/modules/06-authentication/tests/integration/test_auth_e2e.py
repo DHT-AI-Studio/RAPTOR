@@ -371,10 +371,7 @@ def test_logout(state):
 
     resp = requests.post(
         f"{API_BASE}/SSO/logout",
-        headers={
-            "Authorization": f"Bearer {user_token}",
-            "Cookie": f"realm_name={TEST_REALM}",
-        },
+        headers={"Authorization": f"Bearer {user_token}"},  # bearer only, no cookie (VIE01-438)
         timeout=TIMEOUT,
     )
     assert resp.status_code == 200

@@ -3,7 +3,6 @@
 SERVICE_NAME = "video_analysis_service"
 
 # Kafka配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_GROUP_ID = 'video-analysis-service-group'
 
 # Topic配置 - listen to
@@ -39,7 +38,6 @@ LOG_LEVEL = "INFO"
 LOG_FILE = "video_analysis_service.log"
 
 # Redis 配置
-#REDIS_HOST = "192.168.57.156"
 #REDIS_PORT = 6391
 REDIS_DB = 0
 REDIS_KEY_PREFIX = "video_analysis:"

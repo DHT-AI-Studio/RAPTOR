@@ -294,8 +294,9 @@ catalog:
       Grafana: raptor-grafana PORT_GRAFANA (default 3000 per standard Grafana).
       Alertmanager: raptor-alertmanager.
       Loki: raptor-loki.
+      Tempo: raptor-tempo (traces, OTLP/HTTP 4318, query API PORT_TEMPO).
       Node-exporter, cAdvisor, kafka-exporter, redis-exporter,
-      elasticsearch-exporter, dcgm-exporter all in this module.
+      elasticsearch-exporter, dcgm-exporter, gpu-exporter all in this module.
 
   - id: 15
     name: chat-service

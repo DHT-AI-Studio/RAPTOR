@@ -17,20 +17,26 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import fcntl
+import hashlib
 import os
 import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -107,7 +113,7 @@ _FALSE_VALUES = ("0", "false", "no", "")
 
 def _apply_internal_port_mode() -> bool:
     """CF-3 developer switch: EXPOSE_INTERNAL_PORTS=true restores the pre-CF-3
-    port publishing for the internal services (23, 25, 26, 33).
+    port publishing for the internal services (21, 23, 25, 26, 33).
 
     Their compose files bind `${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_X}:N`, and
     compose interpolation has no conditionals, so the boolean is translated
@@ -126,7 +132,7 @@ def _apply_internal_port_mode() -> bool:
     value = raw.strip().lower()
     if value in _TRUE_VALUES:
         os.environ["INTERNAL_BIND_IP"] = "0.0.0.0"  # nosec B104 -- explicit developer opt-in (CF-3 original mode)
-        print(f"{C.YELLOW}EXPOSE_INTERNAL_PORTS=true: internal services (23/25/26/33) publish on ALL "
+        print(f"{C.YELLOW}EXPOSE_INTERNAL_PORTS=true: internal services (21/23/25/26/33, 07 MLflow) publish on ALL "
               f"interfaces (INTERNAL_BIND_IP=0.0.0.0). Development only -- not on an untrusted network.{C.RESET}")
         return True
     if value not in _FALSE_VALUES:
@@ -752,6 +758,253 @@ def _find_latest_backup(dest_dir: Path, prefix: str) -> Path | None:
     return candidates[-1] if candidates else None
 
 
+# One checksum list per backup sidecar, beside its archives: SHA256SUMS-<prefix> in `sha256sum`
+# format, written by common/backup/backup-seal.sh (offen's copy-post hook, or 01's
+# nfs-freeze-archive.sh) right after each archive lands. The names start with no module prefix,
+# so _find_latest_backup's glob and every sidecar's prefix-scoped pruning never touch them.
+SUMS_PREFIX = "SHA256SUMS-"
+SEAL_SETTLE_SECONDS = 300      # --seal-backups by hand: a file modified more recently may still be being written
+
+
+def _backup_dest(module: Module) -> Path:
+    return Path(_read_env_var("BACKUP_LOCAL_ARCHIVE_PATH", str(module.dir / "backup-archive-default")))
+
+
+def _sums_path(dest_dir: Path, prefix: str) -> Path:
+    return dest_dir / f"{SUMS_PREFIX}{prefix.rstrip('-')}"
+
+
+_DROP_EVERY = 64 << 20
+
+
+def _read_uncached(path: Path, sink: Callable[[bytes], object]) -> None:
+    """Feed the file to sink in 1 MiB chunks, dropping what was read from the page cache as it
+    goes: an archive is read once, and a 30 GB read's cache burst on a host that serves itself NFS
+    (01) can push nfsd into reclaim and deadlock it -- see _restore_host_path."""
+    with path.open("rb") as f:
+        fd, done, dropped = f.fileno(), 0, 0
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            sink(chunk)
+            done += len(chunk)
+            if done - dropped >= _DROP_EVERY:
+                os.posix_fadvise(fd, dropped, done - dropped, os.POSIX_FADV_DONTNEED)
+                dropped = done
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    _read_uncached(path, h.update)
+    return h.hexdigest()
+
+
+def _parse_sums(path: Path) -> dict[str, str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        digest, sep, name = line.partition("  ")
+        if sep and len(digest) == 64:
+            out[name] = digest
+    return out
+
+
+def read_sums(dest_dir: Path) -> dict[str, str]:
+    """file name -> sha256 hex, merged from every sidecar's SHA256SUMS-* in dest_dir."""
+    out: dict[str, str] = {}
+    for f in sorted(dest_dir.glob(f"{SUMS_PREFIX}*")):
+        if f.suffix not in (".lock", ".tmp"):
+            out.update(_parse_sums(f))
+    return out
+
+
+@contextmanager
+def _sums_lock(sums: Path):
+    with sums.with_name(f"{sums.name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)       # the same lock backup-seal.sh takes
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def seal_backups(dest_dir: Path, prefixes: list[str], log: Logger, *,
+                 settle: float = SEAL_SETTLE_SECONDS) -> int:
+    """By hand (the sidecars do it themselves): record each prefix's archives its SHA256SUMS-*
+    lacks, older ones from before checksums were kept included, and drop the lines of archives
+    no longer there. Skips files modified within `settle` seconds. Returns how many were added;
+    raises PermissionError, after trying every prefix, if any list was not writable."""
+    if not dest_dir.is_dir():
+        return 0
+    now = time.time()
+    added = 0
+    denied = []
+    for prefix in prefixes:
+        sums_path = _sums_path(dest_dir, prefix)
+        try:
+            added += _seal_prefix(dest_dir, prefix, sums_path, now, settle)
+        except PermissionError as exc:
+            # the sidecars run as root, so their SHA256SUMS-* and its lock are root's 0644 files
+            log.error(f"  {sums_path.name}: {exc.strerror} -- the backup sidecars own it; run as root")
+            denied.append(sums_path.name)
+    if added:
+        log.ok(f"  Recorded the checksum of {added} backup(s) under {dest_dir}")
+    if denied:
+        raise PermissionError(f"not writable: {', '.join(denied)}")
+    return added
+
+
+def _seal_prefix(dest_dir: Path, prefix: str, sums_path: Path, now: float, settle: float) -> int:
+    # hash outside the lock: a sidecar sealing its new archive must not wait behind hours of hashing
+    have = set(_parse_sums(sums_path))
+    new: dict[str, str] = {}
+    for f in sorted(dest_dir.glob(f"{prefix}*.tar.gz*")):
+        try:
+            if f.name not in have and now - f.stat().st_mtime >= settle:
+                new[f.name] = _sha256(f)
+        except FileNotFoundError:
+            continue                      # pruned by its sidecar while this ran
+    with _sums_lock(sums_path):
+        sums = {n: d for n, d in _parse_sums(sums_path).items() if (dest_dir / n).exists()}
+        added = {n: d for n, d in new.items() if n not in sums and (dest_dir / n).exists()}
+        sums.update(added)
+        tmp = sums_path.with_name(f"{sums_path.name}.tmp")
+        tmp.write_text("".join(f"{d}  {n}\n" for n, d in sorted(sums.items())), encoding="utf-8")
+        os.replace(tmp, sums_path)
+    return len(added)
+
+
+def checksum_status(archive: Path) -> str:
+    """ok | mismatch | unrecorded: the archive against its SHA256SUMS-* line."""
+    expected = read_sums(archive.parent).get(archive.name)
+    if expected is None:
+        return "unrecorded"
+    return "ok" if _sha256(archive) == expected else "mismatch"
+
+
+def _tar_through(archive: Path, key_path: Path | None, tar_args: list[str]) -> tuple[bool, str]:
+    """Run `tar <tar_args> <archive or ->` (tar_args end in -f) on the archive, decrypted on the fly when age: no decrypted copy on
+    disk (01's is the size of the NFS tree). Both age and tar must succeed -- age authenticates
+    each chunk, so a corrupted or truncated archive fails one of them. The archive is read here,
+    uncached (_read_uncached), and fed to the first of them."""
+    encrypted = _is_age_encrypted(archive)
+    if encrypted and key_path is None:
+        return False, "age-encrypted -- pass --restore-key <path>"
+    if encrypted and shutil.which("age") is None:
+        return False, "'age' CLI not found on this host (e.g. apt install age)"
+    with tempfile.TemporaryFile() as age_err:     # a file, not a pipe: never fills while tar runs
+        dec = None
+        if encrypted:
+            dec = subprocess.Popen(["age", "-d", "-i", str(key_path)], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=age_err)
+        tar = subprocess.Popen(["tar", *tar_args, "-"], stdin=dec.stdout if dec else subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        first = dec or tar
+        if dec:
+            dec.stdout.close()          # tar holds it; a tar that stops early leaves age a broken pipe
+        feed_err: list[BaseException] = []
+
+        def feed() -> None:
+            try:
+                _read_uncached(archive, first.stdin.write)
+            except BrokenPipeError:
+                pass                    # the reader stopped early: its own exit code says why
+            except BaseException as exc:    # noqa: BLE001 -- reported below, not lost in the thread
+                feed_err.append(exc)
+            finally:
+                with contextlib.suppress(BrokenPipeError):
+                    first.stdin.close()
+        feeder = threading.Thread(target=feed, daemon=True)
+        feeder.start()
+        try:
+            tar_err = tar.stderr.read()
+            tar.wait()
+            if dec:
+                dec.wait()
+            feeder.join()
+        except BaseException:
+            for proc in (tar, dec):
+                if proc and proc.poll() is None:
+                    proc.kill()
+            raise
+        if feed_err:
+            return False, f"reading {archive.name}: {feed_err[0]}"
+        if dec and dec.returncode != 0:
+            age_err.seek(0)
+            return False, f"age: {age_err.read().decode(errors='replace').strip()}"
+    return tar.returncode == 0, tar_err.decode(errors="replace").strip()
+
+
+def _tar_readable(archive: Path, key_path: Path | None) -> tuple[bool, str]:
+    """Decrypt (when age) and read the whole tar.gz: gzip's CRC covers every byte, so a truncated
+    or corrupted archive fails here. Nothing is written to disk."""
+    # the listing itself is discarded: 01's can run to millions of paths, not all of them UTF-8
+    return _tar_through(archive, key_path, ["-tz", "-f"])
+
+
+def _still_being_written(archive: Path) -> bool:
+    """No checksum yet and modified within the settle window: its writer may not be done. Reads the
+    lists only -- hashing a large archive once per question would pad the restore time."""
+    return (archive.name not in read_sums(archive.parent)
+            and time.time() - archive.stat().st_mtime < SEAL_SETTLE_SECONDS)
+
+
+def check_backup(module: Module, key_path: Path | None, log: Logger, archive: Path | None = None) -> bool:
+    """One module's archive (default: its newest): its checksum (when recorded) and a full read."""
+    spec = module.restore
+    if spec is None:
+        log.error(f"  Module [{module.id}] {module.name} has no backup/restore configured")
+        return False
+    archive = archive or _find_latest_backup(_backup_dest(module), spec.backup_prefix)
+    if archive is None:
+        log.error(f"  [{module.id}] no backup found matching {spec.backup_prefix}*.tar.gz")
+        return False
+    if not archive.exists():
+        log.error(f"  [{module.id}] backup file not found: {archive}")
+        return False
+    if _still_being_written(archive):
+        log.error(f"  [{module.id}] {archive.name}: no checksum and modified in the last "
+                  f"{SEAL_SETTLE_SECONDS}s -- still being written, or its sidecar's seal hook did not run "
+                  "(sidecar not recreated since checksums were added?); wait, then `--seal-backups` as root")
+        return False
+    status = checksum_status(archive)
+    if status == "mismatch":
+        log.error(f"  [{module.id}] {archive.name}: checksum does not match its {SUMS_PREFIX}* line -- the file changed since it was written")
+        return False
+    readable, why = _tar_readable(archive, key_path)
+    if not readable:
+        log.error(f"  [{module.id}] {archive.name}: unreadable -- {why}")
+        return False
+    note = "" if status == "ok" else " (no checksum recorded -- written before checksums were kept, or the sidecar's copy-post hook did not run)"
+    log.ok(f"  [{module.id}] {archive.name}: readable{', checksum ok' if status == 'ok' else ''}{note}")
+    return True
+
+
+def restore_all(targets: list[Module], key_path: Path | None, restore_file: Path | None, log: Logger, *,
+                check_first: bool = False) -> bool:
+    """--restore. With check_first, each module's archive is picked once and every one is checked
+    before any is restored, then exactly those are restored: a backup landing in between cannot
+    swap in an unchecked file, and one bad archive restores nothing."""
+    chosen: dict[str, Path | None] = {m.id: restore_file for m in targets}
+    if check_first:
+        for m in targets:
+            if chosen[m.id] is None and m.restore is not None:
+                chosen[m.id] = _find_latest_backup(_backup_dest(m), m.restore.backup_prefix)
+        missing = [m.id for m in targets if m.restore is not None and chosen[m.id] is None]
+        if missing:
+            # a later glob would check, then restore, whatever landed in between -- unchecked
+            log.error(f"  No backup found for {', '.join(missing)} -- nothing restored")
+            return False
+        checked = [check_backup(m, key_path, log, chosen[m.id]) for m in targets]   # every one, not the first failure
+        if not all(checked):
+            log.error("  An archive failed its check -- nothing restored")
+            return False
+    results = [restore_module(m, key_path, chosen[m.id], log, checked=check_first) for m in targets]
+    return all(results)
+
+
 def _wait_for_healthy(container: str, log: Logger, timeout: float = 120.0) -> bool:
     """`docker compose up -d <service>` only blocks on a healthcheck when
     something else depends on that service -- confirmed live: starting
@@ -776,6 +1029,96 @@ def _wait_for_healthy(container: str, log: Logger, timeout: float = 120.0) -> bo
     return False
 
 
+_DB_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,51}$")    # 63 bytes less "__restoring"
+
+
+def _psql(container: str, *sql: str, db: str = "postgres") -> bool:
+    cmd = ["docker", "exec", container, "sh", "-c",
+           'PGPASSWORD=$POSTGRES_PASSWORD psql -v ON_ERROR_STOP=1 -U $POSTGRES_USER "$@"', "psql", "-d", db]
+    for q in sql:
+        cmd += ["-c", q]
+    return subprocess.run(cmd, check=False).returncode == 0
+
+
+def _restore_db(container: str, db: str, log: Logger) -> bool:
+    """pg_restore /tmp/restore.dump into a fresh <db>__restoring, then swap it in. --clean drops
+    object by object and fails on a partitioned table (lakeFS's kv); restoring beside the live
+    database keeps it intact when the dump is bad, and its clients never see it half-restored."""
+    if not _DB_NAME.fullmatch(db):
+        log.error(f"  refusing database name {db!r}")
+        return False
+    tmp, old = f"{db}__restoring", f"{db}__old"
+    if _pg_has_db(container, old):
+        log.error(f"  {old} is left from an earlier restore: check it, drop it, then re-run")
+        return False
+    via = "template1" if db == "postgres" else "postgres"      # a session cannot drop its own database
+    # template0: CREATE from template1 fails while that session is connected to it
+    if not _psql(container, f'DROP DATABASE IF EXISTS "{tmp}" WITH (FORCE)',
+                 f'CREATE DATABASE "{tmp}" TEMPLATE template0', db=via):
+        log.error(f"  could not create {tmp}")
+        return False
+    restore_sh = ("PGPASSWORD=$POSTGRES_PASSWORD pg_restore -U $POSTGRES_USER -d \"$1\" "
+                  "--no-owner --no-privileges /tmp/restore.dump")
+    if subprocess.run(["docker", "exec", container, "sh", "-c", restore_sh, "sh", tmp], check=False).returncode != 0:
+        _psql(container, f'DROP DATABASE IF EXISTS "{tmp}" WITH (FORCE)', db=via)
+        log.error(f"  pg_restore failed for {db}; the live database is untouched")
+        return False
+    # live -> __old, restored -> live, then drop __old: one complete copy exists at every step
+    moved = False
+    if _pg_has_db(container, db):
+        if not _rename_db(container, db, old, via):
+            _psql(container, f'DROP DATABASE IF EXISTS "{tmp}" WITH (FORCE)', db=via)
+            if not _allow(container, db, via):
+                log.error(f"  could not move the live {db} aside, and it now REFUSES connections: run "
+                          f'ALTER DATABASE "{db}" WITH ALLOW_CONNECTIONS true')
+                return False
+            log.error(f"  could not move the live {db} aside; it is untouched")
+            return False
+        moved = True
+    if not _rename_db(container, tmp, db, via):
+        if moved and not (_rename_db(container, old, db, via) and _allow(container, db, via)):
+            log.error(f"  {db} is GONE: the old copy is {old}, the restored one {tmp} -- rename one "
+                      f"to {db} (ALLOW_CONNECTIONS true) by hand before any build.py run, or a deploy "
+                      f"creates an empty {db}")
+            return False
+        _psql(container, f'DROP DATABASE IF EXISTS "{tmp}" WITH (FORCE)', db=via)
+        log.error(f"  could not swap the restored {db} in; the live one is back")
+        return False
+    if not _allow(container, db, via):
+        log.error(f"  {db} is restored but REFUSES connections: run "
+                  f'ALTER DATABASE "{db}" WITH ALLOW_CONNECTIONS true before starting its clients')
+        return False
+    if not _psql(container, f'DROP DATABASE IF EXISTS "{old}" WITH (FORCE)', db=via):
+        log.warning(f"  {db} is restored, but its previous copy {old} could not be dropped -- drop it "
+                    "by hand; the next restore stops on it")
+    return True
+
+
+def _allow(container: str, db: str, via: str) -> bool:
+    return _psql(container, f'ALTER DATABASE "{db}" WITH ALLOW_CONNECTIONS true', db=via)
+
+
+def _pg_has_db(container: str, db: str) -> bool:
+    # psql expands :'d' only in SQL read from stdin, not in -c
+    sh = ('printf "%s\\n" "SELECT 1 FROM pg_database WHERE datname = :\'d\'" | '
+          'PGPASSWORD=$POSTGRES_PASSWORD psql -U $POSTGRES_USER -d template1 -At -v d="$1"')
+    r = subprocess.run(["docker", "exec", container, "sh", "-c", sh, "sh", db],
+                       check=False, capture_output=True, text=True)
+    return r.stdout.strip() == "1"
+
+
+def _rename_db(container: str, src: str, dst: str, via: str) -> bool:
+    """A rename needs no session on src: other modules' pools reconnect at once, so new
+    connections are refused first (re-allowed by the caller), then the rest are kicked."""
+    block = f'ALTER DATABASE "{src}" WITH ALLOW_CONNECTIONS false'
+    kick = f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{src}'"  # nosec B608 -- src passed _DB_NAME
+    for _ in range(3):
+        if _psql(container, block, kick, f'ALTER DATABASE "{src}" RENAME TO "{dst}"', db=via):
+            return True
+        time.sleep(2)
+    return False
+
+
 def _restore_postgres(container: str, dump_file: Path, log: Logger) -> bool:
     """Reuses the target container's own already-set POSTGRES_USER/PASSWORD/
     DB env vars -- same trick the archive-pre backup hook uses, no separate
@@ -784,15 +1127,12 @@ def _restore_postgres(container: str, dump_file: Path, log: Logger) -> bool:
     if subprocess.run(["docker", "cp", str(dump_file), f"{container}:/tmp/restore.dump"], check=False).returncode != 0:
         log.error("  docker cp failed")
         return False
-    log.step("  → Running pg_restore --clean...")
-    restore_sh = (
-        "PGPASSWORD=$POSTGRES_PASSWORD pg_restore -U $POSTGRES_USER -d $POSTGRES_DB "
-        "--clean --if-exists --no-owner --no-privileges /tmp/restore.dump"
-    )
-    ok = subprocess.run(["docker", "exec", container, "sh", "-c", restore_sh], check=False).returncode == 0
+    log.step("  → Running pg_restore...")
+    db = subprocess.run(["docker", "exec", container, "sh", "-c", "printf %s \"$POSTGRES_DB\""],
+                        check=False, capture_output=True, text=True).stdout.strip()
+    ok = _restore_db(container, db, log)
     subprocess.run(["docker", "exec", container, "rm", "-f", "/tmp/restore.dump"], check=False)  # nosec B108 -- scoped to this container's own namespace, not a shared host /tmp; removed immediately after use
     if not ok:
-        log.error("  pg_restore failed")
         return False
     log.ok("  pg_restore completed")
     return True
@@ -812,12 +1152,7 @@ def _restore_postgres_multi(container: str, dump_dir: Path, log: Logger) -> bool
             log.error(f"  docker cp failed for {db}")
             ok = False
             continue
-        restore_sh = (
-            f"PGPASSWORD=$POSTGRES_PASSWORD pg_restore -U $POSTGRES_USER -d {db} "
-            "--clean --if-exists --no-owner --no-privileges /tmp/restore.dump"
-        )
-        if subprocess.run(["docker", "exec", container, "sh", "-c", restore_sh], check=False).returncode != 0:
-            log.error(f"  pg_restore failed for {db}")
+        if not _restore_db(container, db, log):
             ok = False
         subprocess.run(["docker", "exec", container, "rm", "-f", "/tmp/restore.dump"], check=False)  # nosec B108 -- scoped to this container's own namespace, not a shared host /tmp; removed immediately after use
     if ok:
@@ -929,7 +1264,48 @@ _RESTORE_KINDS = {"postgres": _restore_postgres, "postgres_multi": _restore_post
                   "redis": _restore_redis, "arcadedb": _restore_arcadedb}
 
 
-def _restore_host_path(module: Module, spec: RestoreSpec, extract_dir: Path, log: Logger) -> bool:
+# the NFS clients a 01 restore stopped, written before the stop and removed once they run again:
+# an interrupted or killed restore leaves it for the operator (and restore-verify) to read
+STOPPED_CLIENTS_FILE = SCRIPT_DIR / ".restore-01-stopped-clients"
+
+
+def _host_addresses() -> set[str]:
+    out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, check=False).stdout.split()
+    return {"127.0.0.1", "localhost", *out}
+
+
+def _nfs_client_containers(addr: str, port: str, ids: list[str] | None = None) -> list[str]:
+    """Running containers with an NFS volume on THIS stack's 01: `port=<port>`, on `addr` or any of
+    this host's own addresses (a volume keeps the options it was created with, an older address
+    included; 01 runs here, and two stacks on one host cannot share its port). 04, 07, 09-13, 16,
+    22, 26 mount it that way. ids: the containers to look at (default: the running ones)."""
+    if ids is None:
+        ids = subprocess.run(["docker", "ps", "-q"], capture_output=True, text=True, check=False).stdout.split()
+    if not ids:
+        return []
+    out = subprocess.run(["docker", "inspect", "--format",
+                          '{{.Name}}{{range .Mounts}}{{if eq .Type "volume"}} {{.Name}}{{end}}{{end}}', *ids],
+                         capture_output=True, text=True, check=False).stdout
+    names = {v for line in out.splitlines() for v in line.split()[1:]}
+    nfs: set[str] = set()
+    if names:
+        vols = subprocess.run(["docker", "volume", "inspect", "--format",
+                               '{{.Name}} {{index .Options "type"}} {{index .Options "o"}}', *sorted(names)],
+                              capture_output=True, text=True, check=False).stdout
+        addrs = {a for a in {addr, *_host_addresses()} if a}
+        for line in vols.splitlines():
+            f = line.split()
+            if len(f) < 3 or f[1] != "nfs":
+                continue
+            opts = dict(o.split("=", 1) for o in f[2].split(",") if "=" in o)
+            if opts.get("port", "2049") == port and opts.get("addr") in addrs:
+                nfs.add(f[0])
+    return sorted(line.split()[0].lstrip("/") for line in out.splitlines()
+                  if nfs & set(line.split()[1:]))
+
+
+def _restore_host_path(module: Module, spec: RestoreSpec, extract_dir: Path, log: Logger,
+                       extract: Callable[[], bool] | None = None) -> bool:
     """01's backup is a plain host directory tree (seaweedfs/, memvid/
     storage), not a container's internal state -- no datastore to exec
     into, so this stops the whole module, rsyncs each top-level entry the
@@ -942,6 +1318,10 @@ def _restore_host_path(module: Module, spec: RestoreSpec, extract_dir: Path, log
     category of gap as the backup side's own write-freeze not covering
     everything that can write under NFS_BASE_PATH -- see
     docs/_internal/backup-restore-v0.5.md's "01" section), not handled here yet.
+
+    extract: fills extract_dir, run once the NFS clients are stopped. 01 is served to containers
+    on this same host (loopback NFS): an extract's page-cache burst while they write sends nfsd
+    into reclaim, waiting on a commit only nfsd itself can serve -- a kernel deadlock (seen live).
     """
     if shutil.which("rsync") is None:
         log.error("  'rsync' not found on this host -- required to restore onto NFS_BASE_PATH")
@@ -957,69 +1337,155 @@ def _restore_host_path(module: Module, spec: RestoreSpec, extract_dir: Path, log
         return False
     dest_root = Path(dest_root_str)
 
-    entries = [p for p in extract_dir.iterdir() if p.is_dir()]
-    if not entries:
+    def _entries() -> list[Path]:
+        return [p for p in extract_dir.iterdir() if p.is_dir()]
+    if extract is None and not _entries():
         log.error(f"  Extracted archive under {extract_dir} has nothing to restore")
         return False
 
-    log.step(f"  → Stopping module [{module.id}] before restore...")
-    if not stop_module(module, log, remove_volumes=False):
-        log.error("  Failed to stop module before restore -- aborting")
+    # an NFS client left running keeps its old view of the tree (SeaweedFS's in-memory needle
+    # index), and stopping 01 under it can hang it in NFS I/O: stopped first, started last
+    nfs_server = _read_env_var_resolved("NFS_SERVER")
+    if not nfs_server or "${" in nfs_server:
+        # its clients could not be told apart: stopping 01 under them hangs them
+        log.error(f"  NFS_SERVER resolves to {nfs_server!r} -- cannot find 01's NFS clients; set it and retry")
+        return False
+    nfs_port = _read_env_var_resolved("PORT_NFS") or "2049"
+    clients = _nfs_client_containers(nfs_server, nfs_port)
+    if STOPPED_CLIENTS_FILE.exists():
+        # an earlier, interrupted restore stopped these: not running, so not found above. Only
+        # the ones still stopped and still on this 01 -- the rest were recovered or are gone
+        listed = STOPPED_CLIENTS_FILE.read_text(encoding="utf-8").split()
+        state = subprocess.run(["docker", "inspect", "--format", "{{.Name}} {{.State.Running}}", *listed],
+                               capture_output=True, text=True, check=False).stdout if listed else ""
+        stopped = [f[0].lstrip("/") for f in (ln.split() for ln in state.splitlines()) if f[1:] == ["false"]]
+        left = _nfs_client_containers(nfs_server, nfs_port, stopped) if stopped else []
+        if left:
+            log.warning(f"  An earlier interrupted 01 restore left these stopped -- starting them with the rest: "
+                     f"{', '.join(left)}")
+        clients = sorted(set(clients) | set(left))
+        if not left:
+            STOPPED_CLIENTS_FILE.unlink(missing_ok=True)
+
+    def _start_clients() -> bool:
+        if not clients:
+            return True
+        # `compose up -d` returns before nfsd exports: a client's NFS volume mounts at its start,
+        # and on a dead 01 it hangs -- an unhealthy 01 leaves them stopped
+        for c in getattr(module, "health_containers", None) or []:
+            if not _wait_for_healthy(c, log):
+                log.error(f"  01 is not healthy -- its NFS clients stay stopped: {' '.join(clients)}")
+                return False
+        log.step(f"  → Starting the NFS client container(s) again: {', '.join(clients)}")
+        for attempt in range(5):
+            if subprocess.run(["docker", "start", *clients], capture_output=True, check=False).returncode == 0:
+                STOPPED_CLIENTS_FILE.unlink(missing_ok=True)
+                return True
+            time.sleep(3 * (attempt + 1))
+        log.error(f"  Failed to start the NFS clients again -- start them by hand: {' '.join(clients)}")
         return False
 
-    # Real incident, 2026-11-03: a mid-loop rsync failure (e.g. "Operation
-    # not permitted" setting mtimes on files some earlier container run
-    # left root-owned) used to `return False` right here, leaving the
-    # module stopped -- a failed restore turned into an outage with no
-    # recovery. restore_ok tracks whether the copy itself succeeded, but
-    # the module always gets a restart attempt now, same reasoning as
-    # scripts/nfs-freeze-archive.sh's own `trap ... EXIT`.
-    restore_ok = True
-    for entry in entries:
-        dest = dest_root / entry.name
-        dest.mkdir(parents=True, exist_ok=True)
-        log.step(f"  → Restoring {entry.name} -> {dest}...")
-        result = subprocess.run(
-            # --no-times alongside --no-owner/--no-group, same reason: this
-            # runs as a plain host user, but these trees can hold files a
-            # container already wrote under its own internal UID (confirmed
-            # live -- memvid/storage owned by UID 10026, not this host user).
-            # Setting mtime (-t) or permission bits (-p) on a file you don't
-            # own requires being root -- world-writable permission bits
-            # alone aren't enough -- so -a's implied -t/-p fail with
-            # "Operation not permitted" on any such file, aborting the whole
-            # rsync (exit 23) even though the actual content copy -- the
-            # part that matters -- already succeeded. The chmod -R 777
-            # right after this call is what actually has to make the
-            # restored tree readable/writable by whatever UID the
-            # consuming container expects; these preserved attributes never
-            # were load-bearing for that.
-            ["rsync", "-a", "--no-owner", "--no-group", "--no-times", "--no-perms", "--delete", f"{entry}/", f"{dest}/"],
-            check=False, capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            log.error(f"  rsync failed for {entry.name}: {result.stderr.strip()}")
-            restore_ok = False
-            break
-        # init-nfs.sh's own convention -- confirmed live, skipping this makes
-        # SeaweedFS's master refuse to start on the restored data at all
-        # ("please verify /data/masterN is writable ... permission denied"):
-        # --no-owner/--no-group means restored files keep whatever UID ran
-        # this rsync, not whatever UID the container that reads them expects.
-        subprocess.run(["chmod", "-R", "777", str(dest)], check=False)
+    try:
+        if clients:
+            log.step(f"  → Stopping {len(clients)} NFS client container(s) first: {', '.join(clients)}")
+            STOPPED_CLIENTS_FILE.write_text("\n".join(clients) + "\n", encoding="utf-8")
+            if subprocess.run(["docker", "stop", *clients], capture_output=True, check=False).returncode != 0:
+                log.error("  Failed to stop the NFS clients -- aborting, starting them again")
+                _start_clients()
+                return False
+        if extract is not None:
+            if not extract():
+                _start_clients()                # 01 was never stopped
+                return False
+            if not _entries():
+                log.error(f"  Extracted archive under {extract_dir} has nothing to restore")
+                _start_clients()
+                return False
+            # a client (re)started during the extract (autoheal, a deploy) would write through the
+            # rest, and hang once 01 stops: every one running now is stopped, and started with the others
+            late = _nfs_client_containers(nfs_server, nfs_port)
+            if late:
+                clients[:] = sorted(set(clients) | set(late))
+                log.warning(f"  NFS client(s) started during the extract -- stopping them too: {', '.join(late)}")
+                STOPPED_CLIENTS_FILE.write_text("\n".join(clients) + "\n", encoding="utf-8")
+                if subprocess.run(["docker", "stop", *late], capture_output=True, check=False).returncode != 0:
+                    log.error("  Failed to stop them -- aborting, starting the clients again")
+                    _start_clients()
+                    return False
+        entries = _entries()
+        log.step(f"  → Stopping module [{module.id}] before restore...")
+        if not stop_module(module, log, remove_volumes=False):
+            log.error("  Failed to stop module before restore -- aborting")
+            if run_module(module, log):          # a half-stopped 01 is started again first
+                _start_clients()
+            elif clients:
+                log.error(f"  01 did not start -- its NFS clients stay stopped: {' '.join(clients)}")
+            return False
 
-    log.step(f"  → Starting module [{module.id}] again...")
-    if not run_module(module, log):
-        log.error("  Module failed to start after restore")
-        return False
-    if not restore_ok:
-        log.error(f"  Module [{module.id}] {module.name} restarted, but the data restore itself failed above -- its data may be incomplete")
-        return False
-    log.ok(f"Module [{module.id}] {module.name} — restored")
-    return True
+        # Real incident, 2026-11-03: a mid-loop rsync failure (e.g. "Operation
+        # not permitted" setting mtimes on files some earlier container run
+        # left root-owned) used to `return False` right here, leaving the
+        # module stopped -- a failed restore turned into an outage with no
+        # recovery. restore_ok tracks whether the copy itself succeeded, but
+        # the module always gets a restart attempt now, same reasoning as
+        # scripts/nfs-freeze-archive.sh's own `trap ... EXIT`.
+        restore_ok = True
+        for entry in entries:
+            dest = dest_root / entry.name
+            dest.mkdir(parents=True, exist_ok=True)
+            log.step(f"  → Restoring {entry.name} -> {dest}...")
+            result = subprocess.run(
+                # --no-times alongside --no-owner/--no-group, same reason: this
+                # runs as a plain host user, but these trees can hold files a
+                # container already wrote under its own internal UID (confirmed
+                # live -- memvid/storage owned by UID 10026, not this host user).
+                # Setting mtime (-t) or permission bits (-p) on a file you don't
+                # own requires being root -- world-writable permission bits
+                # alone aren't enough -- so -a's implied -t/-p fail with
+                # "Operation not permitted" on any such file, aborting the whole
+                # rsync (exit 23) even though the actual content copy -- the
+                # part that matters -- already succeeded. The chmod -R 777
+                # right after this call is what actually has to make the
+                # restored tree readable/writable by whatever UID the
+                # consuming container expects; these preserved attributes never
+                # were load-bearing for that.
+                ["rsync", "-a", "--no-owner", "--no-group", "--no-times", "--no-perms", "--delete", f"{entry}/", f"{dest}/"],
+                check=False, capture_output=True, text=True,
+            )
+            if result.returncode != 0:
+                log.error(f"  rsync failed for {entry.name}: {result.stderr.strip()}")
+                restore_ok = False
+                break
+            # init-nfs.sh's own convention -- confirmed live, skipping this makes
+            # SeaweedFS's master refuse to start on the restored data at all
+            # ("please verify /data/masterN is writable ... permission denied"):
+            # --no-owner/--no-group means restored files keep whatever UID ran
+            # this rsync, not whatever UID the container that reads them expects.
+            subprocess.run(["chmod", "-R", "777", str(dest)], check=False)
+
+        log.step(f"  → Starting module [{module.id}] again...")
+        if not run_module(module, log):
+            log.error("  Module failed to start after restore -- its NFS clients stay stopped")
+            return False
+        if not _start_clients():
+            return False
+        if not restore_ok:
+            log.error(f"  Module [{module.id}] {module.name} restarted, but the data restore itself failed above -- its data may be incomplete")
+            return False
+        log.ok(f"Module [{module.id}] {module.name} — restored")
+        return True
+    except BaseException:
+        # interrupted (Ctrl-C, SIGTERM, an error): nothing is restarted here -- a client started
+        # on a 01 that is not back hangs in NFS I/O, and a cleanup that outlives a kill helps
+        # nobody. The operator gets the order instead.
+        log.error(f"  01 restore interrupted -- its data may be incomplete. Recover in this order: "
+                  f"`sudo bash deploy.sh -m {module.id}` (build.py -m {module.id}), then once it is healthy"
+                  + (f": docker start {' '.join(clients)} && rm {STOPPED_CLIENTS_FILE}" if clients else ""))
+        raise
 
 
-def restore_module(module: Module, key_path: Path | None, restore_file: Path | None, log: Logger) -> bool:
+def restore_module(module: Module, key_path: Path | None, restore_file: Path | None, log: Logger, *,
+                   checked: bool = False) -> bool:
     """Fetch (local path only so far -- SSH/WebDAV have no restore-side
     fetch built yet), decrypt (if age-encrypted), extract, and apply the
     latest (or --restore-file) backup, then start the module normally. The
@@ -1037,7 +1503,7 @@ def restore_module(module: Module, key_path: Path | None, restore_file: Path | N
             log.error(f"  Restore kind '{spec.kind}' not implemented yet")
             return False
 
-    dest_dir = Path(_read_env_var("BACKUP_LOCAL_ARCHIVE_PATH", str(module.dir / "backup-archive-default")))
+    dest_dir = _backup_dest(module)
     archive = restore_file or _find_latest_backup(dest_dir, spec.backup_prefix)
     if archive is None:
         log.error(f"  No backup found under {dest_dir} matching {spec.backup_prefix}*.tar.gz")
@@ -1046,39 +1512,44 @@ def restore_module(module: Module, key_path: Path | None, restore_file: Path | N
         log.error(f"  Backup file not found: {archive}")
         return False
     log.step(f"  → Using backup: {archive}")
+    if not checked:                      # --check-first has just checked this very file
+        if _still_being_written(archive):
+            log.error(f"  No checksum recorded and modified in the last {SEAL_SETTLE_SECONDS}s -- still being "
+                      "written, or its sidecar's seal hook did not run; not restoring (wait, then `--seal-backups` "
+                      "as root, or name an older one with --restore-file)")
+            return False
+        status = checksum_status(archive)
+        if status == "mismatch":
+            log.error("  Checksum does not match the recorded one -- the archive changed since it was written; not restoring")
+            return False
+        if status == "unrecorded":
+            log.warning("  No checksum recorded for this archive (older than checksums, or the sidecar's copy-post hook did not run) -- not verified")
 
     work_dir = Path(tempfile.mkdtemp(prefix=f"raptor-restore-{module.id}-"))
     try:
-        tar_path = archive
-        if _is_age_encrypted(archive):
-            if key_path is None:
-                log.error("  Backup is age-encrypted -- pass --restore-key <path>")
-                return False
-            if shutil.which("age") is None:
-                log.error("  'age' CLI not found on this host -- install it (e.g. apt install age) to decrypt")
-                return False
-            tar_path = work_dir / "decrypted.tar.gz"
-            log.step("  → Decrypting with age...")
-            result = subprocess.run(
-                ["age", "-d", "-i", str(key_path), "-o", str(tar_path), str(archive)],
-                check=False, capture_output=True, text=True,
-            )
-            if result.returncode != 0:
-                log.error(f"  age decryption failed: {result.stderr.strip()}")
-                return False
-        else:
-            log.step("  → Backup is not age-encrypted, using as-is")
-
-        log.step("  → Extracting archive...")
         extract_dir = work_dir / "extracted"
         extract_dir.mkdir()
-        result = subprocess.run(["tar", "-xzf", str(tar_path), "-C", str(extract_dir)], check=False, capture_output=True, text=True)
-        if result.returncode != 0:
-            log.error(f"  tar extraction failed: {result.stderr.strip()}")
+        encrypted = _is_age_encrypted(archive)
+        if encrypted and key_path is None:
+            log.error("  Backup is age-encrypted -- pass --restore-key <path>")
+            return False
+        if encrypted and shutil.which("age") is None:
+            log.error("  'age' CLI not found on this host -- install it (e.g. apt install age) to decrypt")
             return False
 
+        def extract() -> bool:
+            log.step("  → Decrypting and extracting archive..." if encrypted else
+                     "  → Backup is not age-encrypted -- extracting archive...")
+            ok, err = _tar_through(archive, key_path, ["-xz", "-C", str(extract_dir), "-f"])
+            if not ok:
+                log.error(f"  {'decrypt/extract' if encrypted else 'tar extraction'} failed: {err}")
+            return ok
+
         if spec.kind == "host_path":
-            return _restore_host_path(module, spec, extract_dir, log)
+            # extracted only once 01's NFS clients are stopped: see _restore_host_path
+            return _restore_host_path(module, spec, extract_dir, log, extract=extract)
+        if not extract():
+            return False
 
         dump_file = extract_dir / spec.dump_path_in_archive
         if not dump_file.exists():
@@ -1141,6 +1612,25 @@ _BACKUP_SIDECARS = {
 }
 
 
+def _host_reachable_gateway(base_url: str) -> str:
+    """NFS_BACKUP_GATEWAY_URL is 01's, on the docker network (raptor-api-gateway); this script runs
+    on the host, where that name does not resolve -- use the gateway's published port then."""
+    import socket
+    from urllib.parse import urlparse
+    host = urlparse(base_url).hostname or ""
+    if host != "raptor-api-gateway":      # the docker name: never ask host DNS, it may answer
+        try:
+            socket.getaddrinfo(host, None)
+            return base_url
+        except OSError:
+            pass
+    bind = _read_env_var("GATEWAY_BIND_ADDR", "").strip("[]")
+    bind = "127.0.0.1" if bind in ("", "0.0.0.0", "::") else bind  # nosec B104 -- compared, not bound
+    if ":" in bind:
+        bind = f"[{bind}]"
+    return f"http://{bind}:{_read_env_var('PORT_API_GATEWAY', '8012')}"
+
+
 def _maintenance_request(path: str, log: Logger, *, ttl_seconds: int | None = None) -> bool:
     """POST to module 13's X-Internal-Token-gated /admin/maintenance/* --
     the exact same endpoint 01-nfs-server/backup/nfs-freeze-archive.sh
@@ -1161,7 +1651,7 @@ def _maintenance_request(path: str, log: Logger, *, ttl_seconds: int | None = No
                     "a coordinated backup would be taken from a live, unfrozen stack")
         return False
     token = _read_env_var("NFS_BACKUP_GATEWAY_INTERNAL_TOKEN", "")
-    url = base_url.rstrip("/") + path
+    url = _host_reachable_gateway(base_url).rstrip("/") + path
     if ttl_seconds is not None:
         url += f"?ttl_seconds={ttl_seconds}"
     req = urllib.request.Request(url, method="POST", headers={"X-Internal-Token": token})
@@ -1527,6 +2017,18 @@ def _detect_local_ip() -> str | None:
         return None
 
 
+def _docker_info_root_dir() -> str | None:
+    """`docker info`'s own DockerRootDir, or None if docker isn't reachable."""
+    try:
+        result = subprocess.run(
+            ["docker", "info", "--format", "{{.DockerRootDir}}"],
+            check=False, capture_output=True, text=True,
+        )
+    except OSError:
+        return None
+    return result.stdout.strip() or None
+
+
 def _generate_fernet_key() -> str:
     """Same scheme as cryptography.fernet.Fernet.generate_key() (32 random
     bytes, base64-urlsafe) without depending on that package."""
@@ -1549,8 +2051,15 @@ def _generate_age_keypair() -> str | None:
         return None
     key_path = Path(_read_env_var("AGE_PRIVATE_KEY_PATH", _PATH_SUGGESTIONS["AGE_PRIVATE_KEY_PATH"])).expanduser()
     if key_path.exists():
+        # age-keygen -y still exits 0 on a parse failure (stderr-only error, empty stdout) --
+        # check stdout, not the return code.
         result = subprocess.run(["age-keygen", "-y", str(key_path)], capture_output=True, text=True, check=False)
-        return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+        if result.stdout.strip():
+            return result.stdout.strip()
+        print(f"{C.RED}  {key_path} exists but isn't a valid age private key -- "
+              f"AGE_PUBLIC_KEYS won't auto-fill. Point AGE_PRIVATE_KEY_PATH elsewhere "
+              f"or fix/replace that file.{C.RESET}")
+        return None
 
     # The whole point of asymmetric age encryption is that whoever can read
     # the encrypted backups still can't decrypt them -- refuse to put the
@@ -1561,13 +2070,22 @@ def _generate_age_keypair() -> str | None:
               f"that's the one place it must never be{C.RESET}")
         return None
 
-    key_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # Uncaught, this crashes the whole --init-env loop and loses every other answer
+        # given so far this run (nothing's written to disk until the loop finishes).
+        print(f"{C.RED}  Can't create {key_path.parent} for the age private key: {exc}{C.RESET}")
+        return None
     result = subprocess.run(["age-keygen", "-o", str(key_path)], capture_output=True, text=True, check=False)
     if result.returncode != 0:
+        print(f"{C.RED}  age-keygen -o {key_path} failed: {result.stderr.strip()}{C.RESET}")
         return None
     os.chmod(key_path, 0o600)
     pub_result = subprocess.run(["age-keygen", "-y", str(key_path)], capture_output=True, text=True, check=False)
     if pub_result.returncode != 0 or not pub_result.stdout.strip():
+        print(f"{C.RED}  Key written to {key_path} but reading its public key back failed: "
+              f"{pub_result.stderr.strip()}{C.RESET}")
         return None
     print(f"{C.YELLOW}  Generated a new age keypair -- private key saved to {key_path} (chmod 600).{C.RESET}")
     print(f"{C.YELLOW}  Move this file off this host and keep it offline -- it's the only thing that can decrypt any backup.{C.RESET}")
@@ -1599,6 +2117,7 @@ _SPECIAL_PLACEHOLDER_GENERATORS = {
     "MCP_SECRET_ENCRYPTION_KEY": _generate_fernet_key,
     "OPENSEARCH_PASSWORD": _generate_opensearch_password,
     "AGE_PUBLIC_KEYS": _generate_age_keypair,
+    "DOCKER_ROOT_DIR": _docker_info_root_dir,
 }
 
 
@@ -1607,6 +2126,10 @@ def _suggest_placeholder_value(key: str, value: str) -> str | None:
     None if there's no sensible default to offer (caller just prompts)."""
     if key in _USER_ONLY_KEYS:
         return None
+    if key == "AGE_PRIVATE_KEY_PATH" and shutil.which("age-keygen") is None:
+        print(f"{C.RED}  age-keygen not found -- can't create or read the key, and backups need "
+              f"`age` itself anyway. Install it (apt install age / brew install age) first, "
+              f"then re-run --init-env.{C.RESET}")
     if key in _PATH_SUGGESTIONS:
         return _PATH_SUGGESTIONS[key]
     if key in _SPECIAL_PLACEHOLDER_GENERATORS:
@@ -1807,6 +2330,18 @@ def _compose_up(compose_file: str, cwd: Path | None = None) -> Step:
         sudo=False,
     )
 
+def _wait_one_shot(container: str, label: str) -> Step:
+    # `up -d` returns before a one-shot service finishes; wait for it and fail on a non-zero exit.
+    # No container (--build-only never starts one): nothing to wait for.
+    script = (
+        f'docker inspect {container} >/dev/null 2>&1 || {{ echo "{container} not created, skipping"; exit 0; }}; '
+        f'code=$(docker wait {container}) || exit 1; '
+        f'docker logs --since "$(docker inspect -f "{{{{.State.StartedAt}}}}" {container})" {container} 2>&1 | tail -20; '
+        f'[ "$code" = 0 ] || {{ echo "{container} exited with $code"; exit 1; }}'
+    )
+    return Step(label=label, cmd=["sh", "-c", script])
+
+
 def _make_executable(script: str) -> Step:
     return Step(
         label=f"chmod +x {script}",
@@ -1884,6 +2419,8 @@ MODULES: list[Module] = [
         health_containers=_versioned(["raptor-postgres", "raptor-qdrant"]),
         steps=[
             _compose_up("03-database/docker-compose.yml"),
+            _wait_one_shot(f"raptor-postgres-migrate-{_read_env_var('RAPTOR_VERSION', '')}",
+                           "Apply init/postgresql/*.sql to the existing database"),
         ],
         restore=RestoreSpec(kind="postgres_multi", backup_prefix="03-postgres-",
                             dump_path_in_archive="backup/postgres", target_service="raptor-postgres"),
@@ -2053,6 +2590,25 @@ MODULES: list[Module] = [
         deps=["03"],
         health_containers=_versioned(["raptor-prometheus", "raptor-grafana"]),
         steps=[
+            Step(
+                label="Ensure fs.inotify.max_user_instances >= 1024 (promtail inotify budget)",
+                cmd=[
+                    "bash", "-c",
+                    (
+                        "set -e; "
+                        "cap=$(cat /proc/sys/fs/inotify/max_user_instances 2>/dev/null || echo 0); "
+                        'if [ "$cap" -ge 1024 ]; then '
+                        '  echo "fs.inotify.max_user_instances=$cap -- OK (>= 1024)"; '
+                        "  exit 0; "
+                        "fi; "
+                        'echo "fs.inotify.max_user_instances=1024" > /etc/sysctl.d/99-raptor-inotify.conf; '
+                        "sysctl -w fs.inotify.max_user_instances=1024 >/dev/null; "
+                        'echo "Raised fs.inotify.max_user_instances: $cap -> 1024 (persisted to /etc/sysctl.d/99-raptor-inotify.conf)"'
+                    ),
+                ],
+                sudo=True,
+                interactive=True,
+            ),
             _compose_up("14-monitoring/docker-compose.yml"),
         ],
     ),
@@ -2492,6 +3048,16 @@ def ensure_alertmanager_webhook(log: Logger):
     log.ok(f"  Wrote {webhook_file.relative_to(SCRIPT_DIR)} from ALERT_WEBHOOK_URL")
 
 
+def detect_docker_root_dir(log: Logger) -> str:
+    """Runtime fallback when DOCKER_ROOT_DIR is still blank (--init-env normally fills it in)."""
+    root = _docker_info_root_dir()
+    if root is None:
+        log.warning("  Could not detect DockerRootDir; falling back to /var/lib/docker "
+                    "— set DOCKER_ROOT_DIR in .env if that's wrong")
+        return ""
+    return root
+
+
 def ensure_raptor_network(log: Logger):
     network_name = _read_env_var("DOCKER_NETWORK", "raptor")
     log.step(f"Checking Docker network '{network_name}'...")
@@ -2608,6 +3174,19 @@ def run_module(
                 shell=step.shell,  # nosec B604 -- see rebuild branch above
                 interactive=step.interactive,
             )
+        if module.id == "14" and "compose" in step.cmd and "up" in step.cmd and not _read_env_var("DOCKER_ROOT_DIR", ""):
+            detected = detect_docker_root_dir(log)  # blank in .env -- auto-detect, same env_extra mechanism as HUGGINGFACE_TOKEN below
+            if detected:
+                step = Step(
+                    label=step.label,
+                    cmd=step.cmd,
+                    cwd=step.cwd,
+                    env_extra={**step.env_extra, "DOCKER_ROOT_DIR": detected},
+                    optional=step.optional,
+                    sudo=step.sudo,
+                    shell=step.shell,  # nosec B604 -- see rebuild branch above
+                    interactive=step.interactive,
+                )
         if module.id == "35" and "compose" in step.cmd and ("up" in step.cmd or "build" in step.cmd):
             # VIE01-376: docker-compose.yml's two services (text/voice) are
             # both profile-gated -- neither starts (nor builds) without an
@@ -3152,6 +3731,25 @@ def parse_args() -> argparse.Namespace:
         help="Restore from this specific backup archive instead of auto-picking the newest -- only valid together with -m <single id>, since it names one module's one backup file",
     )
     parser.add_argument(
+        "--check-first",
+        action="store_true",
+        help="With --restore: check every chosen archive (checksum + full read) before restoring any, "
+             "and restore exactly those; one failure restores nothing",
+    )
+    parser.add_argument(
+        "--seal-backups",
+        action="store_true",
+        help=f"Record the sha256 of backup archives that have none yet, e.g. ones from before checksums were "
+             f"kept (files modified in the last {SEAL_SETTLE_SECONDS}s are skipped); every sidecar records its "
+             "own as it writes them",
+    )
+    parser.add_argument(
+        "--check-backups",
+        action="store_true",
+        help="Check each module's newest archive without restoring: its recorded checksum and a full "
+             "decrypt + read (-m narrows; --restore-key for age-encrypted archives)",
+    )
+    parser.add_argument(
         "--backup",
         action="store_true",
         help="Trigger module(s)' backup now. -m <id[,id...]> backs up just those; omit -m to back up "
@@ -3182,6 +3780,16 @@ def resolve_modules(ids_str: str) -> list[Module]:
     return ordered
 
 
+def _export_build_info() -> None:
+    """Expose the checkout's identity to compose build args (13's /health); an exported value wins."""
+    def git(*a: str) -> str:
+        r = subprocess.run(["git", "-C", str(SCRIPT_DIR), *a], capture_output=True, text=True, check=False)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    os.environ.setdefault("RAPTOR_GIT_SHA", git("rev-parse", "HEAD") or "unknown")
+    os.environ.setdefault("RAPTOR_GIT_DESCRIBE", git("describe", "--tags", "--always", "--dirty") or "unknown")
+    os.environ.setdefault("RAPTOR_BUILD_TIME", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+
 def main():
     global UNIFIED_ENV
     args = parse_args()
@@ -3200,6 +3808,7 @@ def main():
         UNIFIED_ENV = p
 
     _apply_internal_port_mode()
+    _export_build_info()
     _apply_keycloak_tls_mode()
 
     if args.init_env:
@@ -3371,11 +3980,34 @@ def main():
             print(f"{C.RED}No module has backup/restore configured yet{C.RESET}")
             sys.exit(1)
         restore_log = Logger(Path(args.log) if args.log else None)
-        results = {}
-        for module in restore_targets:
-            results[module.id] = restore_module(module, key_path, restore_file, restore_log)
+        ok = restore_all(restore_targets, key_path, restore_file, restore_log, check_first=args.check_first)
         restore_log.close()
-        sys.exit(0 if all(results.values()) else 1)
+        sys.exit(0 if ok else 1)
+
+    if args.seal_backups or args.check_backups:
+        targets = (resolve_modules(args.modules) if args.modules
+                   else [m for m in MODULES if m.restore is not None])
+        targets = [m for m in targets if m.restore is not None]
+        if not targets:
+            print(f"{C.RED}No module has backup/restore configured{C.RESET}")
+            sys.exit(1)
+        sums_log = Logger(Path(args.log) if args.log else None)
+        if args.seal_backups:
+            by_dir: dict[Path, list[str]] = {}
+            for m in targets:
+                by_dir.setdefault(_backup_dest(m), []).append(m.restore.backup_prefix)
+            ok = True
+            for d, prefixes in by_dir.items():
+                try:
+                    seal_backups(d, prefixes, sums_log)
+                except PermissionError:
+                    ok = False                 # already logged per file
+        else:
+            key_path = Path(args.restore_key) if args.restore_key else None
+            results = [check_backup(m, key_path, sums_log) for m in targets]     # every module, not the first failure
+            ok = all(results)
+        sums_log.close()
+        sys.exit(0 if ok else 1)
 
     if args.backup:
         if args.modules:
@@ -3472,5 +4104,13 @@ def main():
     sys.exit(0 if all(results.values()) else 1)
 
 
+def _exit_on_sigterm(sig, _frame):
+    # SystemExit runs the finally/except blocks (temp-dir cleanup, 01's recovery log);
+    # the default action skips them. SIGHUP: the terminal running it closed
+    sys.exit(128 + sig)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    signal.signal(signal.SIGHUP, _exit_on_sigterm)
     main()

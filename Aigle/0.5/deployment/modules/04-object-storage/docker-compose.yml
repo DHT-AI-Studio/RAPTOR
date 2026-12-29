@@ -1,6 +1,8 @@
 services:
   app:
-    build: .
+    build:
+      context: ..
+      dockerfile: 04-object-storage/Dockerfile
     image: raptor/asset-management:${RAPTOR_VERSION}
     container_name: raptor-asset-management-${RAPTOR_VERSION}
     ports:
@@ -11,6 +13,8 @@ services:
         required: false
     environment:
       - TZ=${TIMEZONE}
+      - TRACING_ENABLED=${TRACING_ENABLED:-true}
+      - OTLP_TRACES_ENDPOINT=${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       - POSTGRES_DB=asset_management
       # GD-1 / VIE01-246: shared secret Module 33 presents as X-Internal-Token
       # on DELETE /internal/gdpr/user/{user_id}. Set explicitly here (not just
@@ -26,8 +30,6 @@ services:
       raptor:
         aliases:
           - raptor-asset-management
-    volumes:
-      - ./asset_management:/app/asset_management:ro
     depends_on:
       seaweedfs-s3:
         condition: service_healthy
@@ -71,6 +73,26 @@ services:
             - driver: nvidia
               device_ids: ["${THUMBNAIL_GPU:-0}"]
               capabilities: [gpu]
+
+  # Restarts thumbnail-worker when its nvidia-smi healthcheck goes unhealthy (stale NVML).
+  # NOTE: docker.sock grants root-equivalent host control; this only inspects/restarts.
+  thumbnail-gpu-watchdog:
+    image: docker:cli
+    container_name: raptor-thumbnail-gpu-watchdog-${RAPTOR_VERSION}
+    restart: unless-stopped
+    environment:
+      - WATCH_CONTAINERS=raptor-thumbnail-worker-${RAPTOR_VERSION}
+      - CHECK_INTERVAL=30
+      - RECOVER_COOLDOWN=90
+      - TZ=${TIMEZONE:-Asia/Taipei}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./nvidia-gpu-watchdog.sh:/watchdog.sh:ro
+    entrypoint: ["/bin/sh", "/watchdog.sh"]
+    networks:
+      raptor:
+        aliases:
+          - raptor-thumbnail-gpu-watchdog
 
   seaweedfs-master1:
     image: chrislusf/seaweedfs:4.32

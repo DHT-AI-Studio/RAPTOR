@@ -47,6 +47,20 @@ async def test_ollama_only_model_is_called_with_engine(client, upstream):
     assert call["engine"] == "ollama" and "model_version" not in call
 
 
+async def test_num_ctx_is_sent_only_with_the_default_text_model(make_client, upstream):
+    client = await make_client(make_settings(default_text_num_ctx=4096))
+    await client.post("/inference/text/translate", json={"input": "x", "options": {"target_language": "en"}})
+    assert upstream.infer_calls[-1]["options"]["num_ctx"] == 4096
+    await client.post("/inference/text/translate",
+                      json={"model": "gemma3:4b", "input": "x", "options": {"target_language": "en"}})
+    assert "num_ctx" not in upstream.infer_calls[-1]["options"]
+
+
+async def test_no_num_ctx_when_unconfigured(client, upstream):
+    await client.post("/inference/text/translate", json={"input": "x", "options": {"target_language": "en"}})
+    assert "num_ctx" not in upstream.infer_calls[-1]["options"]
+
+
 async def test_think_blocks_are_stripped(client, upstream):
     upstream.responses = ["<think>\nhmm\n</think>\n\nHello"]
     resp = await client.post("/inference/text/complete", json={"input": "x"})

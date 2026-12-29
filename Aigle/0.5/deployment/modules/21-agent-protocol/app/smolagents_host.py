@@ -41,11 +41,12 @@ def get_ollama_model() -> OpenAIModel:
     model_name    = os.environ.get("OLLAMA_MODEL", "gemma4:12b")
     inference_url = os.environ.get("INFERENCE_URL", "http://raptor-ai-lifecycle-api:8010")
     think         = os.environ.get("LLM_THINK", "false").lower() == "true"
+    num_ctx       = int(os.environ.get("LLM_NUM_CTX", "262144"))
     return OpenAIModel(
         model_id=model_name,
         api_base=f"{inference_url}/v1",
         api_key="not-needed",
-        extra_body={"engine": "ollama", "think": think},  # model_name isn't MLflow-registered; see /v1's engine fallback
+        extra_body={"engine": "ollama", "think": think, "num_ctx": num_ctx},  # model_name isn't MLflow-registered; see /v1's engine fallback
     )
 
 

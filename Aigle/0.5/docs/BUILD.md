@@ -18,7 +18,7 @@ Read this section **before** starting any setup.
 
 | Host role                                                                       | Minimum requirement                                                                                    | Notes                                                                                                                                                                                                                          |
 | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **CPU core host** (infrastructure + APIs: modules 01–06, 13–15, 21–22, 24, 27, 29, 33, 36) | 16 CPU cores, 64 GB RAM, 500 GB+ SSD                                                                   | Runs Kafka (6 containers), Redis standalone (cluster mode is opt-in, see below), PostgreSQL, SeaweedFS+LakeFS, Keycloak, API/reasoning services, ArcadeDB, MCP, doc-processing-agent, privacy-compliance-service, grpc-gateway. **Guardrail (23), Personal DB (25) and Memory (26) are GPU-reserving — see the GPU host row, not this one** (a prior version of this table miscategorized them here). Module 22 is still a placeholder — don't start it. Modules 19/20 are deprecated (§Deprecated Modules in the root README) — don't start them either. Module 18 needs a GPU — see the row below, not this one. |
+| **CPU core host** (infrastructure + APIs: modules 01–06, 13–15, 21–22, 24, 27, 29, 33, 36) | 16 CPU cores, 64 GB RAM, 500 GB+ SSD                                                                   | Runs Kafka (6 containers), Redis standalone (cluster mode is opt-in, see below), PostgreSQL, SeaweedFS+LakeFS, Keycloak, API/reasoning services, ArcadeDB, MCP, doc-processing-agent, privacy-compliance-service, grpc-gateway. **Guardrail (23), Personal DB (25) and Memory (26) are GPU-reserving — see the GPU host row, not this one** (a prior version of this table miscategorized them here). Modules 19/20 are deprecated (§Deprecated Modules in the root README) — don't start them either. Module 18 needs a GPU — see the row below, not this one. |
 | **GPU host(s)** (modules 04¹, 07–12, 16, 18, 23, 25, 26, 34)                                  | NVIDIA GPU with**CUDA 12.8+ driver**, 24 GB+ VRAM; 64 GB RAM                                     | GPU stack targets sm_120 (Blackwell / RTX 50-series): torch 2.7.1 cu128, PaddlePaddle 3.3.0 cu129. Older GPUs (sm_8x/sm_90) work with the same wheels. (Module 17 also reserves a GPU but is deprecated — don't start it.) Module 35 is a special case: its default `--profile text` has no GPU reservation at all, only `--profile voice` does — see §2's module-35 audit. |
 | — module 11 (video)                                                            | **36 GB+ VRAM recommended**                                                                      | InternVL frame description;`MAX_MEMORY_PER_GPU=36GiB` cap (shared with module 10)                                                                                                                                            |
 | **NFS server**                                                            | Any host/appliance exporting NFSv4 (port 2049), 1 TB+ recommended                                      | Module 01 provides a containerized NFS server, or use a native/appliance NFS                                                                                                                                                   |
@@ -59,7 +59,7 @@ deployment, §5) or split across machines (multi-host deployment, §6).
 | any host → whichever host runs Guardrail (23) / Personal DB (25) / Memory (26) / Privacy Compliance (33) | 8023, 8025, 8026, 8033 — these modules are **GPU-reserving (23/25/26) or CPU (33)**, and can end up on either the core host or a GPU host depending on topology; only reachable cross-host after setting `INTERNAL_BIND_IP` to that host's private LAN IP (see §6.1 rule 4) |
 | core host → AI-lifecycle GPU host        | 8010 (AI Lifecycle API)                                                                                                                                                     |
 | core host → search GPU host              | 8843 (Query Orchestrator — published host port, container listens on 8000)                                                                                                             |
-| clients → core host                      | 8012 (API Gateway), 8021 (chat), 8843 (query orchestrator), 8030 (A2A), 8027 (MCP Server), 8290 (doc-processing-agent), 3000 (demo frontend — **note**: Grafana on module 14 also defaults to 3000; running both on the same host needs one of `PORT_GRAFANA` / `DEMO_PORT` changed) |
+| clients → core host                      | 8012 (API Gateway, also A2A at `/api/<version>/a2a/*`), 8021 (chat), 8843 (query orchestrator), 8027 (MCP Server), 8290 (doc-processing-agent), 3000 (demo frontend — **note**: Grafana on module 14 also defaults to 3000; running both on the same host needs one of `PORT_GRAFANA` / `DEMO_PORT` changed) |
 | clients → whichever host runs module 34/35/36 | 8035 (realtime-audio WebSocket) + 8044 (realtime-audio gRPC `AudioChat`), 8036 (inference-service), 8825 (grpc-gateway) + 9825 (grpc-gateway metrics) — all publish on all interfaces by default (§3.1), same as the core-host gateway modules above |
 
 Deprecated modules' ports (6333/6334 Qdrant, OpenSearch/hybrid-search-API, 8844 graph-service) are omitted above — see the root README's Deprecated Modules section. They're still technically reachable if you start those containers, but nothing in the live pipeline calls them.
@@ -207,9 +207,10 @@ network (e.g. `POSTGRES_PORT`, `REDIS_PORT`) — these are deliberately not
 tied to any host-published value and shouldn't be treated as something a
 deployer needs to tune.
 
-**Internal services bind to `INTERNAL_BIND_IP`.** Modules 23
-(Guardrail), 25 (Personal DB), 26 (Memory) and 33 (Privacy Compliance) are
-internal-only: their compose files map
+**Internal services bind to `INTERNAL_BIND_IP`.** Modules 21 (Agent Protocol,
+8030 and its sub-agents 52001-52006), 23 (Guardrail), 25 (Personal DB),
+26 (Memory) and 33 (Privacy Compliance) are internal-only, and so is 05's Kafka
+EXTERNAL listener (19092-19094, no authentication): their compose files map
 `${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_X}:<container-port>`, so by default
 their `PORT_*` is reachable from the docker host itself (curl, debugging) but
 not from other machines. Other containers never use these host ports — they
@@ -217,7 +218,7 @@ call the service over the `raptor` network (e.g.
 `http://raptor-guardrail-service:8026`). Set `INTERNAL_BIND_IP` only for a
 multi-host deployment (§6.1). Gateway-facing modules (13, and 22/27/29/34/35/36
 for now) still publish on all interfaces. For development, `EXPOSE_INTERNAL_PORTS=true`
-in `.env` switches 23/25/26/33 back to the original (pre-internal-binding) mode — published
+in `.env` switches 21/23/25/26/33, 05's Kafka and 07's MLflow back to the original (pre-internal-binding) mode — published
 on all interfaces, so `http://<host-ip>:<PORT_X>` works from other machines.
 `build.py` applies it by exporting `INTERNAL_BIND_IP=0.0.0.0` to its compose
 calls; for a manual `docker compose` run, set `INTERNAL_BIND_IP=0.0.0.0`
@@ -246,7 +247,7 @@ current list of what still needs a real value.
 | NFS               | `NFS_SERVER`, `NFS_BASE_PATH`, `NFS_EXPORT`, `NFS_AIML_TMP_PATH`, `NFS_AIML_DATA_PATH`, `NFS_MEDIA_TMP_PATH`                                                                                                                                                                                    | NFS server IP and export paths (§2)                                                                                                                                                                                                                                                               |
 | Inference         | `OLLAMA_HOST=http://<ollama_ip>:11434`                                                                                                                                                                                                                                                                    | Ollama server URL;`LLM_BASE_URL` / `OLLAMA_API_BASE` derive from it. Point `LLM_BASE_URL` at vLLM `/v1` instead where desired                                                                                                                                                              |
 | Models            | `LLM_MODEL`, `INFERENCE_MODEL`, `VIDEO/AUDIO/DOCUMENT_INFERENCE_MODEL`, `IMAGE/VIDEO_VLM_MODEL_PATH`, `CHAT_LLM_MODEL`, `QO_INFERENCE_MODEL`, `CONTEXTUALIZE_MODEL_NAME`, `RERANKER_TEMPERATURE`                                                                                            | Model selection (must exist on the inference server)                                                                                                                                                                                                                                               |
-| Credentials       | `REDIS_PASSWORD`, `POSTGRES_PASSWORD`, `OPENSEARCH_PASSWORD`, `NEO4J_PASSWORD`, `LAKEFS_*_KEY`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, Keycloak admin vars, `MCP_KEYCLOAK_USERNAME`/`MCP_KEYCLOAK_PASSWORD` (module 27's service account), `GRAFANA_ADMIN_PASSWORD`, `HF_TOKEN`, `GD_INTERNAL_TOKEN` (shared GDPR-erasure token across 04/13/25/26/33/35), `GD_CONTROLLER_NAME` (legal org name, module 33's GDPR records) | Replace every`<your_...>` placeholder                                                                                                                                                                                                                                                            |
+| Credentials       | `REDIS_PASSWORD`, `POSTGRES_PASSWORD`, `OPENSEARCH_PASSWORD`, `NEO4J_PASSWORD`, `LAKEFS_*_KEY`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, Keycloak admin vars, `MCP_KEYCLOAK_USERNAME`/`MCP_KEYCLOAK_PASSWORD` (module 27 over stdio only, your own account; leave empty on a deployed server), `GRAFANA_ADMIN_PASSWORD`, `HF_TOKEN`, `GD_INTERNAL_TOKEN` (shared GDPR-erasure token across 04/13/25/26/33/35), `GD_CONTROLLER_NAME` (legal org name, module 33's GDPR records) | Replace every`<your_...>` placeholder                                                                                                                                                                                                                                                            |
 | Cross-module URLs | `KAFKA_BOOTSTRAP_SERVERS`, `REDIS_HOST`, `POSTGRES_HOST`, `S3_ENDPOINT`/`S3_PUBLIC_URL`, `LAKEFS_ENDPOINT`, `ASSET_MANAGEMENT_URL`, `INFERENCE_URL` (module 07's AI Lifecycle API — consumed indirectly by 09/11/12/22/26; **not** `AI_MODEL_LIFECYCLE_URL`, which is a dead/unused leftover key), `QUERY_ORCHESTRATOR_URL`, `GUARDRAIL_URL` (module 07/13 → module 23, disabled by default), `KEYCLOAK_URL`, `GATEWAY_TRAINING_SERVICE_URL`        | Single host: keep docker-alias defaults**except** `S3_PUBLIC_URL` and `GATEWAY_TRAINING_SERVICE_URL` — both ship with a literal `<host_ip>` baked into the URL and need editing even for a single-host deploy. Multi-host: replace the rest with host IPs + published ports too (§6) — remember `LAKEFS_ENDPOINT`'s published port is `8001` and `QUERY_ORCHESTRATOR_URL`'s is `8843`, not the containers' internal `8000`. (`QDRANT_HOST`/`GRAPH_SERVICE_URL` still exist as vars but are unused — modules 17/19/20 are deprecated, see the root README.) |
 | Mail (module 06)  | `SMTP_HOST/PORT/USER/PASSWORD/FROM/...`                                                                                                                                                                                                                                                                   | Optional e-mail notifications                                                                                                                                                                                                                                                                      |
 | Tuning            | `MEMORY_TTL`, `MEMORY_CONTEXT_WINDOW`, `REQUEST_TIMEOUT`, `CROSS_SERVICE_TIMEOUT`, `DOCUMENT_ANALYSIS_CONTEXTUAL_BATCH_SIZE`, `SUMMARY_MAX_TOKENS`, `DOCUMENT_ANALYSIS_MAX_CHUNK_TOKENS`, `VIDEO_GRAPH_CPU_LIMIT/MEMORY_LIMIT`, `MAX_MEMORY_PER_GPU`                                      | Defaults are sane; adjust per hardware                                                                                                                                                                                                                                                             |
@@ -298,6 +299,8 @@ Keep every `.env.example` in sync when adding/removing keys (see §9).
 
 ## 4. Build & Deploy Commands
 
+Deploy a release from its tag (`git fetch --tags && git checkout v0.5.1`), not from a moving branch. `GET /health` reports what the gateway was built from: on a tagged checkout, `git_describe` is the tag name. Anything else means the gateway was built from an untagged commit (`v0.5.1-3-g<sha>`) or from a tree with uncommitted changes (`-dirty`).
+
 ```bash
 cd RAPTOR/Aigle/0.5                # release root, wherever you cloned the repo
 
@@ -336,6 +339,25 @@ Notes:
 - All stacks join the external `raptor` Docker bridge network; `build.py` creates
   it if missing.
 
+### 4.1 Recover automatically after a reboot
+
+Docker restarts the containers by itself after a reboot (`restart: unless-stopped`), but all at once, not in dependency order. A container that mounts module 01's NFS export and starts before 01 is ready can fail to start or wait on the mount, and Docker does not start a failed one again. `bash deploy.sh --restart -e 16,17,19,20` fixes that by stopping every module in reverse order and starting them again in order.
+
+`deployment/systemd/` runs that command once at boot, as root, so 01's NFS initialization does not stop for a sudo password. It is opt-in, and `build.py` never installs it.
+
+```bash
+sudo bash deployment/systemd/install.sh                  # default selection: -e 16,17,19,20
+sudo bash deployment/systemd/install.sh -m 01,02,03,04   # or this host's own -m / -e list
+sudo systemctl start raptor-autostart                    # run it once now, without a reboot
+journalctl -u raptor-autostart -f                        # also written to deployment/modules/logs/autostart.log
+sudo bash deployment/systemd/install.sh --remove
+```
+
+- It waits for Docker and the network, then 30 seconds, then restarts the selected modules, which takes several minutes. Raptor is unavailable until it finishes.
+- It runs the checkout and `.env` as they are at boot. A host left on a test branch comes back on that branch.
+- It never rebuilds an image, and it only touches the containers in Raptor's own compose files; other containers on the host are left alone.
+- It needs Python 3.10 or newer as the system `python3`; `install.sh` checks this.
+
 ## 5. Single-Host Deployment (evaluation)
 
 ```bash
@@ -358,7 +380,9 @@ creates 6 users — `test_basicuser`, `test_standarduser`, `dht_developer`,
 `test_training`, `test_nontraining`, `service-account-raptor` — but every one
 of them is imported with **no credentials set**. `POST /api/{version}/sso/login`
 fails for all of them until an admin sets a password; nothing else about the
-deployment is broken.
+deployment is broken. `dht_developer` holds every admin realm role, `gdpr-admin`
+(erase any user) included, so on a host reachable from outside either leave it
+without a password or give it a strong one.
 
 **Set a password for one of the seeded users** (Keycloak Admin Console —
 there's no REST endpoint for this in module 06's own API, only for creating a
@@ -397,7 +421,8 @@ ADMIN_TOKEN=$(curl -s -X POST http://<host>:8800/SSO/login \
 #      - SMTP_HOST set: emailVerified=false, and the user is created with
 #        requiredActions=["VERIFY_EMAIL","UPDATE_PASSWORD"] (app/keycloak/user.py's
 #        user_create_api_basic). A direct-grant (password) login then fails with
-#        400 "Account is not fully set up" until those are cleared -- there is
+#        401 "Invalid credentials" (the gateway log shows Keycloak's "Account is
+#        not fully set up") until those are cleared -- there is
 #        no REST endpoint for that; it has to go through Keycloak's own
 #        email-verification link + the account console's forced password
 #        change, or be cleared by hand in the admin console (Users → the user →
@@ -480,7 +505,7 @@ Example IP plan (replace with your own):
 | `nfs-host`    | `10.0.0.10` | NFS server                                  | 01 (or native NFS)                           |
 | `ollama-host` | `10.0.0.11` | Ollama (may be an existing external server) | Ollama`:11434`                             |
 | `vllm-host`   | `10.0.0.12` | vLLM (GPU, optional)                        | vLLM OpenAI server`:8000`                  |
-| `core-host`   | `10.0.0.20` | CPU infrastructure + APIs                   | 02, 03, 04¹, 05, 06, 13, (14), 15, 21, 24, 27, 29, 33, 36 (skip 22 — placeholder; skip 19/20 — deprecated) |
+| `core-host`   | `10.0.0.20` | CPU infrastructure + APIs                   | 02, 03, 04¹, 05, 06, 13, (14), 15, 21, 22, 24, 27, 29, 33, 36 (skip 19/20 — deprecated) |
 | `gpu-host-1`  | `10.0.0.31` | GPU — media A                              | 07, 08 (build), 09, 10                       |
 | `gpu-host-2`  | `10.0.0.32` | GPU — media B                              | 08 (build), 11, 12                           |
 | `gpu-host-3`  | `10.0.0.33` | GPU — training & search                    | 16, 18                                       |
@@ -501,7 +526,8 @@ Ground rules:
    (26) / Privacy Compliance (33) — `gpu-host-4` in the table above, or
    `core-host` if you keep them on CPU hardware instead — set
    `INTERNAL_BIND_IP` to that host's **private LAN IP** so other hosts can
-   reach them; its default `127.0.0.1` keeps 23/25/26/33 host-only.
+   reach them; its default `127.0.0.1` keeps 23/25/26/33 host-only. The core
+   host needs the same for Kafka (19092-19094), which GPU-host workers connect to.
    Never use `0.0.0.0` on an untrusted network, and firewall these ports to
    the hosts that actually need them.
 
@@ -571,6 +597,7 @@ CHAT_LLM_MODEL=<model-name>
 ```bash
 # deployment/modules/.env:
 HOST_IP=10.0.0.20
+INTERNAL_BIND_IP=10.0.0.20                                        # GPU-host workers reach Kafka (19092-19094) on it
 NFS_SERVER=10.0.0.10
 OLLAMA_HOST=http://10.0.0.11:11434
 bash deploy.sh -m 02,03,04,05,06,13,15,21,24,27,29,33,36         # add 14 for monitoring; skip 16/18/23/25/26/34/35 (GPU, see §6.1/§6.6), 19/20/22

@@ -52,7 +52,7 @@ class TKGWindow(BaseModel):
 
 # Contract v2 fields the plan defines that this deployment does not serve yet (capabilities lists them as
 # unsupported). A v2 request giving one a value is refused, never silently ignored.
-V2_UNSUPPORTED = ("as_of",)
+V2_UNSUPPORTED: tuple[str, ...] = ()       # contract fields this deployment refuses by name (none now)
 
 
 class TKGRequest(BaseModel):
@@ -102,7 +102,10 @@ class TKGRequest(BaseModel):
     # contract.check_v2 (structured 400s); see app.temporal.reference.
     reference: Any = None
     reference_relations: Any = None
-    as_of: Any = None                      # V2_UNSUPPORTED -- accepted only to be refused by name
+    # §5.1 / §5.9 (v2): the time the question is asked as of -- an ISO date or timestamp, default the time of
+    # the request. It is returned in every v2 response; it is not evidence: an ongoing fact is never made
+    # certain by a later as_of (its confirmation is the evidence's own time, confirmed_active_at).
+    as_of: Any = None
     # P21 (v2): only these sources' facts -- a list of source version ids (contract.check_source_filter)
     source_filter: Any = None
 
@@ -127,6 +130,10 @@ class TKGResponse(BaseModel):
     # P16: how `reference` was resolved -- status resolved | ambiguous | not_found | undated, the event's fact,
     # and the candidates of an ambiguous one. Unless resolved, no facts are returned.
     reference: dict[str, Any] | None = None
+    # v2, with a window or a reference: the matched facts that could not be classified -- unreadable or
+    # contradictory dates, [{fact_id, reason}]. Never reported as certain; kept only by `match: any`.
+    invalid_facts: list[dict[str, Any]] | None = None
+    as_of: str | None = None               # v2: the request's as_of (UTC), or the time it was answered
 
 
 # ------------------------------------------------------------------ graphrag

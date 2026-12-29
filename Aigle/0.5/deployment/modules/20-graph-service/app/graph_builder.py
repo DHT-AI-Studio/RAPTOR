@@ -32,6 +32,7 @@ _CHAT_MODEL   = os.getenv("CHAT_MODEL_NAME", "gemma4:12b")
 # not the OpenAI-compat surface.
 _INFERENCE_URL = os.getenv("INFERENCE_URL", "http://raptor-ai-lifecycle-api:8010")
 _INFERENCE_THINK = os.getenv("INFERENCE_THINK", "false").lower() == "true"
+_INFERENCE_NUM_CTX = int(os.getenv("INFERENCE_NUM_CTX", "262144"))
 
 
 async def _call_llm_via_07(messages: list, timeout: float = 90.0) -> str:
@@ -43,7 +44,7 @@ async def _call_llm_via_07(messages: list, timeout: float = 90.0) -> str:
                 "engine": "ollama",
                 "model_name": _CHAT_MODEL,
                 "data": {"messages": messages},
-                "options": {"temperature": 0.0, "think": _INFERENCE_THINK},
+                "options": {"temperature": 0.0, "num_ctx": _INFERENCE_NUM_CTX, "think": _INFERENCE_THINK},
             },
         )
         resp.raise_for_status()

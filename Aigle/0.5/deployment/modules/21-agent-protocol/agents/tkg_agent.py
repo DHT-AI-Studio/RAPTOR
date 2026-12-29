@@ -25,6 +25,7 @@ from a2a.utils import get_message_text, new_agent_text_message
 from a2a_helpers import pack_result, unpack_request
 from loguru import logger
 from models import GraphResult, TKGRequest
+from raptor_tracing import instrument_asgi
 
 PORT = 52004
 
@@ -49,30 +50,40 @@ def _ensure_database(personal_db_url: str, branch_id: str) -> None:
         logger.warning("[TKG] module 25 db init failed for {}: {}", branch_id, exc)
 
 
-def _do_tkg(req: TKGRequest) -> GraphResult:
-    personal_db_url = os.environ.get("PERSONAL_DB_SERVICE_URL", "http://raptor-personal-db-service:8000")
-    body: dict = {
-        "query":           req.query,
-        "max_depth":       req.max_depth,
-        "limit":           50,
-        "score_threshold": req.score_threshold,
-    }
-    if req.time_start:
-        body["time_start"] = req.time_start
-    if req.time_end:
-        body["time_end"] = req.time_end
+# what a Module 18 contract-v2 request may set (§5.9); the query, limits and source scope are this agent's
+_CONTRACT_FIELDS = ("window", "timezone", "match", "relations", "certainty", "keywords", "reference",
+                    "reference_relations", "as_of", "timeline_id")
+TKG_LIMIT = 50
+
+
+def tkg_body(req: TKGRequest) -> dict:
+    """TMP-10 (P09): Module 25's request, always contract v2 (§5.9) -- Module 18's v2 request as its base, or
+    the same shape built from a fallback planner's fields. Ranked by relevance, so the one page this agent
+    reads holds the best matches; `complete` then says whether there were more."""
+    body: dict = {"version": 2, "query": req.query, "max_depth": req.max_depth, "limit": TKG_LIMIT,
+                  "score_threshold": req.score_threshold, "sort": "relevance"}
+    if req.contract:
+        body.update({k: v for k, v in req.contract.items() if k in _CONTRACT_FIELDS and v not in (None, [], {})})
+    else:
+        if req.time_start or req.time_end:
+            body["window"] = {"start": req.time_start, "end": req.time_end}
+        if req.keywords:
+            body["keywords"] = req.keywords
+        if req.match:
+            body["match"] = req.match
+        if req.reference and req.reference_relations:
+            # P16: Module 25 resolves the event, or says why it can't
+            body.update({"reference": {"text": req.reference}, "reference_relations": req.reference_relations})
     if req.entity:
         body["entity"] = req.entity
-    if req.keywords:
-        body["keywords"] = req.keywords
-    if req.match:
-        body["match"] = req.match
-    if req.reference and req.reference_relations:
-        # P16: a reference event is a contract-v2 feature (Module 25 resolves it, or says why it can't)
-        body.update({"version": 2, "reference": {"text": req.reference},
-                     "reference_relations": req.reference_relations})
     if req.source_filter:
-        body.update({"version": 2, "source_filter": req.source_filter})       # P21: these sources only
+        body["source_filter"] = req.source_filter                              # P21: these sources only
+    return body
+
+
+def _do_tkg(req: TKGRequest) -> GraphResult:
+    personal_db_url = os.environ.get("PERSONAL_DB_SERVICE_URL", "http://raptor-personal-db-service:8000")
+    body = tkg_body(req)
     branch_id = req.branch_id or ""
     reference: dict | None = None
     _ensure_database(personal_db_url, branch_id)
@@ -129,7 +140,7 @@ def _do_tkg(req: TKGRequest) -> GraphResult:
     claims: list[dict] = []
     if os.environ.get("TKG_GROUNDED_ANSWERS", "true").lower() != "false":
         summary, claims = grounded_claims.grounded_summary(req.query, facts, complete, reference,
-                                                           personal_db_url, branch_id)
+                                                           personal_db_url, branch_id, body.get("timezone"))
         if reference and reference.get("fact"):
             summary = f"Relative to: {grounded_claims.evidence_line(reference['fact'])}\n{summary}"
     else:
@@ -194,9 +205,10 @@ def _do_tkg(req: TKGRequest) -> GraphResult:
 
 
 def _maybe(t: dict) -> str:
-    """P16: a fact whose dates allow the requested relation to the reference event without proving it."""
-    vs_ref = (t.get("allen") or {}).get("reference") or {}
-    return " [possibly]" if vs_ref.get("certainty") == "possible" else ""
+    """A fact whose dates allow the requested relation, to the window or to the reference event, without proving it."""
+    allen = t.get("allen") or {}
+    uncertain = "possible" in (allen.get("certainty"), (allen.get("reference") or {}).get("certainty"))
+    return " [possibly]" if uncertain else ""
 
 
 def _reference_triple(reference: dict) -> dict:
@@ -242,9 +254,11 @@ def _summarise(query: str, triples: list[dict]) -> str:
     inference_url = os.environ.get("INFERENCE_URL", "http://raptor-ai-lifecycle-api:8010")
     model = os.environ.get("OLLAMA_MODEL", "gemma4:12b")
     think = os.environ.get("INFERENCE_THINK", "false").lower() == "true"
+    num_ctx = int(os.environ.get("INFERENCE_NUM_CTX", "262144"))
     text = "\n".join(f"  {'REFERENCE EVENT: ' if t.get('reference') else ''}"
                      f"{t['subject']} --[{t['predicate']}]--> {t['object']}{_dates(t)}{_maybe(t)}" for t in triples[:20])
     relative = any(t.get("reference") for t in triples)
+    possibly = any(_maybe(t) for t in triples[:20])
     try:
         with httpx.Client(timeout=30.0) as client:
             resp = client.post(
@@ -258,9 +272,11 @@ def _summarise(query: str, triples: list[dict]) -> str:
                         "State each date exactly as precisely as it is given: '2024-07' is July 2024, "
                         "not 1 July; '2008' is the year 2008."
                         + (" The REFERENCE EVENT is what the question is relative to; the other lines were "
-                           "selected by their time relation to it. A line marked [possibly] has dates that allow "
-                           "that relation without proving it: say so, never state it as certain." if relative else "")}],
+                           "selected by their time relation to it." if relative else "")
+                        + (" A line marked [possibly] has dates that allow the asked time relation without "
+                           "proving it: say so, never state it as certain." if possibly else "")}],
                     "temperature": 0.0,
+                    "num_ctx": num_ctx,
                     "think": think,
                 },
             )
@@ -307,7 +323,7 @@ class TKGExecutor(AgentExecutor):
 agent_card = AgentCard(
     name="tkg_agent",
     description="Temporal Knowledge Graph via Module 25 (ArcadeDB, per-user isolated). Entity relationships with time-range filtering.",
-    version="0.5.0",
+    version="0.5.1",
     url=f"http://raptor-tkg-agent:{PORT}",
     defaultInputModes=["text"],
     defaultOutputModes=["text"],
@@ -325,4 +341,4 @@ if __name__ == "__main__":
     handler = DefaultRequestHandler(agent_executor=TKGExecutor(), task_store=InMemoryTaskStore())
     app = A2AStarletteApplication(agent_card, handler)
     logger.info("TKGAgent starting on port {}", PORT)
-    uvicorn.run(app.build(), host="0.0.0.0", port=PORT)
+    uvicorn.run(instrument_asgi(app.build(), "tkg-agent"), host="0.0.0.0", port=PORT)

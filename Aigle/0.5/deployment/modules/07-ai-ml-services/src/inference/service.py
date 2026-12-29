@@ -54,6 +54,8 @@ from .registry import validate_selector
 from .spec import LIMIT_TAGS, RUNTIME_OLLAMA, ModelSpec, canonicalize_task, parse_limit
 from .structured import OutputContract, output_contract
 
+UNREGISTERED_TTL_S = 3600.0  # how long a model MLflow doesn't know skips the registry lookup; 07's register endpoints clear it
+
 logger = logging.getLogger(__name__)
 
 
@@ -93,6 +95,8 @@ class InferenceService:
         self._stats_lock = threading.Lock()
         # (model_name, model_version, model_alias) → {"version", "tags"}；測試可替換
         self._resolver: Callable[..., dict[str, Any]] | None = None
+        # model_name -> (monotonic time MLflow said it doesn't exist, whether the daemon was seen to have it)
+        self._unregistered: dict[str, tuple[float, bool]] = {}
         self._engine_configs: dict[str, dict[str, Any]] = {}
         reaper_cfg: dict[str, Any] = {}
         try:
@@ -406,31 +410,36 @@ class InferenceService:
         model_alias: str | None = None,
     ) -> ModelSpec:
         validate_selector(model_version, model_alias)
+        # engine="ollama" always falls back; no engine only when the daemon already has the tag
+        explicit = engine == RUNTIME_OLLAMA
+        may_fall_back = (explicit or engine is None) and model_version is None and model_alias is None
+        seen = self._unregistered.get(model_name) if may_fall_back else None
+        if seen is not None and time.monotonic() - seen[0] < UNREGISTERED_TTL_S and (explicit or seen[1]):
+            return self._ollama_fallback_spec(model_name, task, log=False)
         try:
             info = self._resolve(model_name, model_version, model_alias)
         except ModelNotFoundError as e:
             # 只有「模型本身不存在」且未指定版本 selector 才走 ollama fallback；
             # 指定的版本 / alias 不存在、或 registry 無法連線時照實回報
-            if (engine == RUNTIME_OLLAMA and type(e) is ModelNotFoundError
-                    and model_version is None and model_alias is None):
-                return self._ollama_fallback_spec(model_name, task)
+            if may_fall_back and type(e) is ModelNotFoundError:
+                on_daemon = get_adapter(RUNTIME_OLLAMA, configs=self._engine_configs).has_model(model_name)
+                if explicit or on_daemon:
+                    self._unregistered[model_name] = (time.monotonic(), on_daemon)
+                    return self._ollama_fallback_spec(model_name, task)
             raise
+        self._unregistered.pop(model_name, None)
 
         version = str(info.get("version", "0"))
         tags = info.get("tags", {}) or {}
         return ModelSpec.from_mlflow_tags(model_name=model_name, version=version, tags=tags)
 
-    def _ollama_fallback_spec(self, model_name: str, task: str | None) -> ModelSpec:
-        # 舊架構（0.3）行為：MLflow 查不到時，若呼叫端明確聲明
-        # engine="ollama"，退回把 model_name 當成 Ollama daemon 上的
-        # 原生 tag 直接嘗試（OllamaAdapter 會視 auto_pull 設定決定
-        # 是否自動 pull）。只在呼叫端明確要求 ollama 時觸發，不影響
-        # 一般（未帶 engine）呼叫仍然要求先在 MLflow 註冊過。
-        logger.warning(
-            f"model '{model_name}' not in MLflow registry; engine='ollama' was "
-            f"explicitly requested, falling back to treating model_name as a raw "
-            f"Ollama tag on the daemon"
-        )
+    def forget_unregistered(self) -> None:
+        self._unregistered.clear()
+
+    def _ollama_fallback_spec(self, model_name: str, task: str | None, *, log: bool = True) -> ModelSpec:
+        # MLflow 查不到時把 model_name 當成 Ollama daemon 上的原生 tag（_spec_from_registry 決定何時可退回）
+        if log:
+            logger.warning(f"model '{model_name}' not in MLflow registry; using it as a raw Ollama tag on the daemon")
         task_family = canonicalize_task(task) if task else "text-generation"
         # Ollama-only 模型的限制來自 inference.yaml engines.ollama.model_limits（依 daemon tag）
         limits_cfg = ((self._engine_configs.get(RUNTIME_OLLAMA) or {}).get("model_limits") or {}).get(model_name) or {}

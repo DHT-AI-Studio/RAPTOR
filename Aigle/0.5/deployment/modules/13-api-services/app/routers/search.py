@@ -144,12 +144,11 @@ async def hybrid_search(
         payloads = [hit["payload"] for hit in data.get("results", []) if hit.get("payload")]
         await search_svc.enrich_with_urls(payloads, _user_dict(user_id))
         return data
-    except httpx.HTTPStatusError as e:
-        _logger.error(f"Hybrid search failed: {e.response.status_code} {e.response.text}")
-        raise HTTPException(status_code=e.response.status_code, detail=f"Hybrid search failed: {e.response.text}")
-    except Exception as e:  # noqa: BLE001 -- also catches HTTPException the service layer itself raises, plus malformed-JSON ValueError; converts to 500, logged
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except Exception as e:
         _logger.error(f"Hybrid search error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 # async def hybrid_search(
@@ -166,7 +165,7 @@ async def hybrid_search(
 #         raise HTTPException(status_code=e.response.status_code, detail=f"Hybrid search failed: {e.response.text}")
 #     except Exception as e:
 #         _logger.error(f"Hybrid search error: {e}")
-#         raise HTTPException(status_code=500, detail=str(e))
+#         raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 @guardrail_route(
@@ -194,12 +193,11 @@ async def bm25_search(
         payloads = [hit["payload"] for hit in data.get("results", []) if hit.get("payload")]
         await search_svc.enrich_with_urls(payloads, _user_dict(user_id))
         return data
-    except httpx.HTTPStatusError as e:
-        _logger.error(f"BM25 search failed: {e.response.status_code}")
-        raise HTTPException(status_code=e.response.status_code, detail=f"BM25 search failed: {e.response.text}")
-    except Exception as e:  # noqa: BLE001 -- also catches HTTPException the service layer itself raises, plus malformed-JSON ValueError; converts to 500, logged
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except Exception as e:
         _logger.error(f"BM25 search error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 # async def bm25_search(
@@ -216,7 +214,7 @@ async def bm25_search(
 #         raise HTTPException(status_code=e.response.status_code, detail=f"BM25 search failed: {e.response.text}")
 #     except Exception as e:
 #         _logger.error(f"BM25 search error: {e}")
-#         raise HTTPException(status_code=500, detail=str(e))
+#         raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 @guardrail_route(
@@ -245,12 +243,11 @@ async def vector_search(
         payloads = [hit["payload"] for hit in data.get("results", []) if hit.get("payload")]
         await search_svc.enrich_with_urls(payloads, _user_dict(user_id))
         return data
-    except httpx.HTTPStatusError as e:
-        _logger.error(f"Vector search failed: {e.response.status_code}")
-        raise HTTPException(status_code=e.response.status_code, detail=f"Vector search failed: {e.response.text}")
-    except Exception as e:  # noqa: BLE001 -- also catches HTTPException the service layer itself raises, plus malformed-JSON ValueError; converts to 500, logged
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except Exception as e:
         _logger.error(f"Vector search error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 # async def vector_search(
@@ -267,7 +264,7 @@ async def vector_search(
 #         raise HTTPException(status_code=e.response.status_code, detail=f"Vector search failed: {e.response.text}")
 #     except Exception as e:
 #         _logger.error(f"Vector search error: {e}")
-#         raise HTTPException(status_code=500, detail=str(e))
+#         raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 # ============================================================================
@@ -324,6 +321,9 @@ class TkgSearchRequest(BaseModel):
     timeline_id: str | None = Field(None, description="Only `world` is served")
     sort: Literal["time", "relevance"] | None = Field(None, description="v2: `time` (default) or `relevance`")
     cursor: str | None = Field(None, description="v2: the `cursor` of the previous page")
+    # TMP-10: returned in every v2 response; it never makes an ongoing fact certain (§5.1)
+    as_of: str | None = Field(None, description="v2: the time the question is asked as of (ISO date or timestamp; "
+                                                "default: now). Returned with the answer; not evidence")
     # P16: Module 25 validates both (a malformed one is its structured 400) and returns `reference` with
     # how the event was resolved: resolved | ambiguous (with `candidates`) | not_found | undated.
     reference: dict[str, Any] | None = Field(
@@ -370,14 +370,11 @@ async def tkg_search(
         data = await svc.temporal_search(user_id, req.model_dump(exclude_none=True))
         await search_svc.enrich_with_urls(data.get("moment_ids", []), _user_dict(user_id))
         return data
-    except HTTPException:
-        raise                       # Module 25's own status (400 for a refused v2 request, 404, 503) passes through
-    except httpx.HTTPStatusError as e:
-        _logger.error(f"TKG search failed: {e.response.status_code} {e.response.text}")
-        raise HTTPException(status_code=e.response.status_code, detail=f"TKG search failed: {e.response.text}")
-    except Exception as e:  # noqa: BLE001 -- also catches HTTPException the service layer itself raises, plus malformed-JSON ValueError; converts to 500, logged
+    except (httpx.HTTPError, HTTPException):
+        raise  # Module 25's own status (400 for a refused v2 request, 404, 503) passes through; its body is logged, not returned
+    except Exception as e:
         _logger.error(f"TKG search error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 # async def tkg_search(
@@ -406,7 +403,7 @@ async def tkg_search(
 #         raise HTTPException(status_code=e.response.status_code, detail=f"TKG search failed: {e.response.text}")
 #     except Exception as e:
 #         _logger.error(f"TKG search error: {e}")
-#         raise HTTPException(status_code=500, detail=str(e))
+#         raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 # ============================================================================
@@ -463,12 +460,11 @@ async def graphrag_search(
             _user_dict(user_id),
         )
         return data
-    except httpx.HTTPStatusError as e:
-        _logger.error(f"GraphRAG search failed: {e.response.status_code} {e.response.text}")
-        raise HTTPException(status_code=e.response.status_code, detail=f"GraphRAG search failed: {e.response.text}")
-    except Exception as e:  # noqa: BLE001 -- also catches HTTPException the service layer itself raises, plus malformed-JSON ValueError; converts to 500, logged
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except Exception as e:
         _logger.error(f"GraphRAG search error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 # async def graphrag_search(
@@ -500,7 +496,7 @@ async def graphrag_search(
 #         raise HTTPException(status_code=e.response.status_code, detail=f"GraphRAG search failed: {e.response.text}")
 #     except Exception as e:
 #         _logger.error(f"GraphRAG search error: {e}")
-#         raise HTTPException(status_code=500, detail=str(e))
+#         raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 # ============================================================================
@@ -553,11 +549,8 @@ async def people_search(
         await search_svc.enrich_with_urls(results, _user_dict(user_id))
         await add_image_urls(results, storage_svc, user_id)
         return data
-    except HTTPException:
-        raise
-    except httpx.HTTPStatusError as e:
-        _logger.error(f"People search failed: {e.response.status_code}")
-        raise HTTPException(status_code=e.response.status_code, detail=f"People search failed: {e.response.text}")
-    except Exception as e:  # noqa: BLE001 -- malformed-JSON ValueError and the like; converts to 500, logged
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except Exception as e:
         _logger.error(f"People search error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred") from e

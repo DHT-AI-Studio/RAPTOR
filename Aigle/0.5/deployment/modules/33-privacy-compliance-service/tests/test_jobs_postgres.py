@@ -34,6 +34,7 @@ from app.routers.jobs import router as jobs_router
 from app.services import erasure_orchestrator
 from app.services.erasure_orchestrator import ErasureOrchestrator
 from app.services.legal_hold_state import LEGAL_HOLDS_DDL
+from app.services.request_confirmation import REQUEST_CONFIRMATION_DDL
 from fastapi import FastAPI
 from raptor_audit import AUDIT_EVENTS_DDL
 
@@ -42,7 +43,8 @@ DSN = os.environ.get("TEST_PG_DSN", "")
 pytestmark = pytest.mark.skipif(not DSN, reason="requires TEST_PG_DSN (a throwaway PostgreSQL)")
 
 # gdpr_erasure_jobs as 002_gdpr.sql + 003_gdpr_export.sql + 005_gdpr_dsar.sql
-# leave it (03-database/init/postgresql/).
+# + 013_gdpr_erasure_evidence.sql leave it (03-database/init/postgresql/);
+# the pool fixture adds 012's columns with REQUEST_CONFIRMATION_DDL.
 _JOBS_DDL = """
 CREATE TABLE gdpr_erasure_jobs (
     job_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -57,7 +59,8 @@ CREATE TABLE gdpr_erasure_jobs (
     download_urls  JSONB,
     size_bytes     BIGINT,
     expires_at     TIMESTAMPTZ,
-    result         JSONB
+    result         JSONB,
+    evidence       JSONB
 );
 """
 USER = "e2e-user-" + uuid.uuid4().hex[:8]
@@ -69,6 +72,7 @@ async def pool():
     async with pool.acquire() as conn:
         await conn.execute("DROP TABLE IF EXISTS gdpr_erasure_jobs, audit_events, gdpr_legal_holds")
         await conn.execute(_JOBS_DDL)
+        await conn.execute(REQUEST_CONFIRMATION_DDL)
         await conn.execute(AUDIT_EVENTS_DDL)
         await conn.execute(LEGAL_HOLDS_DDL)  # PRIV-X4: run() checks for a legal hold first
     yield pool
@@ -217,6 +221,24 @@ async def test_erasure_without_its_audit_event_is_visible_and_a_retry_completes_
     assert all(v in ("deleted", "skipped") for v in json.loads(event["metadata"])["store_statuses"].values())
     assert set(json.loads(event["metadata"])["store_statuses"]) == set(initial_store_statuses())
     assert StoreStatus.SKIPPED.value in json.loads(event["metadata"])["store_statuses"].values()
+
+
+@pytest.mark.asyncio
+async def test_completed_erasure_stores_its_evidence(pool, monkeypatch):
+    """PRIV-X5: the evidence written when the job completes reads back from
+    the real JSONB column; a job that has not completed has none."""
+    orch = _orchestrator(pool, monkeypatch)
+    pending = await orch.create_job(USER + "-pending", "dpo-admin")
+    job = await orch.create_job(USER, "dpo-admin")
+    await orch.run(job.job_id)
+
+    done = await orch.get_job(job.job_id)
+    assert done.status == JobStatus.COMPLETED
+    assert done.evidence.backup_expiry_date == (done.completed_at + timedelta(days=settings.backup_retention_days)).date()
+    assert done.evidence.mlflow_artifacts_deleted == "not_applicable"
+    assert done.evidence.lakefs_gc_run_id is None
+    assert "lakefs_commit_history" in [i.item for i in done.evidence.unresolvable_items]
+    assert (await orch.get_job(pending.job_id)).evidence is None
 
 
 def _flaky_store(orch, monkeypatch, *, failures: int) -> None:

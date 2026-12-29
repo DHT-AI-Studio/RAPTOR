@@ -27,6 +27,8 @@ File Upload (API Gateway :8012)
 
 Modules 17 (OpenSearch/Qdrant-based hybrid search) and 20 (Neo4j-based graph reasoning, on top of Module 19's database) were the original backing stores for this flow; both were retired in favor of Module 25's per-user ArcadeDB index (see [Deprecated Modules](#deprecated-modules)).
 
+**Content screening.** Module 23 (Guardrail) screens what users send in at every entry point. The gateway checks the inference (`/chat/completions`), chat, A2A, search, memory-search and DocAgent routes before they run, and checks inference, chat and A2A answers before returning them. Module 21 checks A2A requests, and Module 36's interceptor checks gRPC calls. MCP tool calls (Module 27) are screened when they go through those gateway routes (chat, A2A, search, memory search); its memory-write, memory-retrieve and temporal tools call routes the gateway does not screen (see the CHANGELOG's known limitations). If the Guardrail service cannot answer, the gateway refuses the request by default (`GATEWAY_GUARDRAIL_ON_FAILURE=closed`). Details and remaining gaps are in the [CHANGELOG](docs/CHANGELOG.md).
+
 ---
 
 ## Modules
@@ -86,7 +88,7 @@ Other modules' `build.py`/`.env.example` entries may still reference 17/19/20 (e
 
 ## Testing Status
 
-Not tracked as a single point-in-time table here — the module set and code have changed too much since the last full pass for a static table to stay honest (it previously listed a status per module as of 2026-05-18, before Modules 23/24/25/26/27 existed and before the Module 17/19/20 retirement). Rely on the CI badge above and each module's own tests; PR descriptions on `main` record what was live-tested and when for that specific change.
+Not tracked as a single point-in-time table here — the module set and code have changed too much since the last full pass for a static table to stay honest. Rely on the CI badge above and each module's own tests; PR descriptions on `main` record what was live-tested and when for that specific change.
 
 ---
 
@@ -164,6 +166,18 @@ See `deployment/README.md` for the full dependency graph and module reference.
 
 ---
 
+## Interfaces
+
+| Interface | Use it for | Port |
+| --------- | ---------- | ---- |
+| REST (API Gateway) | The full API: assets, search, chat, processing, admin | `8012` |
+| MCP | AI agents and LLM tools (Streamable HTTP) | `8027` |
+| gRPC (`raptor.v1.RaptorService`) | Typed, streaming access for services: search, assets, jobs, video segments, chat | `8825` |
+| gRPC (`raptor.audio.v1.AudioService`) | Realtime audio chat | `8044` |
+| WebSocket | Realtime audio chat from browsers. Job progress is not offered over WebSocket; use gRPC `WatchJob` or poll | `8035` |
+
+---
+
 ## Key Service Ports
 
 All ports below are the shipped `.env.example` defaults (`PORT_*`/`*_PORT` env
@@ -179,7 +193,7 @@ vars) — every one is overridable and should be re-verified against the actual
 | Keycloak           | `8080` |
 | MLflow             | `5555` |
 | Query Orchestrator | `8843` |
-| Agent Protocol     | `8030` |
+| Agent Protocol     | `8030` ¹ |
 | Guardrail Service  | `8023` ¹ |
 | ArcadeDB (HTTP)    | `2480` |
 | Personal DB        | `8025` ¹ |

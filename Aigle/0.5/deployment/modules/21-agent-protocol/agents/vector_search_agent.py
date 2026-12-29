@@ -21,6 +21,7 @@ from a2a.utils import get_message_text, new_agent_text_message
 from a2a_helpers import pack_result, unpack_request
 from loguru import logger
 from models import SearchHit, SearchResult, VectorSearchRequest
+from raptor_tracing import instrument_asgi
 
 PORT = 52001
 
@@ -150,7 +151,7 @@ class VectorSearchExecutor(AgentExecutor):
 agent_card = AgentCard(
     name="vector_search_agent",
     description="Semantic vector search via Module 25 (BAAI/bge-m3, ArcadeDB, per-user isolated).",
-    version="0.5.0",
+    version="0.5.1",
     url=f"http://raptor-vector-agent:{PORT}",
     defaultInputModes=["text"],
     defaultOutputModes=["text"],
@@ -168,4 +169,4 @@ if __name__ == "__main__":
     handler = DefaultRequestHandler(agent_executor=VectorSearchExecutor(), task_store=InMemoryTaskStore())
     app = A2AStarletteApplication(agent_card, handler)
     logger.info("VectorSearchAgent starting on port {}", PORT)
-    uvicorn.run(app.build(), host="0.0.0.0", port=PORT)
+    uvicorn.run(instrument_asgi(app.build(), "vector-agent"), host="0.0.0.0", port=PORT)

@@ -62,6 +62,10 @@ class DocAgentSettings(BaseSettings):
         description="Per-request LLM timeout in seconds",
     )
     llm_max_tokens: int = Field(default=2048)
+    llm_num_ctx: int = Field(
+        default=262144,
+        description="Ollama num_ctx; keep equal to every other caller of the same model",
+    )
 
     # ── Module 12 adapter ─────────────────────────────────────────────────────
     doc12_timeout: float = Field(

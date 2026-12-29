@@ -66,7 +66,7 @@ def test_status_is_passed_through_for_the_callers_own_database(module25):
 
 def test_no_job_stays_404(module25):
     r = client.get(f"{STATUS}/missing")
-    assert r.status_code == 404 and "No temporal job" in r.json()["detail"]
+    assert r.status_code == 404 and "No temporal job" not in r.text   # Module 25's wording is logged only
 
 
 @pytest.mark.parametrize("bad", ["a%2Fb", "..%2F..%2Fpersonal%2Fsearch", "x%3Fq%3D1", "a b"])
@@ -182,7 +182,7 @@ def test_verify_passes_module_25s_refusal_through_and_checks_its_own_limits():
         too_many = client.post(VERIFY, json={"claims": [{"kind": "absence"}] * 51, "evidence": []})
     finally:
         _restore(previous)
-    assert r.status_code == 400 and r.json()["detail"]["error"] == "INVALID_TIMEZONE"
+    assert r.status_code == 400 and r.json()["type"] == "urn:raptor:error:INVALID_TIMEZONE"
     assert too_many.status_code == 422                       # refused here, Module 25 never asked
 
 

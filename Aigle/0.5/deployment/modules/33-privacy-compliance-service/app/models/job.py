@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -43,6 +44,11 @@ class JobStatus(str, Enum):
     # legal hold. Nothing has been deleted; the daily expiry job sets it back
     # to pending and runs it once the hold ends.
     DEFERRED = "deferred"
+    # PRIV-X2: a self-submitted erasure or export waiting for the user to
+    # click the emailed confirmation link; nothing runs until then. Left
+    # unconfirmed past confirmation_expires_at (24h), it becomes EXPIRED.
+    PENDING_CONFIRMATION = "pending_confirmation"
+    EXPIRED = "expired"
 
 
 class JobType(str, Enum):
@@ -59,6 +65,27 @@ class JobType(str, Enum):
     CONSENT_WITHDRAWAL = "consent_withdrawal"
 
 
+class UnresolvableItem(BaseModel):
+    item: str
+    reason: str
+
+
+class ErasureEvidence(BaseModel):
+    """PRIV-X5: what a COMPLETED erasure could and could not reach, set once
+    when the job completes."""
+    # Always null: Module 04 already deletes every version of the user's
+    # files. What older LakeFS commits still record is in unresolvable_items.
+    lakefs_gc_run_id: str | None = None
+    # No MLflow run is ever trained on one user's data, so there is nothing
+    # per user to delete.
+    mlflow_artifacts_deleted: int | Literal["not_applicable"] = "not_applicable"
+    # The day after which every rotated backup taken before the erasure has
+    # been pruned (GD_BACKUP_RETENTION_DAYS after completion). Backups that
+    # are never pruned are in unresolvable_items.
+    backup_expiry_date: date
+    unresolvable_items: list[UnresolvableItem] = Field(default_factory=list)
+
+
 class ErasureJob(BaseModel):
     job_id: str
     user_id: str
@@ -69,6 +96,11 @@ class ErasureJob(BaseModel):
     completed_at: datetime | None = None
     notes: str | None = None
     estimated_completion_at: datetime | None = None
+    confirmation_expires_at: datetime | None = None   # PRIV-X2: while PENDING_CONFIRMATION
+    confirmed_at: datetime | None = None
+    agent_id: str | None = None   # PRIV-X2: the CCPA authorized agent who asked for it, if any
+    # PRIV-X5: set only when the job completes.
+    evidence: ErasureEvidence | None = None
 
 
 class ErasureSubmitResponse(BaseModel):
@@ -78,6 +110,8 @@ class ErasureSubmitResponse(BaseModel):
     # PRIV-X4 / VIE01-358: set when the erasure is DEFERRED by a legal hold.
     reason: str | None = None
     hold_until: date | None = None
+    # PRIV-X2: status pending_confirmation -- the link emailed to the user works until then.
+    confirmation_expires_at: datetime | None = None
     # The ticket's ["audit_logs_7yr"] shape, each entry also citing its basis:
     # "<data>_<retention>: <basis>", e.g. "gdpr_access_log_1yr: Accountability: ...".
     exception_fields: list[str] = Field(default_factory=list)
@@ -97,11 +131,23 @@ class ExportJob(BaseModel):
     download_urls: list[str] | None = None
     size_bytes: int | None = None
     expires_at: datetime | None = None
+    confirmation_expires_at: datetime | None = None   # PRIV-X2: while PENDING_CONFIRMATION
+    confirmed_at: datetime | None = None
+    agent_id: str | None = None   # PRIV-X2: the CCPA authorized agent who asked for it, if any
 
 
 class ExportSubmitResponse(BaseModel):
     job_id: str
     status: str
+    confirmation_expires_at: datetime | None = None   # PRIV-X2
+
+
+class ConfirmResponse(BaseModel):
+    """PRIV-X2: POST /{erasure,export}/confirm/{token}."""
+    job_id: str
+    job_type: str
+    status: str
+    confirmed_at: datetime
 
 
 def initial_store_statuses() -> dict[str, StoreStatus]:

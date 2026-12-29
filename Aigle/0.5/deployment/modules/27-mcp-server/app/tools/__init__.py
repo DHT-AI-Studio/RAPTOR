@@ -31,14 +31,9 @@ async def _resolve_token(bearer: str | None, token_manager: TokenManager, transp
         # always acts as its own configured Keycloak service account for the
         # whole session (see MCP_KEYCLOAK_USERNAME/PASSWORD).
         return await token_manager.get_server_token()
-    # http transport with no Authorization header — reject rather than
-    # silently falling back to the server's own service-account identity.
-    # token_manager's get_server_token() is still used deliberately elsewhere
-    # (e.g. public resource reads in resources/raptor_resources.py, and the
-    # stdio case above); over HTTP, tool calls must always carry the
-    # caller's own JWT.
+    # http with no Authorization header: reject, never fall back to the server's own identity.
     from app.services.raptor_client import MCPAuthError
-    raise MCPAuthError("Missing Authorization: Bearer <token> — MCP tool calls require a caller JWT")
+    raise MCPAuthError("Missing Authorization: Bearer <token> — MCP tool and resource calls require a caller JWT")
 
 
 async def get_client(ctx: Context, timeout: float = get_settings().timeout_default) -> RaptorClient:

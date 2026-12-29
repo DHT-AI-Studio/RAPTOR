@@ -11,6 +11,7 @@ Run from the 10-image-processing/ directory:
 import asyncio
 import json
 import os
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -41,12 +42,19 @@ class FakeModule23:
         self.answers = {}   # path -> (status, json body or text) or an async callable
         self.url = None
         self.flag_calls = []  # CM-5 / VIE01-408: every POST /moderation/flags body
+        self.decide_answer = {"categories": []}  # CM-4: /guardrail/policy/decide
+        self.decide_calls = []
 
     async def handle_flag(self, request):
         body = await request.json()
         self.flag_calls.append(body)
         return web.json_response({**body, "id": "00000000-0000-0000-0000-000000000000",
                                   "status": "flagged"}, status=201)
+
+    async def handle_decide(self, request):
+        body = await request.json()
+        self.decide_calls.append(body)
+        return web.json_response(self.decide_answer, status=200)
 
     async def handle(self, request):
         form = await request.post()
@@ -69,6 +77,7 @@ async def module23(monkeypatch):
     app.router.add_post(SHIELDGEMMA, fake.handle)
     app.router.add_post(LLAMA_GUARD, fake.handle)
     app.router.add_post("/moderation/flags", fake.handle_flag)
+    app.router.add_post("/guardrail/policy/decide", fake.handle_decide)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -287,6 +296,7 @@ class DictRedis:
 
     def __init__(self):
         self.data = {}
+        self.sets = {}
 
     def setex(self, key, _ttl, value):
         self.data[key] = value
@@ -298,7 +308,10 @@ class DictRedis:
         self.data.pop(key, None)
 
     def expire(self, key, _ttl):
-        return key in self.data
+        return key in self.data or key in self.sets
+
+    def sadd(self, key, *values):
+        self.sets.setdefault(key, set()).update(values)
 
     def close(self):
         pass
@@ -389,7 +402,12 @@ async def test_disabled_flag_makes_no_http_call_to_module23(job, module23, monke
     assert len(_indexer_requests(producer)) == 1
 
 
-async def test_verdict_reaches_module04_and_the_summary_entry(job, module23, monkeypatch):
+async def test_verdict_reaches_the_summary_entry(job, module23, monkeypatch):
+    """GB-6: Module 04/23 reporting itself moved to handle_index_completed() (the
+    Source this verdict refers to isn't written until indexing finishes, well
+    after this point -- reporting here used to always lose that race, see
+    test_handle_index_completed_reports_the_stashed_cm2_verdict below). Up to
+    here, only the merged summary entry (what actually gets indexed) is checked."""
     handler, message, results = job
     monkeypatch.setenv("IMAGE_MODERATION_ENABLED", "true")
     module23.answers[SHIELDGEMMA] = (200, _shieldgemma("unsafe", 0.97))
@@ -406,8 +424,220 @@ async def test_verdict_reaches_module04_and_the_summary_entry(job, module23, mon
     assert "moderation_flags" not in text["payload"]
     # An unsafe image is still indexed: the verdict is recorded, not enforced.
     assert summary["payload"]["summary"] == "Two people at a harbour."
-    assert handler.seaweedfs_client.moderation_calls == [("u1", "b1", "image/jpg/harbour", "v7", flags)]
+    assert handler.seaweedfs_client.moderation_calls == []
     assert [c[0] for c in module23.calls] == [SHIELDGEMMA]
+
+
+async def test_handle_index_completed_reports_the_stashed_cm2_verdict(job, monkeypatch):
+    """GB-6: once indexing is confirmed done (handle_index_completed), the verdict
+    run_moderation() stashed on state actually gets reported to Module 04/23."""
+    import kafka_handler as kh
+    handler, message, _results = job
+
+    flag_calls = []
+
+    async def fake_report_flags(flags, asset_path, version_id, branch_id):
+        flag_calls.append((flags, asset_path, version_id, branch_id))
+
+    monkeypatch.setattr(kh.image_moderation, "report_flags", fake_report_flags)
+
+    flags = {"verdict": "unsafe", "policies": {"sexual": 0.97}}
+    handler.redis_manager.set_state("corr-7", {
+        "original_message": message, "branch_id": "b1", "moderation_flags": flags,
+    })
+    state = handler.redis_manager.get_state("corr-7")
+    index_message = {"correlation_id": "corr-7", "payload": {}}
+
+    await handler.handle_index_completed(index_message, RecordingProducer(), state, "corr-7")
+
+    assert handler.seaweedfs_client.moderation_calls == [("u1", "b1", "image/jpg/harbour", "v7", flags)]
+    assert flag_calls == [(flags, "image/jpg/harbour", "v7", "b1")]
+    assert handler.seaweedfs_client.status_calls == [("u1", "b1", "image/jpg/harbour", "v7", "active")]
+
+
+async def test_handle_index_completed_update_moderation_failure_does_not_fail_the_job(job):
+    """update_moderation() must be fire-and-forget like the _report_* calls
+    beside it -- a transient Module 04 blip here must not turn an already-
+    indexed, already-active job into a reported INDEX_COMPLETED_ERROR."""
+    handler, message, _results = job
+    handler.seaweedfs_client.moderation_raises = True
+
+    flags = {"verdict": "unsafe", "policies": {"sexual": 0.97}}
+    handler.redis_manager.set_state("corr-8", {
+        "original_message": message, "branch_id": "b1", "moderation_flags": flags,
+    })
+    state = handler.redis_manager.get_state("corr-8")
+    index_message = {"correlation_id": "corr-8", "payload": {}}
+    producer = RecordingProducer()
+
+    await handler.handle_index_completed(index_message, producer, state, "corr-8")
+
+    assert handler.seaweedfs_client.status_calls == [("u1", "b1", "image/jpg/harbour", "v7", "active")]
+    assert not any("INDEX_COMPLETED_ERROR" in str(msg) for _topic, msg in producer.sent)
+
+
+async def test_handle_index_completed_reports_nothing_when_moderation_never_ran(job):
+    handler, message, _results = job
+    handler.redis_manager.set_state("corr-7", {"original_message": message, "branch_id": "b1"})
+    state = handler.redis_manager.get_state("corr-7")
+    index_message = {"correlation_id": "corr-7", "payload": {}}
+
+    await handler.handle_index_completed(index_message, RecordingProducer(), state, "corr-7")  # must not raise
+
+    assert handler.seaweedfs_client.moderation_calls == []
+
+
+async def test_description_scan_flags_a_violating_description(job, module23, monkeypatch):
+    """CM-4 parity: the VLM-generated description text itself is scanned (CM-2
+    only scans the raw image bytes). Deferred -- stashed on state, not
+    reported until handle_index_completed() (same reasoning as CM-2's own
+    moderation_flags)."""
+    handler, message, results = job
+    monkeypatch.setenv("IMAGE_MODERATION_ENABLED", "false")  # isolate from CM-2
+    module23.decide_answer = {"categories": ["S3", "S10"]}
+    producer = RecordingProducer()
+
+    await handler.handle_image_processing(message, producer)
+    await _deliver(handler, producer, results, "description", "ocr")
+
+    state = handler.redis_manager.get_state("corr-7")
+    flag = state["description_moderation_flag"]
+    assert flag["safe"] is False and flag["categories"] == ["S3", "S10"]
+    assert module23.flag_calls == []  # not reported yet -- handle_index_completed does that
+
+
+async def test_description_scan_is_quiet_on_a_safe_description(job, module23, monkeypatch):
+    handler, message, results = job
+    monkeypatch.setenv("IMAGE_MODERATION_ENABLED", "false")
+    module23.decide_answer = {"categories": []}
+    producer = RecordingProducer()
+
+    await handler.handle_image_processing(message, producer)
+    await _deliver(handler, producer, results, "description", "ocr")
+
+    flag = handler.redis_manager.get_state("corr-7")["description_moderation_flag"]
+    assert flag["safe"] is True
+
+
+async def test_ocr_scan_flags_violating_ocr_text_with_its_own_chunk_id(job, module23, monkeypatch):
+    """CM-4 parity: the OCR-extracted text (its own Chunk, separate from the
+    description/Source) is scanned too -- previously had zero coverage."""
+    handler, message, results = job
+    monkeypatch.setenv("IMAGE_MODERATION_ENABLED", "false")
+    ocr_path = results["ocr"]["payload"]["results"]["parameters"]["ocr_result_path"]
+    with open(ocr_path, "w", encoding="utf-8") as f:  # noqa: ASYNC230 -- test writes a small tmp file, no event loop contention
+        json.dump({"extracted_text": "step by step instructions for making explosives"}, f)
+    module23.decide_answer = {"categories": ["S9"]}
+    producer = RecordingProducer()
+
+    await handler.handle_image_processing(message, producer)
+    await _deliver(handler, producer, results, "description", "ocr")
+
+    state = handler.redis_manager.get_state("corr-7")
+    flag = state["ocr_moderation_flag"]
+    assert flag["safe"] is False and flag["categories"] == ["S9"]
+    assert state["ocr_chunk_id"]  # the merged file's own text-entry id
+
+
+async def test_handle_index_completed_reports_the_stashed_ocr_flag(job, monkeypatch):
+    handler, message, _results = job
+
+    import kafka_handler as kh
+    report_calls = []
+
+    async def fake_report(session, url, **kwargs):
+        report_calls.append(kwargs)
+
+    monkeypatch.setattr(kh, "report_moderation_flags", fake_report)
+
+    flag = {"safe": False, "categories": ["S9"], "model": "llama-guard-3"}
+    handler.redis_manager.set_state("corr-7", {
+        "original_message": message, "branch_id": "b1",
+        "ocr_moderation_flag": flag, "ocr_chunk_id": "chunk-ocr-1",
+    })
+    state = handler.redis_manager.get_state("corr-7")
+    index_message = {"correlation_id": "corr-7", "payload": {}}
+
+    await handler.handle_index_completed(index_message, RecordingProducer(), state, "corr-7")
+
+    assert report_calls == [{
+        "branch_id": "b1", "version_id": "v7", "asset_path": "image/jpg/harbour",
+        "categories": ["S9"], "model": "llama-guard-3", "chunk_id": "chunk-ocr-1",
+    }]
+
+
+async def test_handle_index_completed_skips_ocr_flag_without_a_chunk_id(job, monkeypatch):
+    """No chunk_id means nothing to correlate the flag to -- skip rather than
+    report an unroutable flag (same precedent as moderation_scan.py's own
+    missing-identity skip for 09/12)."""
+    handler, message, _results = job
+
+    import kafka_handler as kh
+    monkeypatch.setattr(kh, "report_moderation_flags", AsyncMock(side_effect=AssertionError("must not be called")))
+
+    flag = {"safe": False, "categories": ["S9"]}
+    handler.redis_manager.set_state("corr-7", {
+        "original_message": message, "branch_id": "b1",
+        "ocr_moderation_flag": flag, "ocr_chunk_id": None,
+    })
+    state = handler.redis_manager.get_state("corr-7")
+    index_message = {"correlation_id": "corr-7", "payload": {}}
+
+    await handler.handle_index_completed(index_message, RecordingProducer(), state, "corr-7")  # must not raise
+
+
+async def test_description_scan_disabled_makes_no_decide_call(job, module23, monkeypatch):
+    handler, message, results = job
+    monkeypatch.setenv("IMAGE_MODERATION_ENABLED", "false")
+    monkeypatch.setenv("IMAGE_DESCRIPTION_SCAN_ENABLED", "false")
+    producer = RecordingProducer()
+
+    await handler.handle_image_processing(message, producer)
+    await _deliver(handler, producer, results, "description", "ocr")
+
+    assert module23.decide_calls == []
+
+
+async def test_handle_index_completed_reports_the_stashed_description_flag(job, monkeypatch):
+    handler, message, _results = job
+
+    import kafka_handler as kh
+    report_calls = []
+
+    async def fake_report(session, url, **kwargs):
+        report_calls.append(kwargs)
+
+    monkeypatch.setattr(kh, "report_moderation_flags", fake_report)
+
+    flag = {"safe": False, "categories": ["S3"], "model": "llama-guard-3"}
+    handler.redis_manager.set_state("corr-7", {
+        "original_message": message, "branch_id": "b1", "description_moderation_flag": flag,
+    })
+    state = handler.redis_manager.get_state("corr-7")
+    index_message = {"correlation_id": "corr-7", "payload": {}}
+
+    await handler.handle_index_completed(index_message, RecordingProducer(), state, "corr-7")
+
+    assert report_calls == [{
+        "branch_id": "b1", "version_id": "v7", "asset_path": "image/jpg/harbour",
+        "categories": ["S3"], "model": "llama-guard-3",
+    }]
+
+
+async def test_handle_index_completed_skips_a_safe_description_flag(job, monkeypatch):
+    handler, message, _results = job
+
+    import kafka_handler as kh
+    monkeypatch.setattr(kh, "report_moderation_flags", AsyncMock(side_effect=AssertionError("must not be called")))
+
+    flag = {"safe": True, "categories": []}
+    handler.redis_manager.set_state("corr-7", {
+        "original_message": message, "branch_id": "b1", "description_moderation_flag": flag,
+    })
+    state = handler.redis_manager.get_state("corr-7")
+    index_message = {"correlation_id": "corr-7", "payload": {}}
+
+    await handler.handle_index_completed(index_message, RecordingProducer(), state, "corr-7")  # must not raise
 
 
 async def test_merge_waits_for_a_verdict_that_comes_last(job, monkeypatch):
@@ -447,7 +677,8 @@ async def test_fail_open_indexes_with_an_error_verdict(job, module23, monkeypatc
     [request] = _indexer_requests(producer)
     flags = _merged_entries(request)[0]["payload"]["moderation_flags"]
     assert flags["verdict"] == "error" and "HTTP 503" in flags["error"]
-    assert handler.seaweedfs_client.moderation_calls[0][4] == flags
+    # GB-6: reporting moved to handle_index_completed() -- see test_handle_index_completed_*
+    assert handler.seaweedfs_client.moderation_calls == []
     assert handler.seaweedfs_client.status_calls == []          # not failed
 
 

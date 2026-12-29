@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 from prometheus_fastapi_instrumentator import Instrumentator
+from raptor_tracing import init_tracing
 from redis.asyncio import Redis
 
 from app.config import Settings, get_settings
@@ -108,7 +109,7 @@ async def lifespan(app: FastAPI):
 def create_app(use_lifespan: bool = True) -> FastAPI:
     app = FastAPI(
         title="Raptor Module 35 — LLM Inference Service",
-        version="0.5.0",
+        version="0.5.1",
         lifespan=lifespan if use_lifespan else None,
     )
     install_error_handlers(app)
@@ -180,6 +181,7 @@ def create_app(use_lifespan: bool = True) -> FastAPI:
 
 
 app = create_app()
+init_tracing(app, "inference-service")
 # INF-17 / VIE01-376: not inside create_app() -- tests build throwaway apps
 # via create_app() directly, and Instrumentator registers its metrics in
 # prometheus_client's process-wide default registry, so instrumenting more

@@ -230,6 +230,8 @@ def register(mcp: FastMCP) -> None:
                                          "Android' (contract v2). Needs reference_relations."] = None,
         reference_relations: Annotated[list[str] | None, "Allen relations a fact must have to the reference "
                                                          "event, e.g. ['after'] or ['before']."] = None,
+        as_of: Annotated[str | None, "The time the question is asked as of (ISO date or timestamp; default now) "
+                                     "-- returned with the answer, never evidence (contract v2)."] = None,
         ctx: Context = None,
     ) -> str:
         await ctx.info(
@@ -246,6 +248,8 @@ def register(mcp: FastMCP) -> None:
         if sort or cursor:
             body.update({"version": 2, **{k: v for k, v in (("sort", sort), ("cursor", cursor)) if v}})
         # P16: relative to an event -- Module 25 resolves it, or reports it ambiguous / not found
+        if as_of:                                          # TMP-10: a v2 field
+            body.update({"version": 2, "as_of": as_of})
         if reference or reference_relations:
             body["version"] = 2
             if reference:
@@ -280,7 +284,9 @@ def register(mcp: FastMCP) -> None:
         }
         if data.get("version") == 2:                       # P08: where this page sits in the whole result
             result.update({"complete": data.get("complete"), "total": data.get("total"),
-                           "next_cursor": data.get("cursor")})
+                           "next_cursor": data.get("cursor"), "as_of": data.get("as_of")})
+            if data.get("invalid_facts"):                  # matched, but their dates can't be placed
+                result["invalid_facts"] = data["invalid_facts"]
         if data.get("reference"):                          # P16: how the reference event was resolved
             result["reference"] = data["reference"]
         await ctx.info(f"raptor_tkg_query: {len(entities)} entities, {len(facts)} facts, {len(triples)} triples")

@@ -107,3 +107,14 @@ def test_unsupported_extension_returns_415(app_with_mocks):
         data={"task": "summarize"},
     )
     assert r.status_code == 415
+
+
+@pytest.mark.parametrize("raw", ["[1, 2]", '"text"', "42", "null"])
+def test_non_object_options_returns_422(app_with_mocks, raw):
+    r = app_with_mocks.post(
+        "/api/v1/docagent/process",
+        files={"file": ("note.txt", b"some text", "text/plain")},
+        data={"task": "summarize", "options": raw},
+    )
+    assert r.status_code == 422
+    assert "JSON object" in r.text

@@ -4,8 +4,8 @@
 
 Two layers make up "A2A" in this release:
 
-1. **The orchestrator** (Module 21, `agent-protocol`) — a custom JSON-RPC 2.0 dialect (`agent.discover` / `agent.query` / `agent.delegate`), standard A2A message forwarding, agent-card discovery, and a Redis-backed peer-agent registry. Reached through the gateway at `/api/0.5/a2a/*`, or directly on port `8030`.
-2. **Six specialist sub-agents** — `vector_search_agent`, `keyword_search_agent`, `graphrag_agent`, `tkg_agent`, `reranker_agent`, and `people_search_agent` — each a genuine, independent, spec-compliant A2A server built on the official [`a2a-sdk`](https://pypi.org/project/a2a-sdk/) (`a2a-sdk[http-server]==0.3.26`), each on its own port (52001–52006), each with its own real `AgentCard`. These are what the orchestrator itself calls internally to answer a query or route a delegated task — an external A2A client can call them exactly the same way.
+1. **The orchestrator** (Module 21, `agent-protocol`) — a custom JSON-RPC 2.0 dialect (`agent.discover` / `agent.query` / `agent.delegate`), standard A2A message forwarding, agent-card discovery, and a Redis-backed peer-agent registry. Reached through the gateway at `/api/0.5/a2a/*`. Its own port `8030` is bound to `INTERNAL_BIND_IP` (default `127.0.0.1`), so it is reachable directly only from the docker host.
+2. **Six specialist sub-agents** — `vector_search_agent`, `keyword_search_agent`, `graphrag_agent`, `tkg_agent`, `reranker_agent`, and `people_search_agent` — each a genuine, independent, spec-compliant A2A server built on the official [`a2a-sdk`](https://pypi.org/project/a2a-sdk/) (`a2a-sdk[http-server]==0.3.26`), each on its own port (52001–52006, bound to `INTERNAL_BIND_IP` like `8030`), each with its own real `AgentCard`. These are what the orchestrator itself calls internally to answer a query or route a delegated task. An A2A client speaks to them exactly the same way: from the docker host on their own ports, or from elsewhere through the gateway's `/api/0.5/a2a/agents/{agent_name}/*` routes.
 
 **Most of this is not in the gateway's Swagger docs.** Every route below except `/api/0.5/a2a/query` is registered with `include_in_schema=False` on Module 13 — it works, but nothing auto-generates docs for it. This file is the only place it's written down.
 
@@ -37,7 +37,7 @@ Two layers make up "A2A" in this release:
 
 **If you're building a custom integration and are fine hand-rolling JSON-RPC**, the orchestrator's `agent.query` method (via `/api/0.5/a2a/jsonrpc`) is the simplest single call that runs Raptor's full RAG pipeline and hands back a grounded answer — see [JSON-RPC](#jsonrpc) below. If instead you want one specific sub-agent's own answer without the full pipeline, `agent.delegate` routes a single task to it directly.
 
-All endpoints in this document require the same Bearer JWT as everything in `API_REFERENCE.md` (`POST /api/0.5/sso/login`), except the specialist sub-agents when reached directly on their own ports (52001–52006) — those have no auth layer of their own; they're meant to sit behind the gateway/orchestrator on the internal `raptor` network. If you expose their published host ports externally, put your own auth in front.
+All endpoints in this document require the same Bearer JWT as everything in `API_REFERENCE.md` (`POST /api/0.5/sso/login`), except the specialist sub-agents when reached directly on their own ports (52001–52006) — those have no auth layer of their own; they're meant to sit behind the gateway/orchestrator on the internal `raptor` network. Their host ports are bound to `INTERNAL_BIND_IP` (default `127.0.0.1`); if you set it to an externally reachable address, put your own auth in front.
 
 ---
 
@@ -59,11 +59,11 @@ Three different `/.well-known/*` shapes exist in this release — know which one
 # Gateway-level card (describes the whole platform)
 curl http://<host>:8012/.well-known/agent.json
 
-# Module 21 orchestrator's own card (same shape, reachable directly too)
-curl http://<host>:8030/.well-known/agent.json
+# Module 21 orchestrator's own card (same shape; on the docker host only)
+curl http://127.0.0.1:8030/.well-known/agent.json
 
-# A specialist sub-agent's spec-standard card
-curl http://<host>:52001/.well-known/agent-card.json
+# A specialist sub-agent's spec-standard card (on the docker host only)
+curl http://127.0.0.1:52001/.well-known/agent-card.json
 ```
 
 ---
@@ -72,7 +72,7 @@ curl http://<host>:52001/.well-known/agent-card.json
 
 ## The Orchestrator's A2A Surface (Module 21, via `/api/{version}/a2a/*`)
 
-Gateway base URL: `http://<host>:8012/api/0.5/a2a` (also reachable at `/api/0.3/a2a/*` via the legacy-alias middleware, which rewrites to the canonical path and marks the response deprecated). Direct base URL, bypassing the gateway: `http://<host>:8030`.
+Gateway base URL: `http://<host>:8012/api/0.5/a2a` (also reachable at `/api/0.3/a2a/*` via the legacy-alias middleware, which rewrites to the canonical path and marks the response deprecated). Module 21's own port `8030` is bound to `INTERNAL_BIND_IP` (default `127.0.0.1`): other machines must go through the gateway, which is where the JWT and the `a2a-admin` role are checked.
 
 <a id="jsonrpc"></a>
 
@@ -145,7 +145,13 @@ The `text` part is itself a JSON string matching that sub-agent's own request mo
 
 ### Peer agent registration & discovery
 
-A Redis-backed (`a2a:agents:*`, TTL `AGENT_TTL`, default 300s) registry any external agent can add itself to, making it visible to anything that lists registered agents.
+A Redis-backed registry (TTL `AGENT_TTL`, default 300s) that external agents can add themselves to, making them visible to anything that lists registered agents:
+
+- **Separate namespaces**: the platform's own card is under `a2a:platform:*`, peers under `a2a:peers:*`; a peer cannot register an id a platform agent uses (`409`).
+- **Owner**: the Keycloak `sub` of the caller that registered a card is stored with it. Only that caller can update, delete or heartbeat it (`403` for anyone else). Ownership ends when the entry expires.
+- **Who can register**: register, delete and heartbeat require the `a2a-admin` realm role; listing does not. The gateway checks the role before forwarding the request.
+- **Endpoint check**: `endpoint` must be `http` or `https`, without credentials, and its host must resolve only to public addresses — private, loopback, link-local, CGNAT and multicast addresses are refused (`422`).
+- The listing returns cards only, never the owner's `sub`.
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -157,7 +163,7 @@ A Redis-backed (`a2a:agents:*`, TTL `AGENT_TTL`, default 300s) registry any exte
 ```bash
 curl -X POST http://<host>:8012/api/0.5/a2a/agents/register \
   -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
-  -d '{"id": "my-external-agent", "name": "My Agent", "endpoint": "http://my-agent.example.com:9000", "capabilities": ["custom_skill"]}'
+  -d '{"id": "my-external-agent", "name": "My Agent", "endpoint": "https://my-agent.example.com:9000", "capabilities": ["custom_skill"]}'
 ```
 
 A registered entry disappears automatically if its owner stops heartbeating — there is no explicit "offline" push, only TTL expiry. This registry is a directory only — see [Known limitations](#limitations): it is not consulted by `agent.delegate`, which only ever routes to the six built-in sub-agents.
@@ -178,7 +184,7 @@ A second, simpler REST surface for talking to the six sub-agents, independent of
 
 | Endpoint | Method | Through gateway? | Description |
 |---|---|---|---|
-| `GET /agents` | `GET` | **No — port 8030 only** | Named map of every sub-agent's URL, plus `orchestrator` itself |
+| `GET /agents` | `GET` | **No — port 8030 only (docker host)** | Named map of every sub-agent's URL, plus `orchestrator` itself |
 | `/api/0.5/a2a/agents/cards` | `GET` | Yes | Fetches and returns the live `AgentCard` from every sub-agent in one call |
 | `/api/0.5/a2a/agents/{agent_name}/card` | `GET` | Yes | Fetches one sub-agent's `AgentCard` (404 if `agent_name` isn't one of the six) |
 | `/api/0.5/a2a/agents/{agent_name}/message` | `POST` | Yes | Same `message/send` forwarding as [above](#message-forward), scoped to one named agent |
@@ -199,7 +205,7 @@ Six independent `a2a-sdk` servers. Each is directly callable — by the orchestr
 | Keyword Search | `52002` (`PORT_KEYWORD_AGENT`) | `keyword_search_agent` | Module 25 `/personal/search/bm25` |
 | GraphRAG | `52003` (`PORT_GRAPHRAG_AGENT`) | `graphrag_agent` | Module 25 `/personal/search/graphrag` |
 | Temporal KG | `52004` (`PORT_TKG_AGENT`) | `tkg_agent` | Module 25 `/personal/search/tkg` |
-| Reranker | `52005` (`PORT_RERANKER_AGENT`) | `reranker_agent` | Module 25 rerank endpoint, falling back to a local cross-encoder |
+| Reranker | `52005` (`PORT_RERANKER_AGENT`) | `reranker_agent` | Module 25 rerank endpoint, falling back to the incoming RRF order |
 | People Search | `52006` (`PORT_PEOPLE_AGENT`) | `people_search_agent` | Module 13's `/search/people` (acts as the caller's own user, not `branch_id` — needs `face_detection` GDPR consent) |
 
 All six auto-provision the caller's Module 25 database on first use (`X-Branch-ID`-scoped, via `POST /internal/db/init`) — a provisioning failure doesn't block the call, it just surfaces as whatever the underlying search then returns. People Search is the exception: it calls Module 13 as the end user (using the caller's own bearer token, passed as the request's `auth` field) rather than acting directly on `branch_id`, so it is subject to that user's own `face_detection` consent — without it, it comes back empty rather than erroring.
@@ -305,7 +311,7 @@ Common result shape for the five search agents (`SearchResult`): `{hits: [{id, d
 - **`/a2a/message`'s default target ("orchestrator") isn't wired to a working endpoint.** The six specialist sub-agents each expose a root `message/send` handler (that's what the standard `a2a-sdk` app gives you), but the orchestrator itself has no equivalent root handler — it has `/a2a/jsonrpc` for its own dialect instead. Always pass an explicit `target=<vector|keyword|graphrag|tkg|reranker|people>` (or the `X-A2A-Target-Agent` header) when using this endpoint.
 - **Three incompatible `/.well-known/*` conventions coexist** — see [Agent Discovery](#discovery). A generic client's auto-discovery only works against the six specialist agents, not the orchestrator or gateway.
 - **Most of this surface is hidden from the gateway's Swagger UI** (`include_in_schema=False` on every route except `/query`) — this document, not `/docs`, is the source of truth for it.
-- **The specialist sub-agents have no auth of their own.** They're designed to live behind the internal `raptor` Docker network; their ports are published to the host by default (52001–52006) for convenience during development — put your own access control in front before exposing them past a single trusted host.
+- **The specialist sub-agents have no auth of their own.** They're designed to live behind the internal `raptor` Docker network; their ports (52001–52006) are published on `INTERNAL_BIND_IP` only (default `127.0.0.1`, the docker host) — put your own access control in front before setting it to an address other machines can reach.
 - **People Search depends on end-user consent it cannot grant.** Without `face_detection` GDPR consent on the calling user's account, the agent returns an empty result rather than an error — a caller that always gets zero hits for People Search should check the user's consent state via Module 33 before assuming the feature is broken.
 
 ---
@@ -326,7 +332,7 @@ from a2a.client import A2AClient
 from a2a.types import AgentCard, SendMessageRequest, MessageSendParams
 from a2a.client.helpers import create_text_message_object
 
-AGENT_URL = "http://<host>:52001"  # vector_search_agent
+AGENT_URL = "http://127.0.0.1:52001"  # vector_search_agent; run on the docker host (port bound to INTERNAL_BIND_IP)
 
 async def call_vector_agent(query: str, top_k: int = 5) -> dict:
     async with httpx.AsyncClient(timeout=30.0) as client:
@@ -362,8 +368,10 @@ curl -X POST http://<host>:8012/api/0.5/a2a/jsonrpc \
 
 ### curl — message/send straight to a specialist sub-agent (bypassing the orchestrator)
 
+Run on the docker host: the sub-agent ports are bound to `INTERNAL_BIND_IP` (default `127.0.0.1`).
+
 ```bash
-curl -X POST http://<host>:52002/ -H "Content-Type: application/json" \
+curl -X POST http://127.0.0.1:52002/ -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":"req-1","method":"message/send","params":{
         "message":{"role":"user","messageId":"msg-001",
                    "parts":[{"type":"text","text":"{\"query\": \"error code 404\", \"top_k\": 3}"}]}}}'

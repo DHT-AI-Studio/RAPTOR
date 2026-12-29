@@ -7,9 +7,11 @@ import pytest
 from app.models.graph_search import TKGRequest
 from app.services import searcher
 from app.services.temporal_normalize import (
+    describe_confirmation,
     describe_dates,
     normalize_fact_dates,
     parse_bound,
+    with_ongoing_end,
 )
 
 from .test_graph_search import FakeClient, _stub_entity_search
@@ -36,6 +38,36 @@ def _when(time_start, time_end, tz="Asia/Taipei"):
 ])
 def test_dates_at_their_own_precision(time_start, time_end, when):
     assert _when(time_start, time_end) == when
+
+
+def test_a_confirmation_is_stated_in_the_facts_zone_at_its_precision():
+    """Stored at the start of the publish day in the fact's zone: in UTC that is the day before."""
+    day, month = parse_bound("2026-06-01", "Asia/Taipei"), parse_bound("2026-06", "Asia/Taipei")
+    assert describe_confirmation(day.lo_ms, day.hi_ms, "Asia/Taipei") == "2026-06-01"
+    assert describe_confirmation(month.lo_ms, month.hi_ms, "Asia/Taipei") == "2026-06"
+    assert describe_confirmation(day.lo_ms, None, "Asia/Taipei") == "2026-06-01"         # written before the end was kept
+    assert describe_confirmation(day.lo_ms + 3_600_000, None, "Asia/Taipei") == "2026-06-01T01:00:00+08:00"
+    assert describe_confirmation(None, None, "Asia/Taipei") is None
+
+
+def test_an_ongoing_end_is_not_an_unstated_one():
+    """§5.1: "since 2015" says it was still going on; an end the source never gives says nothing."""
+    start = parse_bound("2015-08", "Asia/Taipei")
+    assert describe_dates((start.lo_ms, start.hi_ms), None, "Asia/Taipei", ongoing=True) == "2015-08 (ongoing)"
+    assert describe_dates((start.lo_ms, start.hi_ms), None, "Asia/Taipei") == "2015-08 (no end date stated)"
+
+
+@pytest.mark.asyncio
+async def test_tkg_says_an_ongoing_fact_is_ongoing(monkeypatch):
+    await _stub_entity_search(monkeypatch, [{"entity_id": "p", "name": "Pichai", "type": "PERSON"}])
+    ceo = {"fact_id": "ceo", "entity": "Pichai", "relation": "serves as", "value": "CEO",
+           **with_ongoing_end(normalize_fact_dates("2015-08", None, "Asia/Taipei"), 1780272000000)}
+    stated = {"fact_id": "stated", "entity": "Pichai", "relation": "joined", "value": "Google",
+              **normalize_fact_dates("2004", None, "Asia/Taipei")}
+    client = FakeClient([("entity_id IN :eids", [ceo, stated])])
+    resp = await searcher.tkg_search(client, "demo", TKGRequest(query="Pichai", entity="Pichai"))
+    got = {f["fact_id"]: f["when"] for f in resp.temporal_facts}
+    assert got == {"ceo": "2015-08 (ongoing)", "stated": "2004 (no end date stated)"}
 
 
 def test_described_in_the_facts_own_timezone():

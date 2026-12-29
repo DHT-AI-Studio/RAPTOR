@@ -538,12 +538,24 @@ def _plain_message(m: ChatMessage) -> dict[str, Any]:
     out: dict[str, Any] = {"role": m.role, "content": content or ""}
     extra = m.model_extra or {}
     if extra.get("tool_calls"):
-        out["tool_calls"] = extra["tool_calls"]
+        out["tool_calls"] = [_ollama_tool_call(tc) for tc in extra["tool_calls"]]
     if extra.get("tool_call_id"):
         out["tool_call_id"] = extra["tool_call_id"]
     if extra.get("name"):
         out["name"] = extra["name"]
     return out
+
+
+def _ollama_tool_call(tc: Any) -> Any:
+    """OpenAI sends function.arguments as a JSON string; Ollama's /api/chat rejects anything but an object."""
+    fn = tc.get("function") if isinstance(tc, dict) else None
+    if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+        return tc
+    try:
+        args = json.loads(fn["arguments"]) if fn["arguments"].strip() else {}
+    except ValueError:
+        return tc
+    return {**tc, "function": {**fn, "arguments": args}} if isinstance(args, dict) else tc
 
 
 def _extract_image_and_prompt(messages: list[ChatMessage]):

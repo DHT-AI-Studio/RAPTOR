@@ -44,6 +44,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("rotate_passwords")
 
 REALM = os.getenv("ROTATE_REALM", "dhtsolution")
+# So the email can say which deployment it's from -- several hosts can run the
+# same realm/account names, and without this a recipient can't tell which
+# deployment's password a given email is for.
+API_VERSION = os.getenv("API_VERSION", "").strip()
 PASSWORD_LENGTH = int(os.getenv("ROTATE_PASSWORD_LENGTH", "20"))
 BCC_EMAIL = os.getenv("ROTATE_BCC_EMAIL", "").strip() or None
 _ALPHABET = string.ascii_letters + string.digits + "!@#%^&*"
@@ -128,18 +132,21 @@ def rotate_all() -> int:
             resp = KeycloakUser.set_user_password(user_id, new_password, REALM, token)
             if resp.status_code != 204:
                 raise RuntimeError(f"reset-password failed: {resp.status_code} {resp.text}")
+            version_line = f"API 版本：{API_VERSION}\n\n" if API_VERSION else ""
             body = (
                 f"您好，\n\n"
                 f"帳號 {username} 的密碼已依照每週輪替政策更新，新密碼如下：\n\n"
                 f"{new_password}\n\n"
+                f"{version_line}"
                 f"請妥善保管，切勿轉發。\n"
             )
+            subject = "RAPTOR 帳號密碼更新通知" + (f" (v{API_VERSION})" if API_VERSION else "")
             for i, email in enumerate(emails):
                 # Only BCC once per account, not once per recipient — the
                 # admin only needs to see the password one time.
                 _send(
                     to=email,
-                    subject="RAPTOR 帳號密碼更新通知",
+                    subject=subject,
                     body=body,
                     bcc=BCC_EMAIL if i == 0 else None,
                 )

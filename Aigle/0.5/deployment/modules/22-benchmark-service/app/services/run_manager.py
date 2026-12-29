@@ -123,7 +123,8 @@ async def execute_run(run_id: str) -> None:
         batch_outputs: list[str] | None = None
         if pipeline == "local_infer" and get_settings().local_infer_batch:
             br = await executor.infer_batch_local(
-                [tc.input for tc in schema.test_cases], target_url, config_override)
+                [tc.input for tc in schema.test_cases], target_url, config_override,
+                run_branch_id=run_branch_id)
             outs = br.get("outputs") or []
             if len(outs) == total:
                 batch_outputs = outs
@@ -213,7 +214,8 @@ async def execute_run(run_id: str) -> None:
         # local_infer checkpoint never lingers on the GPU between iterations.
         # (Best-effort: unload_local_infer never raises.)
         if pipeline == "local_infer" and get_settings().unload_after_run:
-            await executor.unload_local_infer(target_url, config_override.get("model_path"))
+            await executor.unload_local_infer(target_url, config_override.get("model_path"),
+                                              run_branch_id=run_branch_id)
 
 
 _MODERATION_PIPELINES = ("guardrail", "guardrail_image")

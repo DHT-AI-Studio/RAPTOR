@@ -5,7 +5,7 @@ import logging
 import os
 import uuid
 from typing import BinaryIO
-from urllib.parse import quote, urlencode, urlparse, urlunparse
+from urllib.parse import quote, unquote, urlencode, urlparse, urlunparse
 
 import aioboto3
 import botocore.exceptions
@@ -291,6 +291,12 @@ class ObjectStore:
         data.seek(0)
         return data.read()
 
+    # LakeFS's own delete_objects rejects a request outright above this many paths
+    # ("request size exceeded, max paths is set to 1000") -- confirmed live against
+    # a real LakeFS server. Same limit S3_MAX_BULK_DELETE_SIZE works around below,
+    # just enforced server-side here instead of being a documented API cap.
+    LAKEFS_MAX_BULK_DELETE_SIZE = 1000
+
     def _sync_transact_write(
         self,
         branch: str,
@@ -323,8 +329,9 @@ class ObjectStore:
                     obj = tx_branch.object(path=key)
                     obj.upload(data=self._as_bytes(data), content_type=content_type, pre_sign=False)
                     checksums[key] = obj.stat().checksum
-                if deletes:
-                    tx_branch.delete_objects(list(deletes))
+                deletes_list = list(deletes)
+                for i in range(0, len(deletes_list), self.LAKEFS_MAX_BULK_DELETE_SIZE):
+                    tx_branch.delete_objects(deletes_list[i:i + self.LAKEFS_MAX_BULK_DELETE_SIZE])
                 tx_branch.commit(message=commit_message)
                 merge_id = tx_branch.merge_into(branch, message=f"Merge {tx_name} into {branch}")
                 return merge_id, checksums
@@ -580,6 +587,13 @@ class ObjectStore:
 
         await asyncio.gather(*(_resolve_one_commit(version_id, wanted) for version_id, wanted in by_version.items()))
         return resolved
+
+    def to_internal_url(self, presigned_url: str) -> str:
+        """Re-sign a presigned path-style URL against settings.s3_internal_url, for in-cluster downloads."""
+        bucket, _, key = unquote(urlparse(presigned_url).path).lstrip("/").partition("/")
+        if not bucket or not key:
+            raise HTTPException(status_code=500, detail="Presigned URL has no bucket/key path")
+        return _presign_path_style_get(settings.s3_internal_url, bucket, key, {}, settings.presign_expiry_seconds)
 
     def _to_public_url(self, internal_url: str) -> str:
         """Rewrite a LakeFS-internal presigned URL's scheme+host to the public S3 endpoint."""

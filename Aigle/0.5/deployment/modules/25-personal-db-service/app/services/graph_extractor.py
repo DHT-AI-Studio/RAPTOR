@@ -177,7 +177,8 @@ async def _call_llm_raw(messages: list, timeout: float = 90.0, retries: int = 0,
                         "engine": "ollama",
                         "model_name": settings.chat_model_name,
                         "data": {"messages": messages},
-                        "options": {"temperature": 0.0, "think": settings.inference_think},
+                        "options": {"temperature": 0.0, "num_ctx": settings.inference_num_ctx,
+                                    "think": settings.inference_think},
                     },
                 )
                 if resp.status_code == 400:
@@ -289,7 +290,8 @@ async def extract_moment_entities_batched(
                 content = await _call_llm_raw([
                     {"role": "system", "content": _SYSTEM_PROMPT},
                     {"role": "user", "content": prompt},
-                ], timeout=120.0)
+                ], timeout=settings.graph_extraction_batch_timeout,
+                   retries=settings.graph_extraction_batch_retries, retry_delay=5.0)
                 if content.startswith("```"):
                     content = re.sub(r"^```(?:json)?\s*", "", content)
                     content = re.sub(r"\s*```$", "", content)

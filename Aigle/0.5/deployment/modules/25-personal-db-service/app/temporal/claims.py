@@ -15,6 +15,11 @@ Every claim must pass, deterministically:
     never become "X happened before Y"; `possible` wording needs one of them -- a feasible witness, since
     every relation in the set is satisfiable on its own.
   - **absence** (`{"kind": "absence"}`, "nothing else", "only"): rejected unless the retrieval was complete.
+  - **ongoing** (`{"kind": "ongoing", "fact"}`, "still"): the cited fact's end is `ongoing` (§5.1) -- its
+    source said it was still going on. Never that it is true now: the verdict carries
+    `confirmed_active_at`, the latest time the source shows it active (an instant, null when the source
+    gives none), and `confirmed_active_when`, that time as an answer states it (in the fact's zone, at its
+    precision); an answer states it as of then.
 
 Pure: no I/O. The caller loads the cited facts.
 """
@@ -25,7 +30,7 @@ from typing import Any
 
 from app.temporal.allen import RELATIONS, IntervalDomain, possible_relations
 
-KINDS = ("date", "ordering", "absence")
+KINDS = ("date", "ordering", "absence", "ongoing")
 ENDPOINTS = ("whole", "start", "end")
 WORDINGS = ("certain", "possible")
 MAX_CLAIMS = 50
@@ -35,7 +40,7 @@ MAX_EVIDENCE = 500
 def cited(claim: dict[str, Any]) -> list[str]:
     """The fact IDs a claim rests on."""
     kind = claim.get("kind")
-    if kind == "date":
+    if kind in ("date", "ongoing"):
         return [claim.get("fact")]
     if kind == "ordering":
         return [claim.get("subject"), claim.get("object")]
@@ -54,8 +59,8 @@ def verify(claims: list[dict[str, Any]], evidence: set[str],
            facts: dict[str, tuple[dict[str, Any], IntervalDomain | None]], complete: bool,
            parse: Callable[[str], tuple[int, int] | None]) -> list[dict[str, Any]]:
     """One verdict per claim: {verified, reason, ...what the server found}. *facts*: the cited facts that
-    exist and are active, with their endpoint ranges (None when unreadable). *parse*: a claimed date ->
-    its (lo_ms, hi_ms), None when it can't be read."""
+    exist and are active, with their endpoint ranges (None when unreadable); a row's `confirmed_active_at`
+    is an ISO time and its `confirmed_active_when` that time as text. *parse*: a claimed date -> its (lo_ms, hi_ms), None when it can't be read."""
     out = []
     for i, claim in enumerate(claims):
         verdict = _verify_one(claim if isinstance(claim, dict) else {}, evidence, facts, complete, parse)
@@ -80,6 +85,15 @@ def _verify_one(claim, evidence, facts, complete, parse) -> dict[str, Any]:
     if kind == "absence":
         return {"verified": True, "reason": None} if complete else \
             _reject("the retrieval was incomplete, so absence or completeness cannot be claimed")
+
+    if kind == "ongoing":
+        row, _ = facts[claim["fact"]]
+        when = row.get("when")
+        if row.get("e_state") != "ongoing":
+            return _reject(f"not ongoing: the evidence gives {when or 'no dates'}", evidence_when=when)
+        return {"verified": True, "reason": None, "evidence_when": when,
+                "confirmed_active_at": row.get("confirmed_active_at"),
+                "confirmed_active_when": row.get("confirmed_active_when")}
 
     if kind == "date":
         endpoint = claim.get("endpoint") or "whole"

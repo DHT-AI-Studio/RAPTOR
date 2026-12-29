@@ -3,7 +3,7 @@ agents/reranker_agent.py  —  port 52003
 A2A wrapper for reranking.
 Primary:  Module 25 /personal/search/rerank (was Module 17 /api/v1/search/rerank
           -- see the commented-out block below _rerank_module17, kept for rollback)
-Fallback: local cross-encoder (sentence-transformers)
+Fallback: the incoming (RRF) order, truncated to top_k
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from a2a.utils import get_message_text, new_agent_text_message
 from a2a_helpers import pack_result, unpack_request
 from loguru import logger
 from models import RerankerRequest, SearchHit, SearchResult
+from raptor_tracing import instrument_asgi
 
 PORT = 52005
 
@@ -79,7 +80,7 @@ def _rerank_module25(query: str, candidates: list[dict], top_k: int, branch_id: 
         reranked.sort(key=lambda x: x.get("score", 0.0), reverse=True)
         return reranked[:top_k]
     except (httpx.HTTPError, KeyError, ValueError) as exc:
-        logger.warning("[Reranker] Module 25 rerank failed: {} — falling back to local", exc)
+        logger.warning("[Reranker] Module 25 rerank failed: {} — returning RRF order", exc)
         return None
 
 
@@ -109,27 +110,8 @@ def _rerank_module25(query: str, candidates: list[dict], top_k: int, branch_id: 
 #         reranked.sort(key=lambda x: x.get("score", 0.0), reverse=True)
 #         return reranked[:top_k]
 #     except Exception as exc:
-#         logger.warning("[Reranker] Module 17 rerank failed: {} — falling back to local", exc)
+#         logger.warning("[Reranker] Module 17 rerank failed: {} — returning RRF order", exc)
 #         return None
-
-
-def _rerank_local(query: str, candidates: list[dict], top_k: int) -> list[dict]:
-    """Local cross-encoder fallback."""
-    try:
-        from sentence_transformers import CrossEncoder
-        model = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-        pairs  = [(query, c.get("content", "")) for c in candidates]
-        scores = model.predict(pairs)
-        scored = sorted(zip(candidates, scores), key=lambda x: x[1], reverse=True)
-        result = []
-        for c, score in scored[:top_k]:
-            c = c.copy()
-            c["score"] = float(score)
-            result.append(c)
-        return result
-    except Exception as exc:  # noqa: BLE001 -- sentence-transformers/torch exception surface isn't narrowly documented; already logged, fails open to RRF order
-        logger.warning("[Reranker] local cross-encoder failed: {} — returning RRF order", exc)
-        return candidates[:top_k]
 
 
 def _do_rerank(req: RerankerRequest) -> SearchResult:
@@ -139,8 +121,8 @@ def _do_rerank(req: RerankerRequest) -> SearchResult:
     reranked = _rerank_module25(req.query, deduped, req.top_k)
     source   = "reranker:module25"
     if reranked is None:
-        reranked = _rerank_local(req.query, deduped, req.top_k)
-        source   = "reranker:local"
+        reranked = deduped[:req.top_k]
+        source   = "reranker:rrf"
 
     hits = [
         SearchHit(
@@ -175,8 +157,8 @@ class RerankerExecutor(AgentExecutor):
 
 agent_card = AgentCard(
     name="reranker_agent",
-    description="Re-scores merged candidates. Primary: Module 25 rerank. Fallback: local cross-encoder.",
-    version="0.5.0",
+    description="Re-scores merged candidates. Primary: Module 25 rerank. Fallback: RRF order.",
+    version="0.5.1",
     url="http://raptor-reranker-agent:52005",
     defaultInputModes=["text"],
     defaultOutputModes=["text"],
@@ -194,4 +176,4 @@ if __name__ == "__main__":
     handler = DefaultRequestHandler(agent_executor=RerankerExecutor(), task_store=InMemoryTaskStore())
     app = A2AStarletteApplication(agent_card, handler)
     logger.info("RerankerAgent starting on port {}", PORT)
-    uvicorn.run(app.build(), host="0.0.0.0", port=PORT)
+    uvicorn.run(instrument_asgi(app.build(), "reranker-agent"), host="0.0.0.0", port=PORT)

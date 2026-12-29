@@ -1,50 +1,35 @@
-"""The four RPCs that are in the proto but not built must answer UNIMPLEMENTED.
+"""No RPC in the contract may be an unbuilt placeholder without being listed here.
 
-docs/_internal/KNOWN_ISSUES.md listed this as a test gap: deleting one of their `context.abort(UNIMPLEMENTED, ...)`
-lines would not have been caught by anything. They are still part of the published contract, so a
-client calling one must get a clear UNIMPLEMENTED, not an empty success or an INTERNAL error.
+GetJobStatus and StreamVideo, the last two placeholders, were removed (VIE01-601) in favour of
+GetJob/WatchJob and StreamVideoSegment.
 """
 from __future__ import annotations
 
-import grpc
-import pytest
-from conftest import make_token
+import inspect
+
 from raptor.v1 import raptor_pb2
+from server import RaptorServiceServicer
 
-AUTH = (("authorization", f"Bearer {make_token()}"),)
-
-# (rpc name, request, is a server-streaming call)
-_UNBUILT = [
-    ("GetAsset", raptor_pb2.GetAssetRequest(asset_path="a"), False),
-    ("Chat", raptor_pb2.ChatRequest(message="hi"), True),
-    ("GetJobStatus", raptor_pb2.GetJobStatusRequest(correlation_id="j", media_type="video"), False),
-    ("StreamVideo", raptor_pb2.StreamVideoRequest(asset_path="a"), True),
-]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("name", "request_message", "streaming"), _UNBUILT, ids=[u[0] for u in _UNBUILT])
-async def test_an_unbuilt_rpc_answers_unimplemented(raptor_stub, name, request_message, streaming):
-    call = getattr(raptor_stub, name)(request_message, metadata=AUTH)
-    with pytest.raises(grpc.aio.AioRpcError) as caught:
-        if streaming:
-            async for _ in call:
-                pass
-        else:
-            await call
-    assert caught.value.code() == grpc.StatusCode.UNIMPLEMENTED
-    assert name in caught.value.details() or "not implemented" in caught.value.details().lower()
+# RPCs that are in the proto but answer UNIMPLEMENTED. A new placeholder must be added here,
+# together with a test of what it answers.
+_UNBUILT: set[str] = set()
 
 
 def test_the_list_covers_every_rpc_the_servicer_aborts_with_unimplemented():
-    """If another RPC is added as a placeholder, it must be added to _UNBUILT too."""
-    import inspect
-
-    from server import RaptorServiceServicer
-
     placeholders = {
         name
         for name, member in inspect.getmembers(RaptorServiceServicer, inspect.isfunction)  # coroutines and generators
         if "UNIMPLEMENTED" in inspect.getsource(member) and "not implemented in this phase" in inspect.getsource(member)
     }
-    assert placeholders == {u[0] for u in _UNBUILT}
+    assert placeholders == _UNBUILT
+
+
+def test_every_rpc_in_the_contract_has_a_handler():
+    methods = {m.name for m in raptor_pb2.DESCRIPTOR.services_by_name["RaptorService"].methods}
+    assert methods <= set(vars(RaptorServiceServicer))
+
+
+def test_the_removed_rpcs_are_gone_from_the_contract():
+    methods = {m.name for m in raptor_pb2.DESCRIPTOR.services_by_name["RaptorService"].methods}
+    assert not methods & {"GetJobStatus", "StreamVideo"}
+    assert {"GetJob", "WatchJob", "StreamVideoSegment"} <= methods

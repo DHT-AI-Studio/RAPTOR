@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 
+import httpx
 from app.core.config import get_settings
 from app.services.token_manager import OwnershipConflictError, TokenManager
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -129,9 +130,25 @@ async def register_agent(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
-    except Exception as exc:  # noqa: BLE001 -- catch-all for any other Keycloak/validation failure, surfaced as 401 with detail
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail=f"Client credential validation failed: {exc}")
+    # The client_credentials check against Keycloak: a refusal of the caller's credentials is
+    # the caller's to fix (400); Keycloak failing or unreachable is not (502 / 503), so a
+    # caller is never told to change a secret that was fine. Details are only logged.
+    except httpx.HTTPStatusError as exc:
+        _logger.warning("agent registration: Keycloak answered %s: %s",
+                        exc.response.status_code, exc.response.text[:500])
+        if exc.response.status_code in (400, 401):   # invalid_client / unauthorized_client / bad scope
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="The client_id or client_secret was rejected") from None
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail="Keycloak returned an error") from None
+    except httpx.RequestError as exc:
+        _logger.warning("agent registration: Keycloak unreachable: %r", exc)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Keycloak is unavailable") from None
+    except Exception:  # anything else is a server fault, not the caller's credentials
+        _logger.exception("agent registration failed")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail="Agent registration failed") from None
 
     return RegisterResponse(agent_token=agent_token, expires_in=get_settings().agent_token_ttl_seconds)
 

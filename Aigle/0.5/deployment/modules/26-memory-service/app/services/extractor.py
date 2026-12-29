@@ -153,7 +153,8 @@ async def _default_llm(turn_text: str, existing_facts: list[dict]) -> str:
                 # whitespace (' '.join(text.split())), which destroys the newline
                 # structure separating the few-shot example from the real data below
                 # it — the model then can't tell them apart and returns [].
-                "options": {"temperature": 0, "max_tokens": 512, "clean_input": False, "think": settings.inference_think},
+                "options": {"temperature": 0, "max_tokens": 512, "clean_input": False,
+                            "num_ctx": settings.inference_num_ctx, "think": settings.inference_think},
             },
         )
         if resp.status_code == 400:

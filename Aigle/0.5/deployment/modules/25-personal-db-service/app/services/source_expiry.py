@@ -56,6 +56,11 @@ async def _ensure(client: ArcadeDBClient, db: str) -> None:
         _ready.add(db)
 
 
+async def _has_type(client: ArcadeDBClient, db: str) -> bool:
+    """Whether the tenant has ever registered an inline source; querying a missing type is an ArcadeDB SEVERE."""
+    return bool(await client.query(db, "SELECT name FROM schema:types WHERE name = 'SourceExpiry'"))
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -90,9 +95,12 @@ async def get(client: ArcadeDBClient, branch_id: str, version_id: str) -> dict[s
 async def is_expired(client: ArcadeDBClient, db: str, version_id: str) -> bool:
     """Whether this source's expiry has passed (or it was already expired / deleted)."""
     try:
+        if not await _has_type(client, db):
+            return False
         rows = await client.query(db, "SELECT expires_at, state FROM SourceExpiry WHERE version_id = :v",
                                   params={"v": version_id})
-    except Exception:  # noqa: BLE001 -- a database with no SourceExpiry type has no inline sources
+    except Exception as exc:  # noqa: BLE001 -- unknown expiry must not block a status change
+        logger.warning("[expiry] expiry check failed in %s: %s", db, exc)
         return False
     return bool(rows) and (rows[0].get("state") != "pending" or (rows[0].get("expires_at") or 0) <= _now_ms())
 
@@ -100,10 +108,11 @@ async def is_expired(client: ArcadeDBClient, db: str, version_id: str) -> bool:
 async def mark_deleted(client: ArcadeDBClient, db: str, version_id: str) -> None:
     """Physical deletion has removed the source (Module 04's destroy)."""
     try:
-        await client.command(db, "UPDATE SourceExpiry SET state = 'deleted', updated_at = :now WHERE version_id = :v",
-                             params={"v": version_id, "now": _now_ms()})
-    except Exception as exc:  # noqa: BLE001 -- no SourceExpiry type: nothing was registered
-        logger.debug("[expiry] nothing to mark deleted in %s: %s", db, exc)
+        if await _has_type(client, db):
+            await client.command(db, "UPDATE SourceExpiry SET state = 'deleted', updated_at = :now WHERE version_id = :v",
+                                 params={"v": version_id, "now": _now_ms()})
+    except Exception as exc:  # noqa: BLE001 -- the source is already gone; the record only tracks it
+        logger.warning("[expiry] mark deleted failed in %s: %s", db, exc)
 
 
 async def _still_visible(client: ArcadeDBClient, db: str, version_id: str) -> bool:
@@ -123,6 +132,8 @@ async def sweep_database(client: ArcadeDBClient, db: str) -> int:
     from app.services.indexer import (
         set_status_by_version,  # imported lazily: indexer imports this module
     )
+    if not await _has_type(client, db):
+        return 0
     rows = await client.query(
         db, "SELECT version_id, branch_id, state FROM SourceExpiry WHERE state <> 'deleted' AND expires_at <= :now",
         params={"now": _now_ms()})
@@ -145,8 +156,8 @@ async def sweep(client: ArcadeDBClient) -> int:
             continue
         try:
             total += await sweep_database(client, db)
-        except Exception as exc:  # noqa: BLE001 -- a database from before P21 has no SourceExpiry type
-            logger.debug("[expiry] skip %s: %s", db, exc)
+        except Exception as exc:  # noqa: BLE001 -- one tenant's failure must not stop the others
+            logger.warning("[expiry] skip %s: %s", db, exc)
     return total
 
 

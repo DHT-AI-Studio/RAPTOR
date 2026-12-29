@@ -122,6 +122,7 @@ async def test_local_infer_injects_model_path_from_config_override(monkeypatch):
         async def post(self, url, json=None, headers=None):
             captured["url"] = url
             captured["json"] = json
+            captured["headers"] = headers
             return _FakeResponse({"output": "Paris", "latency_ms": 5.0})
 
     monkeypatch.setattr(executor.httpx, "AsyncClient", lambda *a, **k: _CapClient())
@@ -129,12 +130,38 @@ async def test_local_infer_injects_model_path_from_config_override(monkeypatch):
         "local_infer",
         {"inputs": "capital of France?"},
         config_override={"model_path": "/models/ft123", "temperature": 0.1},
+        run_branch_id="submitter-sub",
     )
     assert result["output"] == "Paris"
     assert "inference/infer" in captured["url"]
     assert captured["json"]["model_path"] == "/models/ft123"   # from config_override
     assert captured["json"]["inputs"] == "capital of France?"  # from test-case input
     assert captured["json"]["temperature"] == 0.1
+    assert captured["headers"]["X-Branch-ID"] == "submitter-sub"
+
+
+async def test_local_infer_without_a_branch_id_errors_without_calling_module16(monkeypatch):
+    """No test-case branch_id/user_id and no run_branch_id -- Module 16 would
+    reject this unauthenticated anyway, so it's never even called."""
+    called = {"post": False}
+
+    class _CapClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, *a, **k):
+            called["post"] = True
+            return _FakeResponse({"output": "should not get here"})
+
+    monkeypatch.setattr(executor.httpx, "AsyncClient", lambda *a, **k: _CapClient())
+    result = await executor.call_pipeline(
+        "local_infer", {"inputs": "hi"}, config_override={"model_path": "/models/ft123"},
+    )
+    assert result["error"]
+    assert not called["post"]
 
 
 async def test_lifecycle_infer_builds_module07_body_and_extracts_response(monkeypatch):
@@ -220,15 +247,37 @@ async def test_unload_local_infer_posts_model_path(monkeypatch):
         async def post(self, url, json=None, headers=None):
             captured["url"] = url
             captured["json"] = json
+            captured["headers"] = headers
             return _FakeResponse({"unloaded": True, "model_path": "/models/ft123"})
 
     monkeypatch.setattr(executor.httpx, "AsyncClient", lambda *a, **k: _CapClient())
-    await executor.unload_local_infer(model_path="/models/ft123")
+    await executor.unload_local_infer(model_path="/models/ft123", run_branch_id="submitter-sub")
     assert captured["url"].endswith("/api/v1/inference/unload")
     assert captured["json"] == {"model_path": "/models/ft123"}
+    assert captured["headers"]["X-Branch-ID"] == "submitter-sub"
+
+
+async def test_unload_local_infer_without_a_branch_id_is_skipped(monkeypatch):
+    """Module 16 would reject this unauthenticated anyway -- skip the call
+    entirely rather than send it without X-Branch-ID."""
+    called = {"post": False}
+
+    class _CapClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, *a, **k):
+            called["post"] = True
+
+    monkeypatch.setattr(executor.httpx, "AsyncClient", lambda *a, **k: _CapClient())
+    await executor.unload_local_infer(model_path="/models/ft123")
+    assert not called["post"]
 
 
 async def test_unload_local_infer_swallows_errors(monkeypatch):
     _patch_client(monkeypatch, post_exc=httpx.ConnectError("down"))
     # Must not raise — freeing VRAM is best-effort.
-    await executor.unload_local_infer(model_path="/models/ft123")
+    await executor.unload_local_infer(model_path="/models/ft123", run_branch_id="submitter-sub")

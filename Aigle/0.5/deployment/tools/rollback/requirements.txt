@@ -1,0 +1,6 @@
+# Lazy-imported store clients, same pins as deployment/tools/data-migration. No PyYAML:
+# rollback has no inventory step (that is a data-migration concern).
+httpx==0.28.1
+asyncpg==0.30.0
+redis==6.4.0
+boto3==1.38.27

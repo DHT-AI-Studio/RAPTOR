@@ -78,6 +78,12 @@ class Settings:
 
     # Auth (POST /audio/session/token): JWKS from Keycloak, or a fixed PEM public key
     keycloak_url: str = "http://raptor-keycloak:8080"
+    # The only realm this service trusts, and the externally-visible Keycloak address Keycloak
+    # itself signs tokens with (iss) -- both are config, never read from the token under
+    # verification (VIE01-426: deriving which realm's JWKS to trust from the token itself lets
+    # any realm on the same Keycloak instance impersonate this one).
+    keycloak_realm: str = "dhtsolution"
+    keycloak_public_url: str = ""  # falls back to keycloak_url if unset
     jwt_public_key: str = ""
     jwt_audience: str = ""
 
@@ -205,6 +211,8 @@ class Settings:
             config_timeout_s=_float("RT_CONFIG_TIMEOUT_S", cls.config_timeout_s),
             heartbeat_s=_float("RT_HEARTBEAT_S", cls.heartbeat_s),
             keycloak_url=_env("KEYCLOAK_URL", cls.keycloak_url).rstrip("/"),
+            keycloak_realm=_env("KEYCLOAK_REALM", cls.keycloak_realm),
+            keycloak_public_url=_env("KEYCLOAK_PUBLIC_URL", cls.keycloak_public_url).rstrip("/"),
             jwt_public_key=_env("RT_JWT_PUBLIC_KEY").replace("\\n", "\n"),
             jwt_audience=_env("RT_JWT_AUDIENCE"),
             grpc_enabled=_bool("RT_GRPC_ENABLED", cls.grpc_enabled),

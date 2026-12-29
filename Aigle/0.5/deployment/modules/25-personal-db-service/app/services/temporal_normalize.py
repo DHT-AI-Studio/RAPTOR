@@ -205,6 +205,29 @@ def normalize_fact_dates(time_start: Any, time_end: Any, tz_name: str) -> dict[s
     }
 
 
+def with_ongoing_end(dates: dict[str, Any], confirmed_ms: int | None) -> dict[str, Any]:
+    """A "since X" fact (§5.1, Appendix D F1): still true when its evidence was written, so its end is
+    `ongoing`, not unknown. *dates* is normalize_fact_dates()'s output; *confirmed_ms* the latest time the
+    evidence shows it active (the source's publish / capture time), None when the source gives none.
+
+    - with *confirmed_ms*: the end is [confirmed_active_at, unbounded) and the start must not be after it --
+      a start range partly after it is narrowed; one wholly after it quarantines the row (the end is then
+      unknown, as it would be without this step);
+    - without: the end stays `ongoing` with no confirmed_active_at (UNRESOLVED_ONGOING_ANCHOR) -- no bound
+      is guessed, so it relates like an unknown end.
+    Only a fact with a known start and no stated end can be ongoing; any other row is returned unchanged."""
+    out = {**dates, "confirmed_active_at": None}
+    if out["s_state"] != "known" or out["e_state"] != "unknown":
+        return out
+    if confirmed_ms is not None and confirmed_ms < out["s_lo"]:
+        reasons = [r for r in (out["quarantine_reason"], "confirmed_active_at is before time_start") if r]
+        return {**out, "quarantine_reason": "; ".join(reasons), "requires_reextraction": True}
+    out.update(e_state="ongoing", confirmed_active_at=confirmed_ms)
+    if confirmed_ms is not None:
+        out["s_hi"] = min(out["s_hi"], confirmed_ms)
+    return out
+
+
 _WRITTEN_DAY = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 
 
@@ -267,10 +290,28 @@ def _range_text(lo_ms: int, hi_ms: int, tz: ZoneInfo) -> str:
     return a if a == b else f"{a}..{b}"
 
 
-def describe_dates(start: tuple[int, int] | None, end: tuple[int, int] | None, tz_name: str) -> str | None:
+def describe_confirmation(lo_ms: int | None, hi_ms: int | None, tz_name: str) -> str | None:
+    """When an ongoing fact was last confirmed, as an answer may state it: at the precision it was given
+    ("2026-06-01", "2026-06"), in the fact's zone -- never the UTC instant, which falls on the previous
+    day east of UTC. A row written before the end was stored (hi_ms None) is read as the day it starts on
+    when it starts at midnight -- the temporal job confirms with a day -- else as the instant."""
+    if lo_ms is None:
+        return None
+    tz = ZoneInfo(tz_name)
+    if hi_ms is None:
+        lo = datetime.fromtimestamp(lo_ms / 1000, tz)
+        day_end = datetime.combine(lo.date() + timedelta(days=1), time.min, tz)
+        hi_ms = int(day_end.timestamp() * 1000) - 1 if lo.time() == time.min else lo_ms
+    return _range_text(lo_ms, hi_ms, tz)
+
+
+def describe_dates(start: tuple[int, int] | None, end: tuple[int, int] | None, tz_name: str,
+                   ongoing: bool = False) -> str | None:
     """A fact's dates as an answer may state them (temporal plan D8): each endpoint at its own
-    precision, e.g. "2024-07", "2008 to 2013", "2010-06-01 (no end date stated)". `start` /
-    `end` are (lo_ms, hi_ms) ranges, None when unknown; None when neither is known.
+    precision, e.g. "2024-07", "2008 to 2013", "2010-06-01 (no end date stated)", "2015-08 (ongoing)".
+    `start` / `end` are (lo_ms, hi_ms) ranges, None when unknown; None when neither is known.
+    *ongoing*: the end is `ongoing` (§5.1) -- the source says it was still going on, which is not the
+    same as giving no end.
 
     The legacy time_start / time_end projections pad a month or a year to a day ("2024-07" is
     stored as 2024-07-01), and a model reading them states a day the source never gave."""
@@ -280,7 +321,7 @@ def describe_dates(start: tuple[int, int] | None, end: tuple[int, int] | None, t
     if s and e:
         return s if s == e else f"{s} to {e}"
     if s:
-        return f"{s} (no end date stated)"
+        return f"{s} (ongoing)" if ongoing else f"{s} (no end date stated)"
     if e:
         return f"until {e} (no start date stated)"
     return None
