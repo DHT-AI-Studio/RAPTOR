@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Guardrail**: all six registered entry points are screened; strict mode fails closed when screening is unavailable
+- **Guardrail**: all six registered entry points are screened, including the gRPC interceptor; strict mode fails closed when screening is unavailable
 - **Media pipeline**: faster speech recognition (amd64 and ARM64), long videos no longer fail in audio analysis, single-pass keyframe extraction
 - **Security**: default secrets removed from code (these settings are now required), weak-default secret scan in CI, OpenSearch certificate checks on by default
 - **gRPC** (module 36): `GetJobStatus` and `StreamVideo` removed (breaking); use `GetJob`/`WatchJob` and `StreamVideoSegment`
@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Module 16 (training service) is amd64-only
 - Media-pipeline dead-letter queues have no consumer or retry
 - MCP over stdio acts as one fixed account
+- MCP memory-write, memory-retrieve and temporal tools call gateway routes that are not screened
 - Full list and upgrade notes: [`Aigle/0.5/docs/CHANGELOG.md`](../Aigle/0.5/docs/CHANGELOG.md)
 
 ---

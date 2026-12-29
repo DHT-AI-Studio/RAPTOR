@@ -118,7 +118,7 @@ For detailed API documentation, usage examples, and access instructions, see [`A
 ### Version Aigle 0.5.1
 
 - **Backup, restore and rollback**: checksummed backups, a backup → restore → verify drill that reports RPO and RTO, and tools to move data from 0.4 to 0.5 and back
-- **Guardrail coverage**: all six registered entry points are screened, and strict mode fails closed when screening is unavailable
+- **Guardrail coverage**: all six registered entry points are screened, including the gRPC interceptor, and strict mode fails closed when screening is unavailable; MCP tools are screened through the chat, A2A and search routes, but its memory-write, memory-retrieve and temporal tools are not
 - **Media pipeline**: faster speech recognition on amd64 and ARM64, long videos no longer fail in audio analysis, single-pass keyframe extraction
 - **Observability**: OpenTelemetry traces in Tempo across chat, A2A, MCP and media processing; a richer gateway access log; `/health` reports the build
 - **gRPC Gateway**: `GetAsset` and `Chat` are implemented; `GetJobStatus` and `StreamVideo` are removed in favor of `GetJob`/`WatchJob` and `StreamVideoSegment`
@@ -134,7 +134,7 @@ New in this release:
 - **LLM Inference Service**: text (translate/summarize/complete/transform) and voice (diarize/STT/TTS/clone) task APIs, split out on top of Module 07's model registry and runtime (module 35)
 - **Document Processing Agent**: now independently deployable — classify/extract/summarize/compare/qa/parse_table/search over documents (module 29)
 - **ARM64/GB10 support**: every currently-deployable module except the training service builds and runs on both amd64 and arm64, confirmed on real GB10/GX10 hardware
-- **Guardrail coverage, mostly extended**: Module 23's moderation auto-flagging and the A2A host orchestrator's guardrail pre-check both shipped this release; MCP tool-call input screening and the gRPC unary interceptor are still in progress — full status in [`Aigle/0.5/docs/CHANGELOG.md`](Aigle/0.5/docs/CHANGELOG.md)
+- **Guardrail coverage, mostly extended**: Module 23's moderation auto-flagging and the A2A host orchestrator's guardrail pre-check both shipped this release; MCP tool-call input screening and the gRPC unary interceptor were still in progress in 0.5.0; 0.5.1 completes the gRPC interceptor and screens MCP tools on the chat, A2A and search routes — full status in [`Aigle/0.5/docs/CHANGELOG.md`](Aigle/0.5/docs/CHANGELOG.md)
 
 Carried over from Aigle 0.4:
 
@@ -584,7 +584,7 @@ The following features are planned for upcoming releases to transform RAPTOR int
 - Automated flagging system — delivered (module 23's moderation-flag workflow)
 - GDPR/CCPA compliance workflows — delivered (module 33: erasure, export, DSAR, consent, retention, legal hold)
 - Comprehensive audit reporting — delivered (module 23's violation audit log, module 33's audit log)
-- *Guardrail policy enforcement coverage across every entry point (MCP tool calls, the gRPC interceptor) is still incomplete this release — see [`Aigle/0.5/docs/CHANGELOG.md`](Aigle/0.5/docs/CHANGELOG.md)*
+- *Guardrail policy enforcement: the gRPC interceptor is delivered in v0.5.1; MCP memory-write, memory-retrieve and temporal tools are not screened yet — see [`Aigle/0.5/docs/CHANGELOG.md`](Aigle/0.5/docs/CHANGELOG.md)*
 
 ### **3. Graph database & GraphRAG (v0.3 — ✅ delivered)**
 
