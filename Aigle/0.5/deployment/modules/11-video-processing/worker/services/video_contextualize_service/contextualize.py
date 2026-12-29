@@ -11,6 +11,7 @@ from config import (
     BATCH_SIZE,
     INFERENCE_MAX_LENGTH,
     INFERENCE_MODEL,
+    INFERENCE_NUM_CTX,
     INFERENCE_TEMPERATURE,
     INFERENCE_THINK,
     INFERENCE_TIMEOUT,
@@ -19,6 +20,15 @@ from config import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _ContentPolicyBlockedError(Exception):
+    """module 07's /inference/infer blocked this batch's prompt (no generated answer to keep -- this call has no on_output_block)."""
+
+    def __init__(self, category: str | None, direction: str | None):
+        super().__init__(f"blocked: category={category} direction={direction}")
+        self.category = category
+        self.direction = direction
 
 
 def _build_prompt(global_summary: str, batch: list[dict[str, Any]]) -> str:
@@ -75,7 +85,8 @@ async def _call_inference(client: httpx.AsyncClient, prompt: str) -> str:
         "engine": "ollama",
         "model_name": INFERENCE_MODEL,
         "data": {"inputs": prompt},
-        "options": {"max_length": INFERENCE_MAX_LENGTH, "temperature": INFERENCE_TEMPERATURE, "think": INFERENCE_THINK},
+        "options": {"max_length": INFERENCE_MAX_LENGTH, "temperature": INFERENCE_TEMPERATURE,
+                    "num_ctx": INFERENCE_NUM_CTX, "think": INFERENCE_THINK},
     }
     headers = {"accept": "application/json", "Content-Type": "application/json"}
     response = await client.post(
@@ -84,6 +95,16 @@ async def _call_inference(client: httpx.AsyncClient, prompt: str) -> str:
         headers=headers,
         timeout=INFERENCE_TIMEOUT,
     )
+    if response.status_code == 400:
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        detail = body.get("detail")
+        if not isinstance(detail, dict):
+            detail = {}
+        if detail.get("error_type") == "PolicyViolationError":
+            raise _ContentPolicyBlockedError(detail.get("category"), detail.get("direction"))
     response.raise_for_status()
     return response.json().get("result", {}).get("response", "").strip()
 
@@ -93,7 +114,8 @@ async def _process_batch(
     client: httpx.AsyncClient,
     global_summary: str,
     batch: list[dict[str, Any]],
-) -> list[str]:
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """(prefixes, flagged) -- flagged is every moment in a blocked batch (can't tell which one triggered it, conservative over silent)."""
     async with semaphore:
         prompt = _build_prompt(global_summary, batch)
         logger.info(
@@ -108,21 +130,29 @@ async def _process_batch(
                 "Inference response received for batch starting at moment_index=%s",
                 batch[0]["moment_index"],
             )
-            return _parse_json_array(raw, batch)
+            return _parse_json_array(raw, batch), []
+        except _ContentPolicyBlockedError as exc:
+            logger.warning(
+                "Inference call blocked for batch starting at moment_index=%s: category=%s direction=%s",
+                batch[0]["moment_index"], exc.category, exc.direction,
+            )
+            categories = [c for c in (exc.category or "").split(",") if c]
+            flagged = [{"moment_index": m["moment_index"], "categories": categories} for m in batch] if categories else []
+            return [""] * len(batch), flagged
         except (httpx.HTTPError, ValueError, AttributeError) as exc:
             logger.warning(
                 "Inference call failed for batch starting at moment_index=%s: %s; using empty prefixes",
                 batch[0]["moment_index"],
                 exc,
             )
-            return [""] * len(batch)
+            return [""] * len(batch), []
 
 
 async def generate_contextual_prefixes(
     global_summary: str,
     moments: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Return moments list with 'contextual_prefix' added to each dict."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(moments with 'contextual_prefix' added, flagged moments -- see _process_batch)."""
     batches = [moments[i : i + BATCH_SIZE] for i in range(0, len(moments), BATCH_SIZE)]
     logger.info("Contextualizing %d moments across %d batches", len(moments), len(batches))
 
@@ -132,10 +162,11 @@ async def generate_contextual_prefixes(
             *[_process_batch(semaphore, client, global_summary, batch) for batch in batches]
         )
 
-    flat_prefixes = [prefix for batch_prefixes in results for prefix in batch_prefixes]
+    flat_prefixes = [prefix for batch_prefixes, _ in results for prefix in batch_prefixes]
+    flagged = [entry for _, batch_flagged in results for entry in batch_flagged]
     enriched = []
     for moment, prefix in zip(moments, flat_prefixes):
         enriched.append({**moment, "contextual_prefix": prefix})
 
     logger.info("Contextualization complete: %d moments enriched", len(enriched))
-    return enriched
+    return enriched, flagged

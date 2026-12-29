@@ -7,6 +7,8 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
+import aiohttp
+import description_text_scan
 import image_moderation
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import KafkaError
@@ -30,6 +32,8 @@ from config import (
 )
 from dotenv import load_dotenv
 from message_utils import ImageResultMerger, MessageBuilder, create_final_result_message
+from moderation_flag_reporter import report_moderation_flags
+from raptor_tracing import consume
 from redis_manager import RedisStateManager
 
 # 計算上層資料夾的路徑
@@ -129,7 +133,7 @@ class ImageOrchestratorKafkaHandler:
         async for message in consumer:
             ids = self._claim_ids_from_message(message.value)
             if ids is None:
-                await self.handle_image_request(message.value, producer)
+                await consume(message, self.handle_image_request(message.value, producer))
                 await consumer.commit()
                 continue
 
@@ -145,13 +149,13 @@ class ImageOrchestratorKafkaHandler:
                 logger.warning(f"Claim failed (transient) for {correlation_id}: leaving uncommitted for redelivery")
                 continue
 
-            await self.handle_image_request(message.value, producer)
+            await consume(message, self.handle_image_request(message.value, producer))
             await consumer.commit()
     
     async def process_results(self, consumer: AIOKafkaConsumer, producer: AIOKafkaProducer):
         """處理各服務的結果"""
         async for message in consumer:
-            await self.handle_service_result(message.value, producer, message.topic)
+            await consume(message, self.handle_service_result(message.value, producer, message.topic))
     
     async def handle_image_request(self, message: dict[str, Any], producer: AIOKafkaProducer):
         """處理圖片處理請求"""
@@ -325,9 +329,7 @@ class ImageOrchestratorKafkaHandler:
         logger.info(f"OCR request ID: {ocr_request['payload']['request_id']}")
 
     async def run_moderation(self, producer: AIOKafkaProducer, correlation_id: str, image_path: str, filename: str | None):
-        """CM-2: moderate the image, keep the flags in the job's state for the merge
-        (Module 25) and write them to Module 04. Never raises: the request was
-        already handed to the description and OCR services."""
+        """CM-2: moderate the image, stash the flags on state for the merge and for handle_index_completed() to report (GB-6: reporting immediately here always lost the race against the indexer)."""
         try:
             try:
                 flags = await image_moderation.moderate_image(image_path, filename)
@@ -348,15 +350,6 @@ class ImageOrchestratorKafkaHandler:
             # description, OCR and moderation finishes last is the one that merges.
             self.redis_manager.update_state(correlation_id, {"moderation_flags": flags, "moderation_done": True})
             await self.check_and_merge_results(producer, correlation_id)
-
-            ids = self._claim_ids_from_message(state["original_message"])
-            if ids:
-                asset_path, version_id, _cid, user_id, branch_id = ids
-                await self.seaweedfs_client.update_moderation(user_id, branch_id, asset_path, version_id, flags)
-                try:
-                    await image_moderation.report_flags(flags, asset_path, version_id, branch_id)
-                except Exception as exc:  # noqa: BLE001 -- CM-5 reporting must never affect CM-2's own moderation result
-                    logger.warning(f"[moderation-flag] report_flags failed for {asset_path}: {exc}")
         except Exception as e:
             logger.error(f"Error in image moderation for {correlation_id}: {e}", exc_info=True)
             state = self.redis_manager.get_state(correlation_id)
@@ -468,6 +461,7 @@ class ImageOrchestratorKafkaHandler:
                 # 趁合併檔案還存在，萃取 summary/text 存入 Redis
                 summary = None
                 text = None
+                text_chunk_id = None
                 try:
                     merged_data = await asyncio.to_thread(self._load_json_file_sync, merged_file_path)
                     for item in merged_data:
@@ -476,14 +470,31 @@ class ImageOrchestratorKafkaHandler:
                             summary = item_payload.get("summary")
                         elif item_payload.get("embedding_type") == "text":
                             text = item_payload.get("text")
+                            text_chunk_id = item.get("id")
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError) as read_err:
                     logger.warning(f"Could not pre-read merged file: {read_err}")
+
+                # CM-4 parity: scan the VLM description and OCR text, which CM-2's raw-image scan never covered.
+                description_flag = None
+                ocr_flag = None
+                guardrail_url = os.environ.get("GUARDRAIL_URL", "").strip()
+                if description_text_scan.enabled() and guardrail_url:
+                    fail_mode = "closed" if description_text_scan.fail_closed() else "open"
+                    if summary:
+                        description_flag = await description_text_scan.scan_description(
+                            summary, guardrail_url, description_text_scan.default_timeout_ms(), fail_mode=fail_mode)
+                    if text:
+                        ocr_flag = await description_text_scan.scan_description(
+                            text, guardrail_url, description_text_scan.default_timeout_ms(), fail_mode=fail_mode)
 
                 self.redis_manager.update_state(correlation_id, {
                     "step": "save",
                     "merged_file_path": merged_file_path,
                     "summary": summary,
-                    "text": text
+                    "text": text,
+                    "description_moderation_flag": description_flag,
+                    "ocr_moderation_flag": ocr_flag,
+                    "ocr_chunk_id": text_chunk_id,
                 })
 
                 
@@ -541,6 +552,10 @@ class ImageOrchestratorKafkaHandler:
                 "summary": summary,
                 "text": text,
                 "branch_id": state.get("branch_id", ""),
+                "moderation_flags": state.get("moderation_flags"),  # GB-6: carried through for handle_index_completed() to report
+                "description_moderation_flag": state.get("description_moderation_flag"),
+                "ocr_moderation_flag": state.get("ocr_moderation_flag"),
+                "ocr_chunk_id": state.get("ocr_chunk_id"),
                 # set_state() below replaces the whole stored value -- original_message
                 # must survive the trim: handle_index_completed() needs it to flip
                 # status later, and handle_processing_error() needs it on any
@@ -577,6 +592,45 @@ class ImageOrchestratorKafkaHandler:
             if ids:
                 asset_path, version_id, _cid, user_id, branch_id = ids
                 await self.seaweedfs_client.update_asset_status(user_id, branch_id, asset_path, version_id, "active")
+
+                # GB-6: only now, since the Source this flag refers to is confirmed indexed.
+                flags = state.get("moderation_flags")
+                if flags is not None:
+                    try:
+                        await self.seaweedfs_client.update_moderation(user_id, branch_id, asset_path, version_id, flags)
+                    except Exception as exc:  # noqa: BLE001 -- same as report_flags below, must never affect the job's own completion
+                        logger.warning(f"[moderation-flag] update_moderation failed for {asset_path}: {exc}")
+                    try:
+                        await image_moderation.report_flags(flags, asset_path, version_id, branch_id)
+                    except Exception as exc:  # noqa: BLE001 -- CM-5 reporting must never affect the job's own completion
+                        logger.warning(f"[moderation-flag] report_flags failed for {asset_path}: {exc}")
+
+                description_flag = state.get("description_moderation_flag")
+                if description_flag and not description_flag.get("safe", True) and description_flag.get("categories"):
+                    try:
+                        guardrail_url = os.environ.get("GUARDRAIL_URL", "http://raptor-guardrail-service:8026")
+                        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                            await report_moderation_flags(
+                                session, guardrail_url, branch_id=branch_id, version_id=version_id,
+                                asset_path=asset_path, categories=description_flag["categories"],
+                                model=description_flag.get("model", "llama-guard-3"),
+                            )
+                    except Exception as exc:  # noqa: BLE001 -- same as above, fire-and-forget
+                        logger.warning(f"[moderation-flag] description report failed for {asset_path}: {exc}")
+
+                ocr_flag = state.get("ocr_moderation_flag")
+                ocr_chunk_id = state.get("ocr_chunk_id")
+                if ocr_flag and not ocr_flag.get("safe", True) and ocr_flag.get("categories") and ocr_chunk_id:
+                    try:
+                        guardrail_url = os.environ.get("GUARDRAIL_URL", "http://raptor-guardrail-service:8026")
+                        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                            await report_moderation_flags(
+                                session, guardrail_url, branch_id=branch_id, version_id=version_id,
+                                asset_path=asset_path, categories=ocr_flag["categories"],
+                                model=ocr_flag.get("model", "llama-guard-3"), chunk_id=ocr_chunk_id,
+                            )
+                    except Exception as exc:  # noqa: BLE001 -- same as above, fire-and-forget
+                        logger.warning(f"[moderation-flag] OCR text report failed for {asset_path}: {exc}")
 
         except Exception as e:
             logger.error(f"Error in handle_index_completed: {e}", exc_info=True)

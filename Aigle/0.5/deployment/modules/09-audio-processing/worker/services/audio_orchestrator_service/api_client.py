@@ -69,7 +69,7 @@ class SeaweedFSClient:
                 existing_size = os.path.getsize(temp_file_path) if os.path.exists(temp_file_path) else 0
                 try:
                     logger.info(f"Step 1 (attempt {attempt}/{max_retries}): Getting presigned URL from {download_url}")
-                    async with session.get(download_url, headers=download_headers, params=download_params) as resp:
+                    async with session.get(download_url, headers=download_headers, params={**download_params, "internal": "true"}) as resp:
                         if resp.status != 200:
                             raise Exception(f"Asset API returned {resp.status}: {await resp.text()}")
                         presigned_url = (await resp.json())["primary_file"]["url"]

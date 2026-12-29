@@ -28,9 +28,11 @@ from fastapi import (
     UploadFile,
     status,
 )
+from pydantic import BaseModel, Field
 
 from app.api.dependencies import get_current_user, get_http_client, get_storage_service
 from app.core.config import Settings, get_settings
+from app.core.problem import upstream_http_exception
 from app.routers.search import get_personal_db_service
 from app.services.consent_check import ConsentCheck, get_consent_check
 from app.services.face_urls import add_image_urls
@@ -40,6 +42,146 @@ from app.services.storage_service import StorageService, User
 _logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Identity"])
+
+
+# ── Response models (docs only — mirror Module 25) ──────────────────────────────
+# BF05-25 / VIE01-450: _call passes Module 25's reply on as it came, adding only a presigned
+# image_url next to each image, so these only describe it in the OpenAPI document (attached with
+# `responses=`, never `response_model=`: nothing is validated or filtered). Same names and fields
+# as Module 25's app/models/identity.py, plus what this gateway adds (FaceImage.image_url and
+# set_profile_image's `photo`); tests/unit/test_openapi_identity_responses.py compares the field
+# names with Module 25's source.
+
+class FaceImage(BaseModel):
+    face_id: str
+    kind: str = Field(..., description="representative | seed")
+    image_path: str | None = None
+    image_version_id: str | None = None
+    image_url: str | None = Field(
+        None, description="Added by this gateway when the image has a path and a version: a presigned "
+        "URL, or null when it could not be signed")
+
+
+class IdentityOut(BaseModel):
+    identity_id: str
+    name: str
+    aliases: dict[str, str] = Field(..., description="{locale: name}")
+    identity_type: str | None = None
+    source: str | None = Field(None, description="auto | manual")
+    identity_status: str = Field(..., description="pending | active | merged | deleted")
+    origin_version_id: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+    avatar: FaceImage | None = Field(None, description="null: show a default avatar")
+    video_count: int = 0
+    group_count: int = 0
+
+
+class IdentityList(BaseModel):
+    total: int
+    items: list[IdentityOut]
+
+
+class TraceOut(BaseModel):
+    trace_id: str
+    version_id: str
+    group_id: str | None
+    start_sec: float
+    end_sec: float
+    avg_confidence: float | None = None
+    representative: FaceImage | None = None
+    source_status: str | None = Field(None, description="The video's status; null before content indexing")
+
+
+class GroupOut(BaseModel):
+    group_id: str
+    version_id: str
+    frame_count: int | None = None
+    traces: list[TraceOut]
+    representative: FaceImage | None = Field(None, description="The best-quality frame among its traces")
+
+
+class PendingIdentityOut(IdentityOut):
+    groups: list[GroupOut] = Field([], description="This person's groups in the requested video")
+
+
+class PendingPersons(BaseModel):
+    version_id: str
+    unassigned_groups: list[GroupOut]
+    pending_identities: list[PendingIdentityOut]
+    active_identities: list[PendingIdentityOut] = Field(
+        [], description="Confirmed people already holding a group in this video")
+
+
+class BindResult(BaseModel):
+    identity_id: str
+    version_id: str
+    trace_id: str
+    group_id: str | None = Field(..., description="The trace's group now (null after unbind)")
+    previous_group_id: str | None
+    removed_groups: list[str] = Field([], description="Groups left empty and deleted")
+    removed_identities: list[str] = Field([], description="System-created pending people left empty and deleted")
+
+
+class BindGroupResult(BaseModel):
+    identity_id: str
+    version_id: str
+    group_id: str
+    previous_identity_id: str | None = Field(..., description="Who held the group before (null: it was unassigned)")
+    removed_identities: list[str] = Field([], description="System-created pending people left empty and deleted")
+
+
+class PendingPersonOut(BaseModel):
+    identity: IdentityOut
+    bind: BindResult | None = Field(None, description="With `trace_id`")
+    binds: list[BindResult] = Field([], description="With `trace_ids`, one per trace")
+    bind_group: BindGroupResult | None = Field(None, description="With `group_id`")
+
+
+class IdentityTraces(BaseModel):
+    identity_id: str
+    traces: list[TraceOut]
+
+
+class DeleteIdentityResult(BaseModel):
+    identity_id: str
+    history_id: str = Field(..., description="Pass to POST /merge/{merge_id}/undo before undo_deadline")
+    undo_deadline: str
+    groups_unassigned: list[str]
+
+
+class MergeResult(BaseModel):
+    merge_id: str = Field(..., description="Pass to POST /merge/{merge_id}/undo or /redo")
+    undo_deadline: str
+    source_id: str
+    source_kept: bool
+    groups_moved: list[str]
+    target: IdentityOut
+
+
+class HistoryReplay(BaseModel):
+    history_id: str
+    operation: str = Field(..., description="merge | delete")
+    history_state: str = Field(..., description="applied | reverted, after this call")
+    undo_deadline: str
+    applied: list[str] = Field(..., description="Items changed by this call")
+    skipped: list[str] = Field(..., description="Items changed again since, left as they are")
+
+
+class PhotoCheck(BaseModel):
+    face_count: int | None = Field(None, description="Faces in the photo; above 1, the largest, clearest one was used")
+    confidence: float | None = None
+
+
+class ProfileImageResult(IdentityOut):
+    """The person, with the new photo as their avatar, and what the face check found in it."""
+
+    photo: PhotoCheck
+
+
+def _passthrough(model: Any) -> dict[str, Any]:
+    """`responses=` entry for a reply this gateway passes on from Module 25 (adding only image URLs)."""
+    return {"model": model, "description": "Module 25's reply, with a presigned image_url added to each image"}
 
 
 async def _call(
@@ -58,7 +200,8 @@ async def _call(
     return data
 
 
-@router.get("/identities", summary="List people, most recently updated first")
+@router.get("/identities", summary="List people, most recently updated first",
+            responses={200: _passthrough(IdentityList)})
 async def list_identities(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -72,7 +215,9 @@ async def list_identities(
     return await _call(svc, storage, user, "GET", "/identities", params=params)
 
 
-@router.post("/upload", summary="Create a person, or update one by identity_id")
+# Module 25 answers 201 when it creates the person; this route answers 200 either way.
+@router.post("/upload", summary="Create a person, or update one by identity_id",
+             responses={200: _passthrough(IdentityOut)})
 async def upload_identity(
     body: dict[str, Any] = Body(..., examples=[{"name": "Peter", "aliases": {"zh-TW": "彼得"}}]),
     svc: PersonalDBService = Depends(get_personal_db_service),
@@ -86,7 +231,8 @@ async def upload_identity(
     return await _call(svc, storage, user, "POST", "/upload", body)
 
 
-@router.get("/file/{version_id}/pending-persons", summary="A video's unassigned face groups and pending people")
+@router.get("/file/{version_id}/pending-persons", summary="A video's unassigned face groups and pending people",
+            responses={200: _passthrough(PendingPersons)})
 async def pending_persons(
     version_id: str,
     svc: PersonalDBService = Depends(get_personal_db_service),
@@ -102,7 +248,8 @@ async def pending_persons(
 
 
 @router.post("/file/{version_id}/pending-person", status_code=status.HTTP_201_CREATED,
-             summary="Create a pending person from a video, optionally binding traces or a whole group")
+             summary="Create a pending person from a video, optionally binding traces or a whole group",
+             responses={201: _passthrough(PendingPersonOut)})
 async def pending_person(
     version_id: str,
     body: dict[str, Any] = Body(..., examples=[{"name": "", "trace_id": "..."}, {"name": "", "trace_ids": ["...", "..."]},
@@ -120,7 +267,8 @@ async def pending_person(
     return await _call(svc, storage, user, "POST", f"/file/{version_id}/pending-person", body)
 
 
-@router.post("/merge/{merge_id}/undo", summary="Undo a merge or delete within 24 hours")
+@router.post("/merge/{merge_id}/undo", summary="Undo a merge or delete within 24 hours",
+             responses={200: _passthrough(HistoryReplay)})
 async def undo(
     merge_id: str,
     svc: PersonalDBService = Depends(get_personal_db_service),
@@ -132,7 +280,8 @@ async def undo(
     return await _call(svc, storage, user, "POST", f"/merge/{merge_id}/undo")
 
 
-@router.post("/merge/{merge_id}/redo", summary="Redo an undone merge or delete within 24 hours")
+@router.post("/merge/{merge_id}/redo", summary="Redo an undone merge or delete within 24 hours",
+             responses={200: _passthrough(HistoryReplay)})
 async def redo(
     merge_id: str,
     svc: PersonalDBService = Depends(get_personal_db_service),
@@ -145,7 +294,7 @@ async def redo(
     return await _call(svc, storage, user, "POST", f"/merge/{merge_id}/redo")
 
 
-@router.get("/{identity_id}", summary="One person")
+@router.get("/{identity_id}", summary="One person", responses={200: _passthrough(IdentityOut)})
 async def get_identity(
     identity_id: str,
     svc: PersonalDBService = Depends(get_personal_db_service),
@@ -158,7 +307,8 @@ async def get_identity(
     return await _call(svc, storage, user, "GET", f"/{identity_id}")
 
 
-@router.patch("/{identity_id}", summary="Rename, change aliases, or confirm a pending person")
+@router.patch("/{identity_id}", summary="Rename, change aliases, or confirm a pending person",
+              responses={200: _passthrough(IdentityOut)})
 async def patch_identity(
     identity_id: str,
     body: dict[str, Any] = Body(..., examples=[{"name": "Peter Parker", "identity_status": "active"}]),
@@ -173,7 +323,8 @@ async def patch_identity(
     return await _call(svc, storage, user, "PATCH", f"/{identity_id}", body)
 
 
-@router.delete("/{identity_id}", summary="Delete a person; their face groups become unassigned. Undoable for 24 hours")
+@router.delete("/{identity_id}", summary="Delete a person; their face groups become unassigned. Undoable for 24 hours",
+               responses={200: _passthrough(DeleteIdentityResult)})
 async def delete_identity(
     identity_id: str,
     svc: PersonalDBService = Depends(get_personal_db_service),
@@ -188,7 +339,8 @@ async def delete_identity(
     return await _call(svc, storage, user, "DELETE", f"/{identity_id}")
 
 
-@router.post("/{identity_id}/bind/trace", summary="Move one trace under this person")
+@router.post("/{identity_id}/bind/trace", summary="Move one trace under this person",
+             responses={200: _passthrough(BindResult)})
 async def bind_trace(
     identity_id: str,
     body: dict[str, Any] = Body(..., examples=[{"version_id": "...", "trace_id": "..."}]),
@@ -203,7 +355,8 @@ async def bind_trace(
     return await _call(svc, storage, user, "POST", f"/{identity_id}/bind/trace", body)
 
 
-@router.post("/{identity_id}/bind/group", summary="Put a whole face group of a video under this person")
+@router.post("/{identity_id}/bind/group", summary="Put a whole face group of a video under this person",
+             responses={200: _passthrough(BindGroupResult)})
 async def bind_group(
     identity_id: str,
     body: dict[str, Any] = Body(..., examples=[{"version_id": "...", "group_id": "..."}]),
@@ -220,7 +373,8 @@ async def bind_group(
     return await _call(svc, storage, user, "POST", f"/{identity_id}/bind/group", body)
 
 
-@router.post("/{identity_id}/unbind", summary="Take one trace out of this person")
+@router.post("/{identity_id}/unbind", summary="Take one trace out of this person",
+             responses={200: _passthrough(BindResult)})
 async def unbind(
     identity_id: str,
     body: dict[str, Any] = Body(..., examples=[{"version_id": "...", "trace_id": "..."}]),
@@ -233,7 +387,8 @@ async def unbind(
     return await _call(svc, storage, user, "POST", f"/{identity_id}/unbind", body)
 
 
-@router.get("/{identity_id}/traces", summary="Every segment this person appears in")
+@router.get("/{identity_id}/traces", summary="Every segment this person appears in",
+            responses={200: _passthrough(IdentityTraces)})
 async def identity_traces(
     identity_id: str,
     svc: PersonalDBService = Depends(get_personal_db_service),
@@ -247,7 +402,8 @@ async def identity_traces(
     return await _call(svc, storage, user, "GET", f"/{identity_id}/traces")
 
 
-@router.post("/{identity_id}/mergeinto", summary="Merge this person into another; undoable for 24 hours")
+@router.post("/{identity_id}/mergeinto", summary="Merge this person into another; undoable for 24 hours",
+             responses={200: _passthrough(MergeResult)})
 async def mergeinto(
     identity_id: str,
     body: dict[str, Any] = Body(..., examples=[{"target_id": "...", "keep_source": True}]),
@@ -267,7 +423,7 @@ async def mergeinto(
 
 async def _embed_face(client: httpx.AsyncClient, settings: Settings, photo: UploadFile, data: bytes) -> dict[str, Any]:
     """Module 11's POST /embed-face: {embedding, bbox, confidence, face_count}. Its 400
-    (no face found, or not an image) reaches the caller as-is."""
+    (no face found, or not an image) is a fixed 400 sentence; its wording is logged, not returned."""
     try:
         resp = await client.post(
             f"{settings.face_embed_url.rstrip('/')}/embed-face",
@@ -278,13 +434,16 @@ async def _embed_face(client: httpx.AsyncClient, settings: Settings, photo: Uplo
         _logger.error("face embedding service unreachable: %s", exc)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Face embedding service unreachable")
     if resp.status_code == 400:
-        raise HTTPException(status_code=400, detail=resp.json().get("detail", "No face detected"))
+        _logger.info("face embedding refused the photo: %s", resp.text[:500])
+        raise HTTPException(status_code=400, detail="No face was found in the photo, or the file is not an image")
     if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Face embedding service error: {resp.text}")
+        raise upstream_http_exception(resp)
     return resp.json()
 
 
-@router.post("/{identity_id}/profile-image", summary="Set this person's photo; later videos will match it")
+@router.post("/{identity_id}/profile-image", summary="Set this person's photo; later videos will match it",
+             responses={200: {"model": ProfileImageResult,
+                              "description": "Module 25's reply (image URLs added) and the face check of the photo"}})
 async def set_profile_image(
     identity_id: str,
     photo: UploadFile = File(..., description="A photo with this person's face (JPEG, PNG or WebP)"),
@@ -326,7 +485,8 @@ async def set_profile_image(
     return result
 
 
-@router.get("/{identity_id}/profile-image", summary="This person's picture, with a presigned URL")
+@router.get("/{identity_id}/profile-image", summary="This person's picture, with a presigned URL",
+            responses={200: _passthrough(FaceImage)})
 async def get_profile_image(
     identity_id: str,
     svc: PersonalDBService = Depends(get_personal_db_service),

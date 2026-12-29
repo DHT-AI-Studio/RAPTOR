@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 
 from app.api.dependencies import get_current_user
 from app.core.config import get_settings
+from app.core.problem import upstream_problem, upstream_unreachable
 from app.middlewares.guardrail import guardrail_route
 
 _logger   = logging.getLogger(__name__)
@@ -97,10 +98,14 @@ async def _proxy(
                 content=body,
             )
     except httpx.RequestError as exc:
-        _logger.error("Memory proxy error → %s: %s", url, exc)
-        raise HTTPException(status_code=502, detail=str(exc))
+        return upstream_unreachable(request, exc)
 
-    drop = {"content-length", "transfer-encoding", "connection", "keep-alive", "date", "server"}
+    if resp.status_code >= 400:                     # body logged against the request ID, not returned
+        return upstream_problem(request, resp.status_code, resp.content, url=url, headers=resp.headers)
+    # content-encoding too: httpx has already decoded the body, so the upstream
+    # Content-Encoding no longer matches it.
+    drop = {"content-encoding", "content-length", "transfer-encoding", "connection",
+            "keep-alive", "date", "server"}
     return Response(
         content=resp.content,
         status_code=resp.status_code,
@@ -231,6 +236,152 @@ class GlobalSearchBody(BaseModel):
     )
 
 
+# ── Response models (docs only — mirror Module 26) ──────────────────────────────
+# BF05-25 / VIE01-450: _proxy passes Module 26's reply through untouched, so these only describe it
+# in the OpenAPI document (attached with `responses=`, never `response_model=`: nothing is validated
+# or filtered). Same names and fields as Module 26's own models;
+# tests/unit/test_openapi_memory_sso_responses.py compares the field names with Module 26's source.
+
+class CompactEvaluation(BaseModel):
+    token_count: int = Field(..., description="messages + extra_tokens 估算出的總 token 數")
+    context_window: int = Field(..., description="請求中指定的 context window 大小")
+    auto_compact_threshold: int = Field(
+        ..., description="觸發壓縮的門檻 = context_window - reserved_output_tokens - buffer_tokens"
+    )
+    should_compact: bool = Field(..., description="token_count 是否已達門檻，建議觸發壓縮")
+    tokens_over_threshold: int = Field(..., description="超出門檻的 token 數；未超過則為 0")
+
+
+class CompactResponse(BaseModel):
+    compacted: bool = Field(..., description="本次是否實際執行了壓縮")
+    source: str = Field(
+        ...,
+        description="under_budget | no_session | no_turns | nothing_to_compact | "
+        "session_memory（既有摘要增量更新）| llm_compact（全新 LLM 摘要）| llm_failed（LLM 失敗，fail open）",
+    )
+    summary_id: str | None = Field(None, description="新寫入 summary frame 的 ID；未壓縮則為 null")
+    boundary_id: str | None = Field(
+        None, description="新寫入 compact_boundary frame 的 ID；未壓縮或寫入失敗則為 null"
+    )
+    pre_compact_tokens: int = Field(..., description="壓縮前 session 全部 turns 的估算 token 數")
+    post_compact_tokens: int = Field(..., description="壓縮後（摘要 + tail）的估算 token 數")
+    turns_compacted: int = Field(..., description="被摘要掉的對話輪數")
+    turns_kept: int = Field(..., description="保留原文（tail）的對話輪數")
+    summary_frame_written: bool = Field(..., description="summary frame 是否成功寫入 .mv2")
+    fallback_used: bool = Field(..., description="是否使用了 LLM 全新摘要（而非既有摘要增量更新）")
+    threshold_exceeded: bool = Field(
+        False,
+        description="壓縮後 token 數是否仍 ≥ threshold；true 代表 fail open，呼叫方可能需自行再裁切",
+    )
+    summary_tokens: int = Field(0, description="新摘要文字本身的估算 token 數（不含保留的 tail）；未壓縮則為 0")
+    # Module 26 derives these three from the fields above (computed fields); they are always present.
+    turns_before: int = Field(..., description="turns_compacted + turns_kept")
+    turns_after: int = Field(..., description="等於 turns_kept")
+    status: Literal["ok", "fallback"] = Field(..., description="compacted 為 true 時 ok，否則 fallback")
+
+
+class SummaryFrame(BaseModel):
+    frame_id: str = Field(..., description="summary frame 在 .mv2 中的 frame ID")
+    summary_id: str = Field(..., description="壓縮產生的 summary ID")
+    source: str = Field(..., description="摘要來源：session_memory | llm_compact | manual_compact")
+    source_turn_range: dict = Field(..., description="被摘要涵蓋的 turn_index 範圍，格式 {\"from\": int, \"to\": int}")
+    preserved_tail_from_turn: int | None = Field(None, description="本次壓縮保留原文的 tail 起始 turn_index")
+    token_count_before: int = Field(..., description="壓縮前的估算 token 數")
+    token_count_after: int = Field(..., description="壓縮後的估算 token 數")
+    created_at: str = Field(..., description="摘要建立時間（ISO 8601）")
+    text: str = Field(..., description="摘要內容（結構化 markdown）")
+
+
+class MediaSearchHit(BaseModel):
+    asset_path: str = Field(..., description="命中資產的儲存路徑")
+    version_id: str = Field(..., description="命中資產的版本 ID")
+    start_sec: float | None = Field(None, description="片段起始秒數（video/audio 才有）")
+    end_sec: float | None = Field(None, description="片段結束秒數（video/audio 才有）")
+    text_snippet: str = Field(..., description="命中的文字片段（逐字稿 / OCR / 描述）")
+    score: float = Field(..., description="正規化後的混合相關性分數（0~1）")
+    media_type: str = Field(..., description="媒體類型：video | audio | image")
+    session_id: str = Field(..., description="索引當時記錄的 session ID")
+    timestamp: float | None = Field(None, description="索引寫入時間（Unix timestamp）")
+
+
+class FactAddResponse(BaseModel):
+    frame_id: str = Field(..., description="寫入/命中的 frame ID，可用於之後刪除")
+    frame_type: str = Field(..., description="實際寫入的 frame 類型")
+    timestamp: float = Field(..., description="寫入時間（Unix timestamp）；duplicate 時為既有 frame 的原始時間")
+    status: Literal["created", "updated", "duplicate"] = Field(
+        "created", description="created：新寫入 | updated：語意衝突，覆寫舊 frame | duplicate：語意重複，未寫入"
+    )
+    duplicate_of: str | None = Field(None, description="status 為 duplicate 或 updated 時，對應到的既有 frame_id")
+
+
+class TurnAppendResponse(BaseModel):
+    frame_id: str = Field(..., description="這一輪對話在 .mv2 中的 frame ID")
+    turn_index: int = Field(..., description="這一輪在該 session 中的序號（從 0 起算，遞增）")
+    session_id: str = Field(..., description="所屬的 session ID")
+
+
+class TimelineEntry(BaseModel):
+    turn_index: int = Field(..., description="該輪在 session 中的序號")
+    timestamp: str = Field(..., description="ISO 8601 時間戳")
+    frame_type: str = Field("session_turn", description="Frame 類型；一般為 session_turn，壓縮後的摘要為 summary")
+    user_message: str = Field(..., description="使用者訊息原文")
+    assistant_response: str = Field(..., description="助手回覆原文")
+    media_refs: list[dict] = Field(default_factory=list, description="這一輪引用的多媒體參照")
+    tool_calls: list[dict] = Field(default_factory=list, description="這一輪的工具呼叫紀錄")
+    provider_message_id: str | None = Field(None, description="上游 LLM provider 的訊息 ID（若有）")
+    session_id: str | None = Field(None, description="所屬 session ID；跨 session 的使用者 timeline 才會帶")
+
+
+class TimelineResponse(BaseModel):
+    entries: list[TimelineEntry] = Field(..., description="本頁的對話輪次（時間升序）")
+    total: int = Field(..., description="符合條件的總筆數")
+    page: int = Field(..., description="目前頁碼（1-based）")
+    page_size: int = Field(..., description="每頁筆數")
+    has_next: bool = Field(..., description="是否還有下一頁")
+
+
+class SessionScopeHit(BaseModel):
+    text: str = Field(..., description="命中內容片段")
+    score: float = Field(..., description="正規化後的相關性分數（0~1），可跨 scope 比較排序")
+    timestamp: str = Field(..., description="該輪的 ISO 8601 時間戳")
+    turn_index: int = Field(..., description="該輪在 session 中的序號")
+    user_message: str = Field(..., description="使用者訊息原文")
+    assistant_response: str = Field(..., description="助手回覆原文")
+    session_id: str = Field(..., description="命中的來源 session ID")
+
+
+class LongTermScopeHit(BaseModel):
+    text: str = Field(..., description="命中的事實/偏好/實體文字")
+    score: float = Field(..., description="正規化後的相關性分數（0~1），可跨 scope 比較排序")
+    timestamp: str = Field(..., description="寫入時間的 ISO 8601 時間戳")
+    frame_type: str = Field(..., description="frame 類型：conversation | preference | entity | fact")
+    session_id: str = Field(..., description="來源 session ID（若寫入時有提供）")
+
+
+class MultimediaScopeHit(BaseModel):
+    text: str = Field(..., description="命中的文字片段（逐字稿 / OCR / 描述）")
+    score: float = Field(..., description="正規化後的相關性分數（0~1），可跨 scope 比較排序")
+    timestamp: str | None = Field(None, description="索引寫入時間的 ISO 8601 時間戳")
+    asset_path: str = Field(..., description="命中資產的儲存路徑")
+    version_id: str = Field(..., description="命中資產的版本 ID")
+    media_type: str = Field(..., description="媒體類型：video | audio | image")
+    start_sec: float | None = Field(None, description="片段起始秒數（video/audio 才有）")
+    end_sec: float | None = Field(None, description="片段結束秒數（video/audio 才有）")
+    session_id: str = Field(..., description="索引當時記錄的 session ID")
+
+
+class GlobalSearchResponse(BaseModel):
+    sessions: list[SessionScopeHit] = Field(default=[], description="session 記憶命中結果")
+    longterm: list[LongTermScopeHit] = Field(default=[], description="long-term 記憶命中結果")
+    multimedia: list[MultimediaScopeHit] = Field(default=[], description="多媒體記憶命中結果")
+    total_frames_searched: int = Field(..., description="本次搜尋掃描過的 frame 總數")
+
+
+def _passthrough(model: Any) -> dict[str, Any]:
+    """`responses=` entry for a reply this gateway passes through from Module 26 unchanged."""
+    return {"model": model, "description": "Module 26 的回應，原樣轉發"}
+
+
 # ── Compact ────────────────────────────────────────────────────────────────
 # evaluate_compact and get_session_summaries (below) are kept live even
 # though they're outside Fung's approved flat surface — 21-agent-protocol's
@@ -244,6 +395,7 @@ class GlobalSearchBody(BaseModel):
     description="省略 `session_id` 時只估算 `messages` 大小（舊行為）；帶 `session_id` 時改用合併算法，"
     "彙總該 session 的歸檔對話 + long-term facts + multimedia snippets 一併估算。",
     tags=["Memory"],
+    responses={200: _passthrough(CompactEvaluation)},
 )
 async def evaluate_compact(
     request: Request,
@@ -276,7 +428,8 @@ async def evaluate_compact(
 #     return await _proxy(request, f"/memory/sessions/{session_id}/compact", current_user)
 #
 #
-@router.get("/sessions/{session_id}/summaries", summary="列出 session 的 summary frames", tags=["Memory"])
+@router.get("/sessions/{session_id}/summaries", summary="列出 session 的 summary frames", tags=["Memory"],
+            responses={200: _passthrough(list[SummaryFrame])})
 async def get_session_summaries(
     request: Request,
     session_id: str = _SESSION_ID,
@@ -513,6 +666,7 @@ async def get_session_summaries(
     summary="跨媒體語意搜尋",
     description="在目前使用者的所有 video/audio/image 索引中做混合搜尋，可用 `media_type` 限定單一媒體類型。",
     tags=["Memory"],
+    responses={200: _passthrough(list[MediaSearchHit])},
 )
 async def search_multimedia(
     request: Request,
@@ -610,6 +764,9 @@ async def search_multimedia(
     summary="GDPR 抹除：刪除當前使用者所有記憶",
     description="永久刪除該使用者所有記憶（sessions、long-term、multimedia）；找不到任何記憶則回 404。此操作不可復原。",
     tags=["Memory"],
+    # Docs only: the route returns Module 26's own reply (204, no body), whatever this says.
+    status_code=204,
+    responses={204: {"description": "已刪除，沒有回應內容"}},
 )
 async def delete_all_memory(
     request: Request,
@@ -631,6 +788,8 @@ async def delete_all_memory(
     description="不綁定任何 session 的獨立記憶節點——事實 / 偏好 / 實體。"
     "要記錄的是完整一輪對話，請改用 POST /sessions/{session_id}/turns。",
     tags=["Memory"],
+    status_code=201,  # docs only, as above: Module 26 answers 201
+    responses={201: _passthrough(FactAddResponse)},
 )
 async def store_memory(
     request: Request,
@@ -646,6 +805,7 @@ async def store_memory(
     description="跨所有 session、long-term 記憶與多媒體記憶做混合搜尋。等同 POST /search，"
     "改成 GET + query string 以符合部分客戶端預期的介面。",
     tags=["Memory"],
+    responses={200: _passthrough(GlobalSearchResponse)},
 )
 async def retrieve_memory(
     request: Request,
@@ -665,6 +825,7 @@ async def retrieve_memory(
     description="依時間升序分頁回傳使用者所有 session 的對話輪次，彼此穿插排列。"
     "只想看單一 session 請用 GET /sessions/{session_id}/timeline。",
     tags=["Memory"],
+    responses={200: _passthrough(TimelineResponse)},
 )
 async def timeline_memory(
     request: Request,
@@ -681,6 +842,7 @@ async def timeline_memory(
     description="觸發指定 session 的壓縮；省略 `session_id` 時壓縮使用者的 `default` session。"
     "跟 POST /sessions/{session_id}/compact 是同一個底層操作，只是路徑扁平化。",
     tags=["Memory"],
+    responses={200: _passthrough(CompactResponse)},
 )
 async def compact_memory(
     request: Request,
@@ -698,6 +860,8 @@ async def compact_memory(
     "寫入使用者的 `default` session。跟 POST /sessions/{session_id}/turns 是同一個底層操作，"
     "只是路徑扁平化。",
     tags=["Memory"],
+    status_code=201,  # docs only, as above: Module 26 answers 201
+    responses={201: _passthrough(TurnAppendResponse)},
 )
 async def archive_memory(
     request: Request,

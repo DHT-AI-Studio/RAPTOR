@@ -13,6 +13,9 @@ services:
       - .env
       - path: ../.env
         required: false
+    environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
     networks:
       raptor:
         aliases:

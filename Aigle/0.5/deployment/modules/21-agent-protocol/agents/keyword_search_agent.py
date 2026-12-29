@@ -21,6 +21,7 @@ from a2a.utils import get_message_text, new_agent_text_message
 from a2a_helpers import pack_result, unpack_request
 from loguru import logger
 from models import BM25SearchRequest, SearchHit, SearchResult
+from raptor_tracing import instrument_asgi
 
 PORT = 52002
 
@@ -144,7 +145,7 @@ class KeywordSearchExecutor(AgentExecutor):
 agent_card = AgentCard(
     name="keyword_search_agent",
     description="BM25 keyword search via Module 25 (ArcadeDB, per-user isolated).",
-    version="0.5.0",
+    version="0.5.1",
     url=f"http://raptor-keyword-agent:{PORT}",
     defaultInputModes=["text"],
     defaultOutputModes=["text"],
@@ -162,4 +163,4 @@ if __name__ == "__main__":
     handler = DefaultRequestHandler(agent_executor=KeywordSearchExecutor(), task_store=InMemoryTaskStore())
     app = A2AStarletteApplication(agent_card, handler)
     logger.info("KeywordSearchAgent starting on port {}", PORT)
-    uvicorn.run(app.build(), host="0.0.0.0", port=PORT)
+    uvicorn.run(instrument_asgi(app.build(), "keyword-agent"), host="0.0.0.0", port=PORT)

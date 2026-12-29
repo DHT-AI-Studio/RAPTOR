@@ -3,7 +3,6 @@
 SERVICE_NAME = "image_processing_service"
 
 # Kafka配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_GROUP_ID = 'image-processing-service-group'
 
 # Topic配置 - listen to

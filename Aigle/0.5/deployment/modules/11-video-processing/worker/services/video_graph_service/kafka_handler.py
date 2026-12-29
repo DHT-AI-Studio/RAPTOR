@@ -19,6 +19,7 @@ import config
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import KafkaError
 from dotenv import load_dotenv
+from raptor_tracing import consume
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(parent_dir, ".env"))
@@ -77,7 +78,7 @@ class VideoGraphKafkaHandler:
 
         try:
             async for message in self.consumer:
-                await self._process(message.value)
+                await consume(message, self._process(message.value))
         finally:
             await self.stop()
 

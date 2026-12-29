@@ -1,6 +1,7 @@
 # services/document_analysis_service/document_summary.py
 
 import json
+import logging
 import re
 from typing import Any
 
@@ -12,6 +13,8 @@ from tenacity import (
     stop_after_attempt,
     wait_incrementing,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class _TransientInferenceError(Exception):
@@ -31,7 +34,14 @@ class _ContentPolicyBlockedError(Exception):
     same content will never succeed, so this is deliberately NOT one of
     the exception types @retry below watches for. Caught at call_ollama()'s
     boundary same as _TransientInferenceError, just without the pointless
-    3x retry first."""
+    3x retry first.
+
+    Input-direction only -- payload sets on_output_block="flag", see GB-6."""
+
+    def __init__(self, category: str | None, direction: str | None):
+        self.category = category
+        self.direction = direction
+        super().__init__(f"內容被guardrail政策擋下 (category={category}, direction={direction})")
 
 
 def _is_failed_summary(text: str) -> bool:
@@ -50,10 +60,12 @@ def _is_failed_summary(text: str) -> bool:
     return (text.startswith(("錯誤:", "摘要生成失敗", "處理文件時發生錯誤", "JSON解析錯誤", "FORMAT ERROR")))
 
 class DocumentSummarizer:
-    def __init__(self, inference_url: str = "http://raptor-ai-lifecycle-api:8010", model_name: str = "gemma4:12b", think: bool = False):
+    def __init__(self, inference_url: str = "http://raptor-ai-lifecycle-api:8010", model_name: str = "gemma4:12b", think: bool = False,
+                 num_ctx: int = 262144):
         self.inference_url = inference_url
         self.model_name = model_name
         self.think = think
+        self.num_ctx = num_ctx
         self.max_model_tokens = 6000
         self.chunk_group_size = 5
         self.max_summary_tokens = 800
@@ -118,13 +130,13 @@ class DocumentSummarizer:
     #         print(f"\n錯誤: {error_msg}")
     #         return error_msg
 
-    def call_ollama(self, prompt: str, system_prompt: str = "") -> str:
-        """調用Ollama API"""
+    def call_ollama(self, prompt: str, system_prompt: str = "") -> tuple[str, dict[str, Any] | None]:
+        """調用Ollama API。回傳 (text, guardrail_flag)，見 GB-6。"""
         url = f"{self.inference_url}/inference/infer"
-        
+
         # 合併 system_prompt 和 prompt
         combined_prompt = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
-        
+
         payload = {
             "task": "text-generation-ollama",
             "engine": "ollama",
@@ -136,45 +148,36 @@ class DocumentSummarizer:
                 "max_length": self.max_summary_tokens,
                 "temperature": 0.3,
                 "max_input_length": 32000,
-                "num_ctx": 16384,
+                "num_ctx": self.num_ctx,
                 "think": self.think
-            }
+            },
+            "on_output_block": "flag",  # GB-6: keep the summary instead of discarding it on an output block
         }
-        
+
         # 顯示發送給模型的內容
-        print("\n" + "="*80)
-        print("發送給模型的 PROMPT:")
-        print("="*80)
-        print(combined_prompt)
-        print("="*80)
-        print("等待模型回應...")
+        logger.debug("發送給模型的 PROMPT:\n%s", combined_prompt)
 
         try:
-            model_response = self._call_inference(url, payload)
+            model_response, guardrail_flag = self._call_inference(url, payload)
         except _ContentPolicyBlockedError as e:
-            # Permanent -- never retried (see class docstring). Same
-            # "摘要生成失敗" prefix as the other branches so
-            # _is_failed_summary()'s check still catches it.
+            # Permanent, input-direction only -- category returned for summarize_from_json() to report (GB-6).
             error_msg = f"摘要生成失敗: {e!s}"
-            print(f"摘要生成被 guardrail 擋下: {error_msg}")
-            return error_msg
+            logger.warning(f"摘要生成被 guardrail 擋下: {error_msg}")
+            return error_msg, {"category": e.category, "direction": e.direction}
         except (requests.exceptions.Timeout, requests.exceptions.RequestException,
                 requests.exceptions.HTTPError, _TransientInferenceError) as e:
             error_msg = f"摘要生成失敗: {e!s}"
-            print(f"摘要生成重試 3 次後仍失敗: {error_msg}")
-            return error_msg
+            logger.error(f"摘要生成重試 3 次後仍失敗: {error_msg}")
+            return error_msg, None
         except Exception as e:  # noqa: BLE001 -- catch-all after requests/_TransientInferenceError/_ContentPolicyBlockedError already narrowed above (e.g. malformed non-dict response body); recorded via error_msg
             # Not a transient network/load issue -- tenacity never retried this.
             error_msg = f"摘要生成失敗: {e!s}"
-            print(f"\n錯誤: {error_msg}")
-            return error_msg
+            logger.error(f"錯誤: {error_msg}")
+            return error_msg, None
 
         # 顯示模型回應
-        print("\n模型回應:")
-        print("-" * 40)
-        print(model_response)
-        print("-" * 40)
-        return model_response
+        logger.debug("模型回應:\n%s", model_response)
+        return model_response, guardrail_flag
 
     @retry(
         stop=stop_after_attempt(3),
@@ -185,9 +188,10 @@ class DocumentSummarizer:
         )),
         reraise=True,
     )
-    def _call_inference(self, url: str, payload: dict[str, Any]) -> str:
+    def _call_inference(self, url: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         """One inference call. Raises on anything retryable; returns the raw
-        model response text on success."""
+        model response text plus the guardrail flag (see on_output_block)
+        on success."""
         headers = {'accept': 'application/json', 'Content-Type': 'application/json'}
         response = requests.post(url, json=payload, headers=headers, timeout=300)
         if response.status_code == 400:
@@ -201,10 +205,7 @@ class DocumentSummarizer:
             if not isinstance(detail, dict):
                 detail = {}
             if detail.get("error_type") == "PolicyViolationError":
-                raise _ContentPolicyBlockedError(
-                    f"內容被guardrail政策擋下 (category={detail.get('category')}, "
-                    f"direction={detail.get('direction')})"
-                )
+                raise _ContentPolicyBlockedError(detail.get("category"), detail.get("direction"))
         response.raise_for_status()
         result = response.json()
 
@@ -213,9 +214,9 @@ class DocumentSummarizer:
         # 只是 HF pipeline 內部中繼變數名稱，07 對外回應從未用過這個 key）
         model_response = result.get('result', {}).get('response', '').strip()
         if not model_response:
-            print(f"警告: 未找到 response，完整回應: {result}")
+            logger.warning(f"警告: 未找到 response，完整回應: {result}")
             raise _TransientInferenceError("模型未返回有效回應")
-        return model_response
+        return model_response, result.get("guardrail_flag")
 
     def create_first_level_prompt(self, chunks: list[dict], group_index: int) -> str:
         """創建第一層摘要的prompt"""
@@ -352,30 +353,30 @@ class DocumentSummarizer:
         
         return layers
     
-    def summarize_from_json(self, json_file_path: str) -> str:
-        """從JSON文件生成摘要"""
+    def summarize_from_json(self, json_file_path: str) -> tuple[str, dict[str, Any] | None]:
+        """從JSON文件生成摘要。回傳 (summary_text, guardrail_flag)，見 GB-6。"""
         try:
-            print(f"正在讀取分析文件: {json_file_path}")
+            logger.info(f"正在讀取分析文件: {json_file_path}")
             # 讀取JSON文件
             with open(json_file_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-                
+
             if not isinstance(data, list):
-                return f"FORMAT ERROR: expect list, get {type(data)}"
-                
-            
+                return f"FORMAT ERROR: expect list, get {type(data)}", None
+
+
             chunks = data
-            
+
             filename = "unknown"
             if chunks and isinstance(chunks[0], dict):
                 payload = chunks[0].get('payload', {})
                 filename = payload.get('filename', 'unknown')
-            
-            print(f"讀取到 {len(chunks)} 個chunks，文件名: {filename}")
-            
+
+            logger.info(f"讀取到 {len(chunks)} 個chunks，文件名: {filename}")
+
             if not chunks:
-                return "文檔為空，無法生成摘要"
-            
+                return "文檔為空，無法生成摘要", None
+
             # 驗證chunks格式
             valid_chunks = []
             for i, chunk in enumerate(chunks):
@@ -384,48 +385,51 @@ class DocumentSummarizer:
                     if isinstance(payload, dict) and 'text' in payload:
                         valid_chunks.append(chunk)
                     else:
-                        print(f"警告: 第 {i+1} 個chunk的payload格式不正確")
+                        logger.warning(f"警告: 第 {i+1} 個chunk的payload格式不正確")
                 else:
-                    print(f"警告: 第 {i+1} 個chunk格式不正確")
-            
+                    logger.warning(f"警告: 第 {i+1} 個chunk格式不正確")
+
             if not valid_chunks:
-                return "沒有找到有效的文字內容塊"
-            
+                return "沒有找到有效的文字內容塊", None
+
             chunks = valid_chunks
             total_chunks = len(chunks)
             layers_needed = self.calculate_summary_layers(total_chunks)
-            
-            print(f"\n開始處理文檔: {filename}")
-            print(f"有效chunks: {total_chunks} 個，需要 {layers_needed} 層摘要")
-            
+
+            logger.info(f"開始處理文檔: {filename}")
+            logger.info(f"有效chunks: {total_chunks} 個，需要 {layers_needed} 層摘要")
+
             current_items = chunks
             current_layer = 1
-            
+            collected_flags: list[dict[str, Any]] = []
+
             # 執行多層摘要
             while current_layer <= layers_needed:
-                print(f"\n正在處理第 {current_layer} 層摘要...")
-                
+                logger.info(f"正在處理第 {current_layer} 層摘要...")
+
                 if current_layer == 1:
                     # 第一層：處理原始chunks
                     groups = self.group_chunks(current_items, self.chunk_group_size)
                     summaries = []
 
                     for i, group in enumerate(groups):
-                        print(f"\n處理第 {i+1}/{len(groups)} 組 chunks...")
+                        logger.info(f"處理第 {i+1}/{len(groups)} 組 chunks...")
                         prompt, system_prompt = self.create_first_level_prompt(group, i)
-                        summary = self.call_ollama(prompt, system_prompt)
+                        summary, flag = self.call_ollama(prompt, system_prompt)
+                        if flag:
+                            collected_flags.append(flag)
                         if _is_failed_summary(summary):
                             # Skip this group -- its error text must not be
                             # blended into a later layer's combine prompt
                             # (see _is_failed_summary()'s docstring) -- but
                             # other groups' content is unaffected, so keep
                             # going rather than failing the whole document.
-                            print(f"第 {i+1}/{len(groups)} 組摘要失敗，略過此組: {summary}")
+                            logger.warning(f"第 {i+1}/{len(groups)} 組摘要失敗，略過此組: {summary}")
                             continue
                         summaries.append(summary)
 
                     if not summaries:
-                        return "摘要生成失敗: 所有內容區塊均無法生成摘要"
+                        return self._all_groups_blocked_result(collected_flags, "所有內容區塊均無法生成摘要")
                     current_items = summaries
 
                 else:
@@ -434,45 +438,60 @@ class DocumentSummarizer:
                     new_summaries = []
 
                     for i, group in enumerate(groups):
-                        print(f"\n整合第 {i+1}/{len(groups)} 組摘要...")
+                        logger.info(f"整合第 {i+1}/{len(groups)} 組摘要...")
                         prompt, system_prompt = self.create_higher_level_prompt(group, current_layer-1, i)
-                        summary = self.call_ollama(prompt, system_prompt)
+                        summary, flag = self.call_ollama(prompt, system_prompt)
+                        if flag:
+                            collected_flags.append(flag)
                         if _is_failed_summary(summary):
-                            print(f"第{current_layer}層第 {i+1}/{len(groups)} 組摘要失敗，略過此組: {summary}")
+                            logger.warning(f"第{current_layer}層第 {i+1}/{len(groups)} 組摘要失敗，略過此組: {summary}")
                             continue
                         new_summaries.append(summary)
 
                     if not new_summaries:
-                        return "摘要生成失敗: 所有內容區塊均無法生成摘要"
+                        return self._all_groups_blocked_result(collected_flags, "所有內容區塊均無法生成摘要")
                     current_items = new_summaries
 
                 current_layer += 1
-                
+
                 # 檢查是否可以進行最終摘要
                 total_tokens = sum(self.count_tokens_estimate(item) for item in current_items)
                 if total_tokens <= self.max_model_tokens * self.safety_buffer:
                     break
-            
+
             # 生成最終摘要
-            print("\n正在生成最終摘要...")
+            logger.info("正在生成最終摘要...")
+            final_flag = None
             if len(current_items) == 1:
                 final_summary = current_items[0]
             else:
                 prompt, system_prompt = self.create_final_prompt(current_items, filename)
-                final_summary = self.call_ollama(prompt, system_prompt)
-            
-            
-            final_summary = self.converter.convert(final_summary)
-            print("\n摘要生成完成！")
+                final_summary, final_flag = self.call_ollama(prompt, system_prompt)
+                if _is_failed_summary(final_summary):
+                    if final_flag is None:
+                        return final_summary, None  # this call's own failure, not an earlier group's unrelated flag
+                    return self._all_groups_blocked_result(collected_flags + [final_flag], "最終摘要生成失敗")
 
-            return final_summary
-            
+            final_summary = self.converter.convert(final_summary)
+            logger.info("摘要生成完成！")
+
+            return final_summary, final_flag or (collected_flags[0] if collected_flags else None)
+
         except json.JSONDecodeError as e:
             error_msg = f"JSON解析錯誤: {e!s}"
-            print(error_msg)
-            return error_msg
+            logger.error(error_msg)
+            return error_msg, None
         except Exception as e:  # noqa: BLE001 -- spans multi-layer summarization (inference calls, token counting, opencc conversion); already recorded via error_msg
             error_msg = f"處理文件時發生錯誤: {e!s}"
-            print(error_msg)
-            return error_msg
+            logger.error(error_msg)
+            return error_msg, None
+
+    @staticmethod
+    def _all_groups_blocked_result(flags: list[dict[str, Any]], generic_error: str) -> tuple[str, dict[str, Any] | None]:
+        """GB-6: every group failed -- a placeholder+flag if any was a guardrail block, else the generic failure."""
+        if not flags:
+            return f"摘要生成失敗: {generic_error}", None
+        categories = sorted({c for f in flags for c in (f.get("category") or "").split(",") if c})
+        merged = {"category": ",".join(categories), "direction": flags[0].get("direction")}
+        return f"本份文件摘要因來源內容被 guardrail 判定為 {merged['category'] or '未知'} 類別疑慮，未生成摘要", merged
 

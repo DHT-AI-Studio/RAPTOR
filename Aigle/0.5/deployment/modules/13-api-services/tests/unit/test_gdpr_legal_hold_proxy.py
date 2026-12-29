@@ -97,8 +97,8 @@ def test_an_invalid_date_is_refused_before_module_33(fake):
     assert r.status_code == 422 and fake.calls == []
 
 
-def test_module_33_errors_pass_through(fake):
+def test_module_33_error_status_passes_through_without_its_text(fake):
     _admin()
     fake.status = 409
     r = client.post(f"{GDPR}/admin/legal-hold", json=HOLD, headers=AUTH)
-    assert r.status_code == 409 and "open legal hold" in r.text
+    assert r.status_code == 409 and "open legal hold" not in r.text

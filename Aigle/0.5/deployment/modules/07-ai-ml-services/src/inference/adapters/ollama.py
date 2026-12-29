@@ -28,6 +28,9 @@ import logging
 from typing import Any
 
 import requests
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
+from raptor_tracing import ollama_span_attributes, record_ollama_response
 
 from ..exceptions import (
     EngineError,
@@ -40,6 +43,9 @@ from ..exceptions import (
 from ..options import StopStringFilter, truncate_at_stop
 from ..spec import RUNTIME_OLLAMA, ModelSpec
 from .base import BaseAdapter, CacheEntry, parse_keep_alive
+
+_tracer = trace.get_tracer(__name__)
+_OPERATIONS = {"/api/chat": "chat", "/api/generate": "text_completion"}  # the calls that get a gen_ai span
 
 logger = logging.getLogger(__name__)
 
@@ -213,14 +219,20 @@ class OllamaAdapter(BaseAdapter):
         payload["options"] = _to_ollama_options(options, spec.max_output_tokens)
         self._apply_keep_alive(payload, options)
 
+        span = _tracer.start_span(f"ollama {_OPERATIONS[path]} {model}",
+                                  attributes=ollama_span_attributes(_OPERATIONS[path], payload))
         try:
-            r = requests.post(f"{self.base_url}{path}", json=payload, timeout=self.timeout, stream=True)
+            with trace.use_span(span, end_on_exit=False):
+                r = requests.post(f"{self.base_url}{path}", json=payload, timeout=self.timeout, stream=True)
         except requests.RequestException as e:
+            _end_failed(span, e)
             raise self._request_error(e) from e
         if r.status_code != 200:
             body = r.text
             r.close()
-            raise _status_error(path, r.status_code, body)
+            err = _status_error(path, r.status_code, body)
+            _end_failed(span, err)
+            raise err
 
         # daemon 本身會套用 stop；此過濾器是保險 — 保證停止字串（含跨 chunk 的前綴）不外洩
         stop_filter = StopStringFilter(options.get("stop"))
@@ -241,16 +253,22 @@ class OllamaAdapter(BaseAdapter):
                     if out:
                         yield out
                     if body.get("done"):
+                        record_ollama_response(span, body)
                         tail = stop_filter.flush()
                         if tail:
                             yield tail
                         yield {"metadata": _metadata(body)}
                         return
                 raise EngineError("Ollama stream ended without a final 'done' message")
-            except requests.RequestException as e:
-                raise self._request_error(e) from e
+            except Exception as e:
+                span.record_exception(e)
+                span.set_status(Status(StatusCode.ERROR, str(e)))
+                if isinstance(e, requests.RequestException):
+                    raise self._request_error(e) from e
+                raise
             finally:
                 r.close()
+                span.end()
 
         return gen()
 
@@ -291,6 +309,15 @@ class OllamaAdapter(BaseAdapter):
             payload["keep_alive"] = int(ka) if float(ka).is_integer() else ka
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if path not in _OPERATIONS:
+            return self._post_raw(path, payload)
+        with _tracer.start_as_current_span(f"ollama {_OPERATIONS[path]} {payload.get('model')}",
+                                           attributes=ollama_span_attributes(_OPERATIONS[path], payload)) as span:
+            body = self._post_raw(path, payload)
+            record_ollama_response(span, body)
+            return body
+
+    def _post_raw(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             r = requests.post(f"{self.base_url}{path}", json=payload, timeout=self.timeout)
         except requests.RequestException as e:
@@ -340,6 +367,13 @@ class OllamaAdapter(BaseAdapter):
             pass
         return None
 
+    def has_model(self, name: str) -> bool:
+        """Whether the daemon already has this tag (no pull); any failure counts as no."""
+        try:
+            return requests.post(f"{self.base_url}/api/show", json={"name": name}, timeout=10).status_code == 200
+        except requests.RequestException:
+            return False
+
     def _pull(self, name: str) -> None:
         logger.info(f"pulling Ollama model: {name}")
         try:
@@ -350,6 +384,12 @@ class OllamaAdapter(BaseAdapter):
             raise ModelLoadError(f"failed to pull '{name}' from Ollama: {e}") from e
         if r.status_code != 200:
             raise ModelLoadError(f"failed to pull '{name}': {r.status_code} {r.text}")
+
+
+def _end_failed(span, exc: Exception) -> None:
+    span.record_exception(exc)
+    span.set_status(Status(StatusCode.ERROR, str(exc)))
+    span.end()
 
 
 def _apply_format(payload: dict[str, Any], options: dict[str, Any]) -> None:

@@ -63,6 +63,7 @@ class ThumbnailService:
                 detail = resp.json().get("detail", resp.text)
             except ValueError:
                 detail = resp.text
+            logger.warning(f"thumbnail-worker returned {resp.status_code}: {str(detail)[:200]}")
             raise HTTPException(status_code=resp.status_code, detail=detail)
         return resp.content
 
@@ -92,7 +93,9 @@ class ThumbnailService:
                 logger.warning(f"Thumbnail cache read failed, falling back to ffmpeg: {e}")
 
         key = f"{metadata.asset_path}/{metadata.primary_filename}"
-        presigned_url = await self.object_store.generate_presigned_url(key, version_id=version_id)
+        presigned_url = self.object_store.to_internal_url(
+            await self.object_store.generate_presigned_url(key, version_id=version_id)
+        )
 
         jpeg_bytes = await self._extract_via_worker(presigned_url, second)
 

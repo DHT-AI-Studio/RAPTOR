@@ -37,10 +37,12 @@ class DocumentAnalysisClient:
         inference_url: str = "http://raptor-ai-lifecycle-api:8010",
         inference_model: str = "gemma4:12b",
         inference_think: bool = False,
+        num_ctx: int = 262144,
     ):
         self.inference_url = inference_url
         self.inference_model = inference_model
         self.inference_think = inference_think
+        self.num_ctx = num_ctx
         logger.info("Initializing shared VLM annotator...")
         self.vlm_annotator = VLMAnnotator()
         logger.info("VLM annotator initialized successfully")
@@ -316,8 +318,8 @@ class DocumentAnalysisClient:
         batch_texts: list[str],
         batch_indices: list[int],
         filename: str,
-    ) -> list[str]:
-        """Call LLM once for a batch of chunks; return context strings aligned with batch_indices."""
+    ) -> tuple[list[str], list[str]]:
+        """Call LLM once for a batch; return (contexts aligned with batch_indices, categories if the whole batch's prompt was blocked)."""
         chunks_xml = "\n".join(
             f'<chunk index="{idx}">{text}</chunk>'
             for idx, text in zip(batch_indices, batch_texts)
@@ -339,17 +341,25 @@ class DocumentAnalysisClient:
                     "engine": "ollama",
                     "model_name": self.inference_model,
                     "data": {"inputs": prompt},
-                    "options": {"max_length": 600, "temperature": 0.1, "max_input_length": 32000, "num_ctx": 16384, "think": self.inference_think},
+                    "options": {"max_length": 600, "temperature": 0.1, "max_input_length": 32000, "num_ctx": self.num_ctx, "think": self.inference_think},
                 },
                 headers={"Content-Type": "application/json"},
                 timeout=ASYNC_PROCESSING_CONFIG["contextual_timeout"],
             )
+            if resp.status_code == 400:
+                detail = resp.json().get("detail") if resp.headers.get("content-type", "").startswith("application/json") else None
+                if isinstance(detail, dict) and detail.get("error_type") == "PolicyViolationError":
+                    categories = [c for c in (detail.get("category") or "").split(",") if c]
+                    logger.warning(
+                        f"Batch context generation blocked (indices {batch_indices[0]}–{batch_indices[-1]}): "
+                        f"category={detail.get('category')} direction={detail.get('direction')}")
+                    return [""] * len(batch_indices), categories
             resp.raise_for_status()
             raw = resp.json().get("result", {}).get("response", "").strip()
-            return self._parse_batch_response(raw, batch_indices)
+            return self._parse_batch_response(raw, batch_indices), []
         except requests.exceptions.RequestException as e:
             logger.warning(f"Batch context generation failed (indices {batch_indices[0]}–{batch_indices[-1]}): {e}")
-            return [""] * len(batch_indices)
+            return [""] * len(batch_indices), []
 
     def _parse_batch_response(self, raw: str, batch_indices: list[int]) -> list[str]:
         """Parse JSON array from LLM batch response; falls back to empty strings on failure."""
@@ -430,13 +440,13 @@ class DocumentAnalysisClient:
             nonlocal completed_batches
             doc_ctx = get_doc_context(batch_indices)
             texts = [raw_texts[i] for i in batch_indices]
-            contexts = self._generate_batch_context(doc_ctx, texts, batch_indices, filename)
+            contexts, categories = self._generate_batch_context(doc_ctx, texts, batch_indices, filename)
             completed_batches += 1
             logger.info(
                 f"Contextual prefix: batch {completed_batches}/{total_batches} done "
                 f"(chunks {batch_indices[0]+1}–{batch_indices[-1]+1}/{total_chunks})"
             )
-            return batch_indices, contexts
+            return batch_indices, contexts, categories
 
         logger.info(
             f"Generating contextual prefixes for {total_chunks} chunks "
@@ -448,9 +458,13 @@ class DocumentAnalysisClient:
         logger.info(f"Contextual prefixes complete: all {total_batches} batches done")
 
         context_sentences = [""] * total_chunks
-        for batch_indices, contexts in batch_results:
+        block_categories: list[list[str] | None] = [None] * total_chunks
+        for batch_indices, contexts, categories in batch_results:
             for idx, ctx in zip(batch_indices, contexts):
                 context_sentences[idx] = ctx
+            if categories:
+                for idx in batch_indices:
+                    block_categories[idx] = categories
 
         for i, (chunk, raw_text, context_sentence) in enumerate(zip(chunks, raw_texts, context_sentences)):
             if context_sentence:
@@ -461,6 +475,8 @@ class DocumentAnalysisClient:
                 )
             else:
                 chunk["payload"]["text"] = f"[FILENAME] {filename} [/FILENAME]\n[CHUNK] {raw_text} [/CHUNK]"
+            if block_categories[i]:  # CM-4 parity: picked up by document_indexer_service's own flagged-chunks report
+                chunk["payload"]["contextual_block_categories"] = block_categories[i]
             logger.info(f"Contextualised chunk {i + 1}/{total_chunks}: {filename}")
 
     def _get_page_range(self, chunks: list[dict]) -> dict[str, Any]:

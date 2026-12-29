@@ -77,6 +77,16 @@ class Settings(BaseSettings):
         "http://raptor-hybridsearch-api:8000",
         description="Base URL of the (deprecated) module 17 hybrid search API — HybridSearchService only uses this class for URL resolution here, never calls module 17 itself.",
     )
+    chat_service_url: str = Field(
+        "http://raptor-chat-service:8021",
+        description="Base URL of the chat service (module 15), called by the Chat RPC at /api/v1/chat -- "
+                    "the same endpoint module 13's POST /chat/chat proxies to.",
+    )
+    chat_timeout: float = Field(
+        120.0, gt=0,
+        description="Timeout (seconds) for the Chat RPC's call to the chat service. Same as module 13's "
+                    "/chat/chat; a chat turn runs an LLM graph and routinely takes far longer than request_timeout.",
+    )
     request_timeout: float = Field(
         10.0, gt=0, description="Default timeout (seconds) for downstream requests — read by StorageService."
     )

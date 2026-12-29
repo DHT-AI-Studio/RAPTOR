@@ -14,8 +14,8 @@ networks:
 services:
   memory-service:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 26-memory-service/Dockerfile
     image: raptor/memory-service:${RAPTOR_VERSION}
     container_name: raptor-memory-service-${RAPTOR_VERSION}
     restart: unless-stopped
@@ -38,6 +38,8 @@ services:
       - path: ../.env
         required: false
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       MEM_STORAGE_ROOT: ${MEM_STORAGE_ROOT:-/mnt/memvid-storage}
       MEM_EMBEDDING_MODEL: ${MEM_EMBEDDING_MODEL:-BAAI/bge-m3}
       # Extraction/compaction LLM (preference/entity/fact extraction, compact_session's
@@ -46,6 +48,7 @@ services:
       MEM_EXTRACTION_MODEL: ${MEM_EXTRACTION_MODEL:-gemma4:12b}
       MEM_MODULE07_URL: ${MODULE07_URL:-http://raptor-ai-lifecycle-api:8010}
       MEM_INFERENCE_THINK: ${MEM_INFERENCE_THINK:-false}
+      MEM_INFERENCE_NUM_CTX: ${MEM_INFERENCE_NUM_CTX:-262144}
       # GD-1 / VIE01-246: shared secret Module 33 presents as X-Internal-Token
       # on DELETE /internal/gdpr/user/{user_id}. GD_INTERNAL_TOKEN stays the
       # single source of truth; expanded here since this service's env_file:

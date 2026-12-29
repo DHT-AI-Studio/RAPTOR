@@ -45,8 +45,8 @@ Cases carry gold `labels` (`hate` / `sexual` / `violence`, `[]` = safe), and
 `GET /runs/{id}/moderation` reports precision / recall / F1 per category, listing the
 categories below `BM_MODERATION_TARGET_F1`. These are internal tools: call
 Module 22 directly, as Module 13's public `/api/0.4/benchmark` proxy does not
-accept these pipelines or forward `/moderation`. The evaluation sets and how CM-6
-ran them are in [moderation_eval/](moderation_eval/README.md).
+accept these pipelines or forward `/moderation`. The evaluation sets and how they
+were run are in [moderation_eval/](moderation_eval/README.md).
 
 **Compare.** `GET /runs/{a}/compare/{b}` subtracts the two runs' scores. With
 `?pairwise=true` an LLM instead judges the two outputs side by side, per test case,

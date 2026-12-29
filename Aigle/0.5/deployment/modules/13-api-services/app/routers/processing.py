@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any, Literal
 
 from aiokafka import AIOKafkaProducer  # type: ignore[import]
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis  # type: ignore[import]
 from redis.exceptions import RedisError
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-class RegisterRequest(BaseModel):
+class ProcessFileRequest(BaseModel):
     asset_path: str = Field(..., description="The asset_path returned by POST /fileupload.")
     version_id: str = Field(..., description="The version_id returned by POST /fileupload.")
     processing_mode: str | None = Field(None, description="Optional processing mode (e.g., 'ocr' for PDFs).")
@@ -65,7 +66,7 @@ Re-registering a `failed` asset re-publishes Kafka; the asset stays `failed` unt
 """,
 )
 async def process_file(
-    proc_request: RegisterRequest,
+    proc_request: ProcessFileRequest,
     producer: AIOKafkaProducer = Depends(get_kafka_producer),
     current_user: dict[str, Any] = Depends(get_current_user),
     svc: StorageService = Depends(get_storage_service),
@@ -113,82 +114,150 @@ async def get_cached_value(
     - `m_type`：媒體類型，固定為 `document` / `video` / `image` / `audio` 之一
     - `key`：上傳時回傳的 `correlation_id`（即處理任務 ID）
 
-    回傳該任務目前的處理狀態與結果（JSON 格式）；若任務尚未存在或已過期則回傳 404。
+    回傳該任務目前的處理狀態與結果（JSON 格式）；若任務尚未存在、已過期，或不屬於目前使用者則回傳 404。
     """
     # 使用 combine_key_ 函數組合完整的 key
     full_key = combine_key_(key, m_type)
+    not_found = HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"Key '{full_key}' not found in cache",
+    )
 
     value = await redis_client.get(full_key)
     if value is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Key '{full_key}' not found in cache"
-        )
+        raise not_found
 
     # 嘗試將 value 解析為 JSON，如果解析成功則返回解析後的對象
     try:
         parsed_value = json.loads(value)
-        return {
-            "key": full_key,
-            "original_key": key,
-            "m_type": m_type,
-            "value": parsed_value  # 返回解析後的 JSON 對象
-        }
     except json.JSONDecodeError:
-        # 如果不是有效的 JSON，返回原始字串
-        return {
-            "key": full_key,
-            "original_key": key,
-            "m_type": m_type,
-            "value": value
-        }
+        # VIE01-429: a non-JSON value carries no verifiable owner -- treat it the
+        # same as "not found" rather than returning it to whoever asks.
+        raise not_found from None
+
+    # VIE01-429: same ownership check as GET /cache/all -- a record without a
+    # branch_id matching the caller is 404, not leaked to whoever guesses
+    # another user's correlation id.
+    if not isinstance(parsed_value, dict) or parsed_value.get("branch_id") != current_user["sub"]:
+        raise not_found
+
+    return {
+        "key": full_key,
+        "original_key": key,
+        "m_type": m_type,
+        "value": parsed_value  # 返回解析後的 JSON 對象
+    }
 
 
-_ORCHESTRATOR_PATTERNS = [
-    "audio_orchestrator:*",
-    "video_orchestrator:*",
-    "image_orchestrator:*",
-    "document_orchestrator:*",
-]
+# VIE01 / BF05-23 (VIE01-448): the four orchestrators (09/10/11/12) each ZADD
+# their own jobs' keys into user_jobs_z:{branch_id} on every state write,
+# scored by write time and trimmed to the job TTL -- same literal prefix,
+# duplicated here since there's no shared import path across modules.
+_USER_JOBS_INDEX_PREFIX = "user_jobs_z:"
+# The SET the orchestrators wrote before BF05-23. Folded into the sorted set the
+# first time its owner lists their jobs (migration fallback; the set is bounded
+# by the job TTL). scripts/backfill_user_job_index.py covers keys no index has.
+_LEGACY_USER_JOBS_KEY_PREFIX = "user_jobs:"
+_CACHE_ALL_DEFAULT_LIMIT = 100
+_CACHE_ALL_MAX_LIMIT = 500
 
 
-@router.get("/cache/all", tags=["Processing"], status_code=status.HTTP_200_OK,
-            summary="查詢目前使用者所有檔案的處理進度")
+def _parse_cursor(cursor: str | None) -> int:
+    if cursor is None or cursor == "":
+        return 0
+    if not cursor.isdigit():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid cursor")
+    return int(cursor)
+
+
+async def _fold_legacy_index(redis_client: Redis, user_id: str, index_key: str) -> None:
+    """Move a pre-BF05-23 user_jobs:{user} SET into the sorted-set index, once."""
+    legacy_key = f"{_LEGACY_USER_JOBS_KEY_PREFIX}{user_id}"
+    members = await redis_client.smembers(legacy_key)
+    if not members:
+        return
+    now = time.time()
+    await redis_client.zadd(index_key, dict.fromkeys(members, now), nx=True)
+    await redis_client.delete(legacy_key)
+
+
+@router.get(
+    "/cache/all",
+    tags=["Processing"],
+    status_code=status.HTTP_200_OK,
+    summary="查詢目前使用者所有檔案的處理進度",
+    description=f"""
+List the caller's own processing jobs, newest first, one bounded page at a time (BF05-23).
+
+- `limit`: page size, 1-{_CACHE_ALL_MAX_LIMIT} (default {_CACHE_ALL_DEFAULT_LIMIT}).
+- `cursor`: pass the previous response's `next_cursor` to get the next page; `next_cursor` is
+  `null` on the last page. Treat it as opaque.
+
+Reads only the caller's own job index -- never a scan of other users' keys -- and still returns
+only entries whose `branch_id` matches the caller. `count` is the number of entries in this
+page. A job that is updated while you page moves to the front, so it may appear twice or be
+skipped once; re-list from the start for a consistent view.
+""",
+)
 async def get_all_redis_cache(
+    limit: int = Query(_CACHE_ALL_DEFAULT_LIMIT, ge=1, le=_CACHE_ALL_MAX_LIMIT),
+    cursor: str | None = Query(None, description="next_cursor from the previous page"),
     redis_client: Redis = Depends(get_redis_client),
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     """
-    查詢目前登入使用者所有上傳任務的處理進度。
+    查詢目前登入使用者上傳任務的處理進度（分頁，最新的在前）。
 
-    只掃描 `audio / video / image / document` 四種 orchestrator 快取 key，
-    並過濾出 `branch_id` 與當前使用者相符的條目，不會回傳其他使用者的資料。
+    透過使用者自己的 job 索引（sorted set，`ZREVRANGE`）分頁查詢，不會掃描其他使用者的 key；
+    並仍過濾出 `branch_id` 與當前使用者相符的條目，不信任索引本身的歸屬。
     """
     user_id = current_user["sub"]
-    cache_data = {}
+    offset = _parse_cursor(cursor)
+    index_key = f"{_USER_JOBS_INDEX_PREFIX}{user_id}"
+    cache_data: dict[str, Any] = {}
 
     try:
-        for pattern in _ORCHESTRATOR_PATTERNS:
-            keys = await redis_client.keys(pattern)
-            for key in keys:
-                try:
-                    raw = await redis_client.get(key)
-                    if raw is None:
-                        continue
-                    try:
-                        parsed = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    if parsed.get("branch_id") == user_id:
-                        cache_data[key] = parsed
-                except RedisError as e:
-                    logger.debug(f"Skipping cache key {key}: {e}")
-                    continue
+        if offset == 0:
+            try:
+                await _fold_legacy_index(redis_client, user_id, index_key)
+            except RedisError as e:
+                logger.warning(f"Failed to fold the legacy job index for {user_id}: {e}")
 
-        return {"count": len(cache_data), "data": cache_data}
+        # One extra entry tells us whether another page exists.
+        keys = await redis_client.zrevrange(index_key, offset, offset + limit)
+        has_more = len(keys) > limit
+        keys = keys[:limit]
+        if not keys:
+            return {"count": 0, "data": cache_data, "next_cursor": None, "limit": limit}
+
+        values = await redis_client.mget(*keys)
+        stale_keys = []
+        for key, raw in zip(keys, values):
+            if raw is None:
+                stale_keys.append(key)
+                continue
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            # Never trust the index alone for ownership -- re-verify from the
+            # record itself, same principle as the single-lookup endpoint above.
+            if isinstance(parsed, dict) and parsed.get("branch_id") == user_id:
+                cache_data[key] = parsed
+
+        if stale_keys:
+            try:
+                await redis_client.zrem(index_key, *stale_keys)
+            except RedisError as e:
+                logger.debug(f"Failed to prune stale job index entries: {e}")
+
+        # Pruned entries shift later ones forward; step back by that many so none is skipped.
+        next_cursor = str(offset + limit - len(stale_keys)) if has_more else None
+        return {"count": len(cache_data), "data": cache_data, "next_cursor": next_cursor, "limit": limit}
 
     except RedisError as e:
+        logger.error("Failed to retrieve processing cache: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to retrieve processing cache: {e!s}",
-        )
+            detail="Failed to retrieve processing cache",
+        ) from e

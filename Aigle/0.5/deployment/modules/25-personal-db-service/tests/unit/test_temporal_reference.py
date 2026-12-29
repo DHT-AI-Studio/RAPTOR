@@ -1,6 +1,9 @@
 """P16: resolving a reference event and relating facts to it (app.temporal.reference)."""
 from __future__ import annotations
 
+import itertools
+import random
+
 from app.temporal import reference
 from app.temporal.allen import EndpointRange, IntervalDomain
 
@@ -144,3 +147,57 @@ def test_unreadable_dates_are_kept_only_when_everything_is_accepted():
     from app.temporal.allen import RELATIONS
     assert reference.relate(None, span(1, 2), AFTER, "possible") == (False, None)
     assert reference.relate(None, span(1, 2), frozenset(RELATIONS), "possible") == (True, None)
+
+
+# ── reading only what can be supported ─────────────────────────────────────────
+
+TEXTS = ["Google acquired Android Inc. in July 2005.", "Reacquired the rights", "(acquisitions) were made",
+         "the IPO.' was delayed", "ipos and IPO-related news", "U.S. forces", "us-based firm", "an ipo'",
+         "Acquirer: Google", "acqui", "谷歌收購安卓", "收購", "Android's release", "android", "", "x.ipo",
+         "-ipo", "ipo+", "e.g. IPO", "naïve acquis", "ACQUIRED!", "co-founder", "founders"]
+TERMS = ["acquisition", "acquired", "ipo", "android", "us", "u.s", "收購", "谷歌", "co-founder", "found", "acqui"]
+
+
+def _field_has(term, text):
+    return reference._matches(term, reference._words(text), text.casefold())
+
+
+def _key_has(term, text):
+    return reference.term_key(term) in reference.fact_keys({"entity": text})
+
+
+def test_a_fact_has_a_terms_key_exactly_when_it_has_the_term():
+    for term, text in itertools.product(TERMS, TEXTS + ["Straße strasse", "İstanbul istan", "ﬁnance finan"]):
+        assert _key_has(term, text) == _field_has(term, text), (term, text)
+    rnd = random.Random(11)
+    alphabet = "acquiredIPOus.'+- -()谷歌收購Ab9ßİ"
+    for _ in range(3000):
+        text = "".join(rnd.choice(alphabet) for _ in range(rnd.randint(0, 14)))
+        term = rnd.choice(TERMS + ["ab9", "ipo.us", "谷", "strasse"])
+        assert _key_has(term, text) == _field_has(term, text), (term, text)
+
+
+def test_a_facts_keys_cover_every_field_support_reads():
+    keys = reference.fact_keys(fact("f", "Google", "acquired", "Android Inc.", "谷歌收購 the IPO."))
+    assert {"p:googl", "p:acqui", "p:andro", "w:inc", "h:谷歌", "h:收", "w:ipo"} <= set(keys)
+
+
+def test_every_supported_fact_has_one_of_the_terms_read():
+    for k in range(1, 9):
+        terms = [f"t{i}" for i in range(k)]
+        m = reference.needed(terms)
+        assert (m - 1) / k < reference.MIN_COVERAGE <= m / k
+        assert len(reference.to_read(terms, {})) == k - m + 1     # missing them all leaves fewer than m
+
+
+def test_counted_resolution_is_the_same_as_reading_every_fact():
+    facts = [(ACQ, span(*MONTH_JUL_2005)), (INSTA, span(1325376000000, 1356998399999)), (STAFF, None),
+             (fact("f-nexus", "Google", "released", "Nexus One", "Google released the Nexus One."), span(0, DAY))]
+    for text in ["after Google acquired Android", "the acquisition", "Facebook acquired Instagram", "Nexus"]:
+        terms = reference.query_terms(text)
+        having = {t: sum(any(_field_has(t, f.get(k) or "") for k in ("entity", "relation", "value", "source_sentence"))
+                         for f, _ in facts) for t in terms}
+        read = set(reference.to_read(terms, having))
+        some = [(f, d) for f, d in facts if any(_field_has(t, f.get(k) or "") for t in read
+                                                 for k in ("entity", "relation", "value", "source_sentence"))]
+        assert reference.by_text(text, some, (having, len(facts))) == reference.by_text(text, facts), text

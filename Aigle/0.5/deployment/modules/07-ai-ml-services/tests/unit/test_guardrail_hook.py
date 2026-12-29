@@ -6,6 +6,7 @@ POST /guardrail/policy/decide, the same endpoint module 13's GuardrailMiddleware
 uses -- see guardrail_hook.py's module docstring. The live hook↔service
 integration is exercised separately against a running guardrail service.
 """
+import contextlib
 import importlib.util
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -14,6 +15,19 @@ _HOOK = Path(__file__).resolve().parents[2] / "src" / "api" / "guardrail_hook.py
 _spec = importlib.util.spec_from_file_location("guardrail_hook", _HOOK)
 gh = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gh)
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _clean_service_auth(monkeypatch):
+    """Each test starts with service auth unconfigured and no cached token."""
+    for name in ("SERVICE_AUTH_TOKEN_URL", "SERVICE_AUTH_CLIENT_ID", "SERVICE_AUTH_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    gh._token, gh._token_expires_at = None, 0.0
+    yield
+    gh._token, gh._token_expires_at = None, 0.0
 
 
 def _enable(monkeypatch, url="http://x"):
@@ -180,3 +194,191 @@ def test_output_redaction_replaces_response_or_text():
     assert result == {"text": "[REDACTED] now"}
     assert gh.apply_output_redaction({"audio": b""}, _REDACT) is False
     assert gh.apply_output_redaction(None, _REDACT) is False
+
+
+# --- CF-3 / GRD-X2: service authentication against Module 23 (token from raptor-keycloak-api) ---
+
+TOKEN_URL = "http://raptor-keycloak-api:8800/admin/keycloak/client/token?realm_name=dhtsolution"
+SECRET = "unit-test-secret-value"
+
+
+def _auth(monkeypatch):
+    _enable(monkeypatch)
+    monkeypatch.setenv("SERVICE_AUTH_TOKEN_URL", TOKEN_URL)
+    monkeypatch.setenv("SERVICE_AUTH_CLIENT_ID", "svc-07-aiml")
+    monkeypatch.setenv("SERVICE_AUTH_CLIENT_SECRET", SECRET)
+
+
+def _resp(status=200, body=None):
+    r = MagicMock()
+    r.status_code = status
+    r.json.return_value = body if body is not None else {"decision": "allow", "categories": []}
+    if status >= 400:
+        r.raise_for_status.side_effect = gh.requests.HTTPError(f"{status}")
+    else:
+        r.raise_for_status.return_value = None
+    return r
+
+
+class _Router:
+    """Fakes for raptor-keycloak-api's token endpoint (`get`) and Module 23's decide (`__call__` = post)."""
+
+    def __init__(self, decide_statuses=(200,), expires_in=300, token_error=None):
+        self.decide_statuses = list(decide_statuses)
+        self.expires_in = expires_in
+        self.token_error = token_error
+        self.token_calls, self.decide_calls = [], []
+
+    def get(self, url, **kwargs):
+        assert url == TOKEN_URL, url
+        if self.token_error:
+            raise self.token_error
+        self.token_calls.append(kwargs)
+        return _resp(200, {"access_token": f"tok-{len(self.token_calls)}", "token_type": "Bearer",
+                           "expires_in": self.expires_in})
+
+    def __call__(self, url, **kwargs):
+        assert url != TOKEN_URL, "the token endpoint is a GET"
+        self.decide_calls.append(kwargs)
+        return _resp(self.decide_statuses.pop(0))
+
+
+@contextlib.contextmanager
+def _net(router):
+    with patch.object(gh.requests, "post", side_effect=router), patch.object(gh.requests, "get", side_effect=router.get):
+        yield
+
+
+def test_sends_bearer_token_from_keycloak_api_token_endpoint(monkeypatch):
+    _auth(monkeypatch)
+    router = _Router()
+    with _net(router):
+        assert gh.check("hello", "input")["decision"] == "allow"
+    assert router.token_calls[0]["auth"] == ("svc-07-aiml", SECRET)  # HTTP Basic, not the URL or a body
+    assert router.decide_calls[0]["headers"] == {"Authorization": "Bearer tok-1"}
+
+
+def test_token_is_cached_across_calls(monkeypatch):
+    _auth(monkeypatch)
+    router = _Router(decide_statuses=(200, 200))
+    with _net(router):
+        gh.check("a", "input")
+        gh.check("b", "output")
+    assert len(router.token_calls) == 1
+
+
+def test_token_is_renewed_before_it_expires(monkeypatch):
+    _auth(monkeypatch)
+    router = _Router(decide_statuses=(200, 200), expires_in=10)  # inside the 30 s margin
+    with _net(router):
+        gh.check("a", "input")
+        gh.check("b", "input")
+    assert len(router.token_calls) == 2
+
+
+def test_retries_once_with_a_fresh_token_on_401(monkeypatch):
+    _auth(monkeypatch)
+    router = _Router(decide_statuses=(401, 200))
+    with _net(router):
+        assert gh.check("hello", "input")["decision"] == "allow"
+    assert [c["headers"]["Authorization"] for c in router.decide_calls] == ["Bearer tok-1", "Bearer tok-2"]
+
+
+@pytest.mark.parametrize("statuses", [(401, 401), (403,)])
+def test_fail_open_when_module_23_keeps_rejecting(monkeypatch, statuses):
+    _auth(monkeypatch)
+    router = _Router(decide_statuses=statuses)
+    with _net(router):
+        assert gh.check("hello", "input") is None
+
+
+def test_fail_open_when_keycloak_is_down(monkeypatch):
+    _auth(monkeypatch)
+    router = _Router(token_error=gh.requests.ConnectionError("keycloak down"))
+    with _net(router):
+        assert gh.check("hello", "input") is None
+    assert router.decide_calls == []
+
+
+@pytest.mark.parametrize("missing", ["SERVICE_AUTH_TOKEN_URL", "SERVICE_AUTH_CLIENT_ID", "SERVICE_AUTH_CLIENT_SECRET"])
+def test_no_auth_header_unless_fully_configured(monkeypatch, missing):
+    _auth(monkeypatch)
+    monkeypatch.delenv(missing)
+    router = _Router()
+    with _net(router):
+        assert gh.check("hello", "input")["decision"] == "allow"
+    assert router.token_calls == []
+    assert "headers" not in router.decide_calls[0]
+
+
+def test_secret_and_token_are_never_logged(monkeypatch, caplog):
+    _auth(monkeypatch)
+    router = _Router(decide_statuses=(403,))
+    with caplog.at_level("DEBUG"), _net(router):
+        gh.check("hello", "input")
+    assert SECRET not in caplog.text and "tok-1" not in caplog.text
+
+
+def test_authorization_headers_empty_when_unconfigured():
+    assert gh.authorization_headers() == {}
+
+
+def test_authorization_headers_carry_the_bearer_token(monkeypatch):
+    _auth(monkeypatch)
+    router = _Router()
+    with _net(router):
+        assert gh.authorization_headers() == {"Authorization": "Bearer tok-1"}
+
+
+def test_authorization_headers_empty_when_keycloak_is_down(monkeypatch, caplog):
+    _auth(monkeypatch)
+    router = _Router(token_error=gh.requests.ConnectionError("keycloak down"))
+    with caplog.at_level("WARNING", logger=gh.logger.name), _net(router):
+        assert gh.authorization_headers() == {}
+    assert "could not get a service token" in caplog.text
+    assert SECRET not in caplog.text
+
+
+def test_debug_names_the_missing_settings_and_no_values(monkeypatch, caplog):
+    _enable(monkeypatch)
+    monkeypatch.setenv("SERVICE_AUTH_TOKEN_URL", TOKEN_URL)
+    monkeypatch.setenv("SERVICE_AUTH_CLIENT_ID", "svc-07-aiml")  # secret left unset
+    resp = _resp(401)
+    resp.headers = {"www-authenticate": "Bearer"}
+    with caplog.at_level("DEBUG", logger=gh.logger.name), patch.object(gh.requests, "post", return_value=resp):
+        assert gh.check("hello", "input") is None
+    assert "missing: client secret" in caplog.text
+    assert "WITHOUT credentials" in caplog.text
+    assert "no Authorization header" in caplog.text and "HTTP 401" in caplog.text
+
+
+def test_debug_shows_keycloak_api_error_but_never_secret_or_token(monkeypatch, caplog):
+    _auth(monkeypatch)
+
+    def get(url, **kwargs):
+        return _resp(401, {"detail": "Invalid client or Invalid client credentials"})
+
+    def post(url, **kwargs):
+        raise AssertionError("decide must not be reached")
+
+    with caplog.at_level("DEBUG", logger=gh.logger.name), patch.object(gh.requests, "get", side_effect=get), \
+            patch.object(gh.requests, "post", side_effect=post):
+        assert gh.check("hello", "input") is None
+    assert "Invalid client credentials" in caplog.text and "client_id=svc-07-aiml" in caplog.text
+    assert SECRET not in caplog.text
+
+
+def test_debug_logging_is_opt_in_via_guardrail_log_level(monkeypatch):
+    import logging
+    lg = gh.logger
+    old_level, old_handlers, old_prop = lg.level, list(lg.handlers), lg.propagate
+    try:
+        monkeypatch.setenv("GUARDRAIL_LOG_LEVEL", "DEBUG")
+        gh._configure_debug_logging()
+        gh._configure_debug_logging()  # idempotent: one handler
+        assert lg.level == logging.DEBUG
+        assert sum(getattr(h, "_guardrail_hook", False) for h in lg.handlers) == 1
+    finally:
+        lg.handlers[:] = old_handlers
+        lg.setLevel(old_level)
+        lg.propagate = old_prop

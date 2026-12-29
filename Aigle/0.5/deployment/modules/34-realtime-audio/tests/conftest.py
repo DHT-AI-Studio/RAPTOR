@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 _MODULE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(_MODULE_DIR), "common"))  # raptor_tracing
 
 
 def _generate_stubs() -> None:

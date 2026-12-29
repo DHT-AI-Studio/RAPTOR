@@ -35,16 +35,22 @@ class _ContentPolicyBlockedError(Exception):
     same content will never succeed, so this is deliberately NOT one of
     the exception types @retry below watches for. Caught at
     generate_summary()'s boundary same as _TransientInferenceError, just
-    without the pointless 3x retry first."""
+    without the pointless 3x retry first. Input-direction only (GB-6)."""
+
+    def __init__(self, category: str | None, direction: str | None):
+        self.category = category
+        self.direction = direction
+        super().__init__(f"內容被guardrail政策擋下 (category={category}, direction={direction})")
 
 
 class VideoSummary:
-    def __init__(self, model_name="gemma4:12b", max_tokens_per_batch=4000, max_summary_length=300, inference_url="http://raptor-ai-lifecycle-api:8010", think=False):
+    def __init__(self, model_name="gemma4:12b", max_tokens_per_batch=4000, max_summary_length=300, inference_url="http://raptor-ai-lifecycle-api:8010", think=False, num_ctx=262144):
         self.model_name = model_name
         self.max_tokens_per_batch = max_tokens_per_batch
         self.max_summary_length = max_summary_length
         self.inference_url = inference_url
         self.think = think
+        self.num_ctx = num_ctx
         # revision pinned to BAAI/bge-m3's main HEAD as of 2026-10-15 (bandit B615)
         self.tokenizer = AutoTokenizer.from_pretrained("BAAI/bge-m3", revision="5617a9f61b028005a4858fdac845db406aefb181")
         self.cc = opencc.OpenCC('s2twp')
@@ -168,9 +174,8 @@ class VideoSummary:
         )),
         reraise=True,
     )
-    def _call_inference(self, payload: dict[str, Any]) -> str:
-        """One inference call. Raises on anything retryable; returns the raw
-        (not yet traditional-Chinese-converted) model response on success."""
+    def _call_inference(self, payload: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        """One inference call. Raises on anything retryable; returns the raw model response plus guardrail flag."""
         headers = {'accept': 'application/json', 'Content-Type': 'application/json'}
         response = requests.post(
             f"{self.inference_url}/inference/infer",
@@ -189,10 +194,7 @@ class VideoSummary:
             if not isinstance(detail, dict):
                 detail = {}
             if detail.get("error_type") == "PolicyViolationError":
-                raise _ContentPolicyBlockedError(
-                    f"內容被guardrail政策擋下 (category={detail.get('category')}, "
-                    f"direction={detail.get('direction')})"
-                )
+                raise _ContentPolicyBlockedError(detail.get("category"), detail.get("direction"))  # input-direction only
         if response.status_code != 200:
             raise _TransientInferenceError(f"摘要生成失敗: HTTP {response.status_code}")
 
@@ -209,10 +211,10 @@ class VideoSummary:
         logger.info("-" * 40)
         logger.info(summary)
         logger.info("-" * 40)
-        return summary
+        return summary, result.get("guardrail_flag")
 
-    def generate_summary(self, prompt: str) -> str:
-        """使用本地Ollama生成摘要"""
+    def generate_summary(self, prompt: str) -> tuple[str, dict[str, Any] | None]:
+        """使用本地Ollama生成摘要。回傳 (summary_text, guardrail_flag)，見 GB-6。"""
         payload = {
             "task": "text-generation-ollama",
             "engine": "ollama",
@@ -223,8 +225,10 @@ class VideoSummary:
             "options": {
                 "max_length": self.max_summary_length * 4,
                 "temperature": 0.3,
+                "num_ctx": self.num_ctx,
                 "think": self.think
-            }
+            },
+            "on_output_block": "flag",  # GB-6: keep the summary instead of discarding it on an output block
         }
 
         logger.info("\n" + "="*80)
@@ -235,35 +239,32 @@ class VideoSummary:
         logger.info("等待模型回應...")
 
         try:
-            summary = self._call_inference(payload)
+            summary, guardrail_flag = self._call_inference(payload)
         except _ContentPolicyBlockedError as e:
-            # Permanent -- never retried (see class docstring). Same
-            # "摘要生成失敗" prefix as the other branches so the existing
-            # startswith() check in kafka_handler.py still catches it.
-            logger.warning(f"摘要生成被 guardrail 擋下: {e}")
-            return f"摘要生成失敗: {e}"
+            # Permanent, input-direction only -- a placeholder, not the "摘要生成失敗"/"錯誤:" failure prefix.
+            logger.warning(f"摘要輸入被 guardrail 擋下: {e}")
+            placeholder = f"本影片摘要因來源內容被 guardrail 判定為 {e.category or '未知'} 類別疑慮，未生成摘要"
+            return placeholder, {"category": e.category, "direction": e.direction}
         except _TransientInferenceError as e:
             logger.error(f"摘要生成重試 3 次後仍失敗: {e}")
-            return str(e)
+            return str(e), None
         except requests.exceptions.Timeout:
             error_msg = "摘要生成失敗: 請求超時(300秒)"
             logger.error(f"摘要生成重試 3 次後仍失敗: {error_msg}")
-            return error_msg
+            return error_msg, None
         except requests.exceptions.RequestException as e:
             error_msg = f"摘要生成失敗: 連接錯誤 - {e!s}"
             logger.error(f"摘要生成重試 3 次後仍失敗: {error_msg}")
-            return error_msg
+            return error_msg, None
         except Exception as e:  # noqa: BLE001 -- not a transient network/load issue (bad response shape, a bug, etc.); tenacity never retried this, fail immediately
-            # Not a transient network/load issue (bad response shape, a bug,
-            # etc.) -- tenacity never retried this, fail immediately.
             error_msg = f"摘要生成失敗: {e!s}"
             logger.error(error_msg)
             import traceback
             traceback.print_exc()
-            return error_msg
+            return error_msg, None
 
         # 轉換為繁體中文
-        return self.cc.convert(summary)
+        return self.cc.convert(summary), guardrail_flag
     
     # def generate_summary(self, prompt: str) -> str:
     #     """使用本地Ollama生成摘要"""
@@ -291,15 +292,15 @@ class VideoSummary:
     #     except Exception as e:
     #         return f"摘要生成失敗: {str(e)}"
     
-    def process_summary(self, video_analysis_path: str, audio_analysis_path: str | None = None) -> str:
-        """主要處理函數。audio_analysis_path 為 None 時表示無音軌影片。"""
+    def process_summary(self, video_analysis_path: str, audio_analysis_path: str | None = None) -> tuple[str, dict[str, Any] | None]:
+        """主要處理函數。回傳 (summary_text, guardrail_flag)，見 generate_summary()。"""
         video_data = self.load_json_data(video_analysis_path)
         if video_data is None:
-            return f"錯誤: 無法載入視頻分析檔案 {video_analysis_path}"
+            return f"錯誤: 無法載入視頻分析檔案 {video_analysis_path}", None
 
         audio_data = self.load_json_data(audio_analysis_path) if audio_analysis_path else None
         if audio_analysis_path and audio_data is None:
-            return f"錯誤: 無法載入音頻分析檔案 {audio_analysis_path}"
+            return f"錯誤: 無法載入音頻分析檔案 {audio_analysis_path}", None
 
         event_summary, scene_info, moment_descriptions = self.extract_video_analysis_info(video_data)
         audio_info = self.extract_audio_analysis_info(audio_data) if audio_data else ""

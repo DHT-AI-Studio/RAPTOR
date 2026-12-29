@@ -100,6 +100,14 @@ def _app() -> FastAPI:
     async def legal_hold():
         return {"id": 1}
 
+    @app.get("/api/0.4/gdpr/admin/erasure/ledger", dependencies=[Depends(_login)])
+    async def erasure_ledger():
+        return {}
+
+    @app.post("/api/0.4/gdpr/admin/erasure/reapply", dependencies=[Depends(_login)])
+    async def erasure_reapply():
+        return {}
+
     @app.get("/api/0.4/gdpr/admin/legal-holds", dependencies=[Depends(_login)])
     async def legal_holds():
         return {"holds": []}
@@ -162,6 +170,17 @@ def test_self_access_writes_correct_record(client, records):
     assert rec["timestamp"]
 
 
+
+def test_ip_hash_is_the_last_forwarded_for_value_the_proxy_appended(client, records):
+    client.get("/api/0.4/memory/stats", headers=[("X-Forwarded-For", "198.51.100.1, 198.51.100.2"),
+                                                 ("X-Forwarded-For", "203.0.113.7")])
+    assert records[0]["ip_hash"] == hashlib.sha256(b"203.0.113.7").hexdigest()
+
+
+def test_ip_hash_without_forwarded_for_is_the_peer(client, records):
+    client.get("/api/0.4/memory/stats")
+    assert records[0]["ip_hash"] == hashlib.sha256(b"testclient").hexdigest()
+
 def test_admin_access_takes_user_id_from_path(client, records):
     client.get("/api/0.4/gdpr/dsar/alice", headers={"x-test-sub": "dpo-1"})
     rec = records[0]
@@ -191,6 +210,13 @@ def test_legal_hold_routes_name_no_subject_not_the_admin(client, records):
     """PRIV-X4: the held user is in the body; the listing covers many users."""
     client.post("/api/0.4/gdpr/admin/legal-hold", json={"user_id": "bob"}, headers={"x-test-sub": "dpo-1"})
     client.get("/api/0.4/gdpr/admin/legal-holds", headers={"x-test-sub": "dpo-1"})
+    assert [(r["user_id"], r["accessor_id"]) for r in records] == [(None, "dpo-1"), (None, "dpo-1")]
+
+
+def test_erasure_ledger_and_reapply_name_no_subject_not_the_admin(client, records):
+    """PRIV-X5: both cover many erased users."""
+    client.get("/api/0.4/gdpr/admin/erasure/ledger", headers={"x-test-sub": "dpo-1"})
+    client.post("/api/0.4/gdpr/admin/erasure/reapply", json={"since": "x"}, headers={"x-test-sub": "dpo-1"})
     assert [(r["user_id"], r["accessor_id"]) for r in records] == [(None, "dpo-1"), (None, "dpo-1")]
 
 
@@ -254,6 +280,8 @@ def test_compliance_report_is_recorded_with_no_single_subject(client, records):
     ("/api/0.4/gdpr/restrict", [], "restriction_of_processing"),
     ("/api/0.4/gdpr/restrict/lift", [], "restriction_of_processing"),
     ("/api/0.4/gdpr/object", ["consent"], "objection"),
+    ("/api/0.4/gdpr/ccpa/correct", ["identity", "consent"], "ccpa_consumer_rights"),
+    ("/api/0.4/gdpr/ccpa/limit-sensitive", ["identity", "consent"], "ccpa_consumer_rights"),
     ("/api/0.4/gdpr/erasure", ALL_CATEGORIES, "right_to_erasure"),
     ("/api/0.4/gdpr/consent/memory", ["consent"], "consent_management"),
     ("/api/0.4/gdpr/audit-log/my", ["audit_log"], "right_of_access"),
@@ -334,7 +362,10 @@ def real_gateway(monkeypatch, records):
     async def _no_uma(token, path):
         return None
 
-    monkeypatch.setattr(deps, "verify_jwt", lambda request, settings: dict(claims))
+    async def _verify(request, settings=None):
+        return dict(claims)
+
+    monkeypatch.setattr(deps, "verify_jwt", _verify)
     monkeypatch.setattr(deps, "check_uma_permission", _no_uma)
     fake = _FakeClient()
     gateway.dependency_overrides[get_http_client] = lambda: fake

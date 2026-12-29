@@ -38,7 +38,6 @@ TOOL_PATHS = [
     "/asset/fileupload_analysis",  # tools/asset.py::raptor_upload_asset
     "/a2a/query",                  # tools/a2a.py ; tools/pipeline.py
     "/processing/cache/{media_type}/{correlation_id}",  # tools/processing.py::raptor_check_status
-    "/processing/cache/all",        # tools/processing.py
     "/memory/retrieve",             # tools/memory.py::raptor_memory_retrieve
     "/memory/store",                # tools/memory.py::raptor_memory_store
     "/memory/timeline",              # tools/memory.py::raptor_memory_timeline

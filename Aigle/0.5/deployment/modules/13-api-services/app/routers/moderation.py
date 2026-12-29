@@ -31,6 +31,8 @@ from pydantic import BaseModel, Field
 
 from app.api.dependencies import get_current_user, get_http_client, get_storage_service
 from app.core.config import Settings, get_settings
+from app.core.problem import unreachable_http_exception, upstream_http_exception
+from app.services import service_identity
 from app.services.storage_service import StorageService, User
 
 logger = logging.getLogger(__name__)
@@ -82,18 +84,18 @@ def _require_moderation_admin(current_user: dict[str, Any]) -> None:
 
 
 async def _forward(client: httpx.AsyncClient, settings: Settings, method: str, path: str, **kwargs) -> dict[str, Any]:
+    url = f"{settings.guardrail_url.rstrip('/')}/moderation{path}"
     try:
-        resp = await client.request(
-            method, f"{settings.guardrail_url.rstrip('/')}/moderation{path}",
-            timeout=settings.guardrail_timeout, **kwargs,
-        )
+        # CF-3 / GRD-X2: as svc-13-api-gateway (Bearer, one fresh-token retry on 401).
+        resp = await service_identity.send_with_service_auth(
+            lambda headers: client.request(method, url, headers=headers,
+                                           timeout=settings.guardrail_timeout, **kwargs))
         resp.raise_for_status()
         return resp.json()
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=exc.response.status_code, detail=exc.response.text) from exc
+        raise upstream_http_exception(exc.response) from exc
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
-                             detail="Could not connect to guardrail service.") from exc
+        raise unreachable_http_exception(exc) from exc
 
 
 async def _attach_asset_url(record: dict[str, Any], storage: StorageService, current_user: dict[str, Any]) -> None:

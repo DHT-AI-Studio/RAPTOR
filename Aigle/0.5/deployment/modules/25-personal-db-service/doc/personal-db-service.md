@@ -1,8 +1,8 @@
-# Personal DB Service (Module 25) & ArcadeDB Server (Module 24) — PA-1 … PA-10
+# Personal DB Service (Module 25) & ArcadeDB Server (Module 24)
 
 FastAPI app `Raptor 0.5 — Personal DB Service` (v0.5.0)
 Branch: `personalDB-joe`
-Module roots: `deployment/modules/25-personal-db-service` (service) · `deployment/modules/24-arcadedb-server` (ArcadeDB stack — PA-1, [§10](#10-module-24--arcadedb-server-pa-1))
+Module roots: `deployment/modules/25-personal-db-service` (service) · `deployment/modules/24-arcadedb-server` (ArcadeDB stack, [§10](#10-module-24--arcadedb-server))
 
 ---
 
@@ -52,9 +52,9 @@ Module 25 is primarily **storage + search**, and in production does not compute 
 | **`Chunk`** | `chunk_id`, `type`, `embedding_type`, `text`, `summary`, `filename`, `source`, `asset_path`, `version_id`, `upload_time`, `status`, `embedding` (float[]), `sparse_indices`/`sparse_weights`; **video/audio segments**: `start_sec`, `end_sec`, `speaker`, `moment_index`; **video**: `contextual_text`, `asr_text`, `lvlm_desc`, `ocr_text`; **audio**: `audio_labels`; **document**: `chunk_index`, `page_numbers`, `section_heading`, `element_types`, `char_count` |
 | **`Source`** | one per uploaded asset: `version_id`, `filename`, `asset_path`, `media_type`, `title`, `summary`, `chunk_count`, `processed_at`, `status` |
 | **`Entity`** | cross-media (no source id): `entity_id`, `name`, `type`, `description`, `mention_count`, `created_at`, `updated_at` |
-| **`TemporalFact`** | `fact_id`, `entity`, `entity_id`, `relation`, `value`, `time_start`, `time_end`, `confidence`, `created_at`, `source_version_id`; canonical dates (TMP-3): `s_state`/`e_state` (`known`/`unknown`), `s_lo`/`s_hi`/`e_lo`/`e_hi` (LONG, UTC epoch ms), `precision`, `timezone`, `time_start_raw`/`time_end_raw` (as written), `timeline_id` (TMP-4: `world` for calendar time), `quarantine_reason`, `requires_reextraction`, `reextraction_reason` (why a parsed row is doubtful), `normalizer_version`/`migration_version`; v2 (TMP-8): `axis` (`world`), `time_unit` (`ms`), and — declared, NULL until a writer can establish them — `extent`, `anchor`, `date_text`, `source_sentence`, `evidence_offsets`, `confirmed_active_at`, `derived`, `support_ids`, `network_version`, `media_start_ms`/`media_end_ms`. `time_start`/`time_end` are kept as lossy `YYYY-MM-DD` projections for v1 readers (see *TemporalFact v2* below) |
+| **`TemporalFact`** | `fact_id`, `entity`, `entity_id`, `relation`, `value`, `time_start`, `time_end`, `confidence`, `created_at`, `source_version_id`; canonical dates: `s_state`/`e_state` (`known`/`unknown`), `s_lo`/`s_hi`/`e_lo`/`e_hi` (LONG, UTC epoch ms), `precision`, `timezone`, `time_start_raw`/`time_end_raw` (as written), `timeline_id` (`world` for calendar time), `quarantine_reason`, `requires_reextraction`, `reextraction_reason` (why a parsed row is doubtful), `normalizer_version`/`migration_version`; v2: `axis` (`world`), `time_unit` (`ms`), `e_state` `ongoing` with `confirmed_active_at` for a "since" fact, `ref_terms` (indexed keys of the fact's words, which a reference event is resolved by), and — declared, NULL until a writer can establish them — `extent`, `anchor`, `date_text`, `source_sentence`, `evidence_offsets`, `confirmed_active_at`, `derived`, `support_ids`, `network_version`, `media_start_ms`/`media_end_ms`. `time_start`/`time_end` are kept as lossy `YYYY-MM-DD` projections for v1 readers (see *TemporalFact v2* below) |
 
-**People layer** (dev plan v1.4 §4.2–4.5; `_face_ddl()`), written from Module 11's face detection and the Identity API:
+**People layer** (`_face_ddl()`), written from Module 11's face detection and the Identity API:
 
 | Vertex | Key properties |
 |---|---|
@@ -97,7 +97,7 @@ Face data is kept out of content search by construction: no people-layer vertex 
 
 All routes read `X-User-ID` (the JWT `sub`, injected by Module 13; `X-Branch-ID` accepted as a fallback) → **400** if missing. Read/index/search routes → **404** (`DatabaseNotInitializedError`) if the user DB doesn't exist; graph routes map `ValueError` → **400**; other errors → **500**.
 
-### PA-2/3 — lifecycle (`/internal/db`, `database.py`)
+### Lifecycle (`/internal/db`, `database.py`)
 
 | Method | Path | Response |
 |---|---|---|
@@ -111,7 +111,7 @@ once the database is dropped there is nothing left to count. If the audit write 
 delete is refused with 503 rather than performed unrecorded (`PD_AUDIT_REQUIRED=0` opts out
 for local runs with no Module 03). The DDL lives in Module 03's `init/postgresql/001_init.sql`.
 
-### PA-4 — chunk indexing (`/personal/index`, `index.py`)
+### Chunk indexing (`/personal/index`, `index.py`)
 
 | Method | Path | Status | Response |
 |---|---|---|---|
@@ -120,7 +120,7 @@ for local runs with no Module 03). The DDL lives in Module 03's `init/postgresql
 
 **`ChunkIndexRequest`** — required: `chunk_id`, `type` (`documents|videos|images|audios`), `embedding_type` (`text|summary`). `embedding` is **optional** `List[float]` (exactly 1024 when present); if omitted the service auto-embeds `text`/`summary` with local BGE-M3. All other fields optional (see [§2](#2-arcadedb-schema-appservicesschema_initpy) for the full media-specific set); `status` defaults `"active"`.
 
-### PA-5 — graph indexing (`/personal/index`, `graph_index.py`)
+### Graph indexing (`/personal/index`, `graph_index.py`)
 
 All return `IndexResponse{rid, status:"indexed"}` (201).
 
@@ -136,7 +136,7 @@ All return `IndexResponse{rid, status:"indexed"}` (201).
 
 > **Ordering matters**: index the endpoint **entities before** their relationships/temporal facts. If an endpoint entity doesn't exist yet, the edge's `SELECT` subquery is empty and ArcadeDB creates **no edge** — the call still returns 201 with an empty `rid`, no error. See [§8](#8-behaviors--caveats).
 
-### PA-6 — search (`/personal/search`, `search.py`)
+### Search (`/personal/search`, `search.py`)
 
 | Method | Path | Semantics |
 |---|---|---|
@@ -147,7 +147,7 @@ All return `IndexResponse{rid, status:"indexed"}` (201).
 **`SearchRequest`**: `query` (req), `top_k`=10, optional filters `type` (str or list), `embedding_type`, `status`, `version_id`, `filename`, `source`, `speaker`.
 **`SearchResponse`**: `results: [{id, score, payload}]`, `timing: {...ms}`.
 
-### PA-7 — graph / TKG / GraphRAG + raw query (`graph.py`)
+### Graph / TKG / GraphRAG + raw query (`graph.py`)
 
 | Method | Path | Body | Response |
 |---|---|---|---|
@@ -158,7 +158,7 @@ All return `IndexResponse{rid, status:"indexed"}` (201).
 | GET | `/personal/graph/entities/{name}` | — | `{entity, outgoing, incoming}` (404) |
 | POST | `/personal/graph/query` | `RawGraphQueryRequest{query}` (**read-only SELECT**) | `{result}` |
 
-**TKG retrieval (TMP-4).** A question that names no entity is no longer answered with nothing: an entity is named
+**TKG retrieval.** A question that names no entity is no longer answered with nothing: an entity is named
 (`entity`, else the query text fulltext-matches one) → the facts of the matched entities, plus facts of other entities in the
 window whose evidence mentions the name — `keywords` when given, else `entity` — so "Samsung 2010-2016" also finds "Google
 announced a special version of the Samsung Galaxy S4" (`entity` given but matching nothing: no facts, never widened); else
@@ -168,13 +168,13 @@ case-insensitive, an English plural also matching its singular; else → every a
 Facts added by a mention, and the last two kinds, return at most `limit` facts after filtering, with `complete=false` when there were more; `retrieval` says which
 mode ran. The subgraph / `moment_ids` context comes from the same entity match.
 Temporal-only reads are served by the `(timeline_id, s_lo)` index (p95 under the 500 ms target on 10k facts: 80–230 ms measured on a
-loaded host). `TemporalFact` also has `(timeline_id, e_hi)` and `(entity_id, s_lo)` (TMP-8). ArcadeDB 26.10 caveat: a NOTUNIQUE
+loaded host). `TemporalFact` also has `(timeline_id, e_hi)` and `(entity_id, s_lo)`. ArcadeDB 26.10 caveat: a NOTUNIQUE
 index range scan with an inclusive lower bound (`>=`, `BETWEEN`) drops rows that share a key, so `s_lo`/`e_hi` lower bounds
 are always written `> bound - 1`.
 
 **TKG time window.** The candidate facts are filtered by the window.
 `time_start` is a lower bound on `fact.time_start` and `time_end` an upper bound on `fact.time_end` — the fact must lie *inside* the window
-(a fact that only overlaps it is not returned). Dates are compared as instants, not strings (TMP-3): each window bound and each fact endpoint
+(a fact that only overlaps it is not returned). Dates are compared as instants, not strings: each window bound and each fact endpoint
 is parsed into a range of UTC epoch ms at the precision it was given — `2011` is all of 2011, `2011-05` all of May,
 `2011-05-03T10:00:00+08:00` that instant — so the lower bound is the start of `time_start`'s range and the upper bound the end of
 `time_end`'s. Parsing is the EN/ZH grammar of `app.temporal.normalize` (see [temporal.md](temporal.md)): ISO `YYYY`, `YYYY-MM`,
@@ -185,15 +185,16 @@ Facts not yet migrated by the backfill (no `s_state`) still compare their string
 opposite bound: an open-ended fact that starts after `time_end`, or a fact without `time_start` that ended before `time_start`, is not returned.
 A fact with both endpoints NULL always passes.
 
-**TKG Allen match modes (P07).** With a window, every returned fact carries
+**TKG Allen match modes.** With a window, every returned fact carries
 `allen: {vs_window, certainty}`: the Allen relations (point-inclusive, `app.temporal.allen`) the fact can have to the
 window given its endpoint ranges, and whether it certainly satisfies the request. `match` / `relations` select facts
-by those relations instead of the containment above; leaving both unset keeps the containment semantics, so existing
-callers see the same facts.
+by those relations instead of the containment above. In a v1 request, leaving both unset keeps the containment
+semantics, so existing callers see the same facts; a v2 request (`"version": 2`) always selects by relation, `inside`
+by default, so `certainty` applies to it too.
 
 | `match` | Accepted relations | Use |
 |---|---|---|
-| unset | containment, as above | Today's behaviour; `allen` is judged against `inside` |
+| unset | v1: containment, as above; v2: `inside` | v1: today's behaviour, `allen` is judged against `inside` |
 | `inside` | starts, during, finishes, equals | |
 | `overlaps` | all but before / after: inclusive intersection, boundary points included | "What was Hugo Barra doing in 2010" (served 2008–2013) |
 | `contains` | contains, started-by, finished-by, equals | |
@@ -210,21 +211,30 @@ An open window side ("from 2012 on") lies beyond every instant, so an unknown en
 2013 with no known end is `certain`ly inside "from 2012 on".
 The fields reach Module 25 from every caller: the gateway's `POST /api/0.4/search/tkg` and the MCP tool `raptor_tkg_query`
 forward them, and Module 18's `/classify` plan carries `match` (`overlaps` for a window closed on both sides — "in 2010",
-"2010-2016"; `inside` for one open side — "after 2011", 「2011年以後」, TMP-2), which Module 21's TKG agent passes on. `allen` comes back unchanged.
+"2010-2016"; `inside` for one open side — "after 2011", 「2011年以後」), which Module 21's TKG agent passes on. `allen` comes back unchanged.
 
-**Backfilling dates on existing facts (TMP-3).** Facts written before TMP-3 are migrated in place by
+**Backfilling dates on existing facts.** Facts written before date normalisation are migrated in place by
 `python -m app.services.temporal_backfill --all` (or `--branch <sub>`, `--dry-run` to count) inside the container. Raw values are kept in
 `*_raw`; an unparseable value makes its endpoint `unknown` with a `quarantine_reason` (the row is kept). Every quarantined row gets
 `requires_reextraction=true`, and `precision=unknown` when an endpoint could not be parsed. Each row is stamped with `migration_version`,
 which is the checkpoint: an interrupted run resumes where it stopped, and a run over a migrated database changes nothing. It does not read
 `PD_TEMPORAL_V2` and runs the same with the flag off. Back up ArcadeDB first.
 
-**TemporalFact v2 (TMP-8).** The schema is additive and is applied when a database is created, on every `/internal/db/init` call
+**Re-extracting temporal facts from stored chunks.** A source whose facts no temporal job wrote (indexed before jobs existed),
+or that has none, is re-extracted one at a time with `python -m app.services.temporal_reextract --branch <sub> --list` (read only:
+which sources need it and why), then `--version <version_id>` (`--dry-run` to see what would run, `--force` to redo a source this
+extractor version already finished). The segments come from the source's stored `Chunk` rows; the job replaces its facts. See
+[temporal.md](temporal.md#source-lifecycle-generations-archive-clone-re-extraction).
+
+**TemporalFact v2.** The schema is additive and is applied when a database is created, on every `/internal/db/init` call
 (existing databases included), and by the backfill; it does not depend on `PD_TEMPORAL_V2` (default `false`), because v1 reads need the canonical dates too. The backfill is the
 migration: run it once per existing database after deploying (a new normaliser version makes it redo rows migrated earlier, from their
 raw values). It writes only what a stored row can establish — the ranges, states, `precision`, `timezone`, `timeline_id`, `axis`,
 `time_unit` — and leaves `extent`, `anchor`, the evidence fields, `confirmed_active_at`, `derived`, `support_ids`, `network_version` and
-`media_*_ms` NULL. A NULL endpoint becomes `unknown`, never `ongoing`.
+`media_*_ms` NULL. A NULL endpoint becomes `unknown`, never `ongoing`. The extraction writer stores "since" facts as `ongoing`, with
+`confirmed_active_at` set to the source's publication instant. A row that is already ongoing stays ongoing when the backfill
+re-normalises it. The backfill also gives `ref_terms` to facts written before it existed; until then, resolving a reference by text reads
+the tenant's facts.
 
 `time_start` / `time_end` stay for v1 readers, as projections of the ranges. They are **lossy**; read the ranges, states and `precision`
 when the difference matters:
@@ -237,7 +247,7 @@ when the difference matters:
 | `Q3 2013`, `2011年上半年`, `2010-2012` | first / last day of the period | The period itself; `precision` is `quarter`, `half_year`, `year` |
 | missing, `null`, or unparseable | NULL | Why: `s_state`/`e_state` is `unknown`, and an unparseable value has a `quarantine_reason` |
 
-**Padded dates (TMP-8).** A writer that only knew "2012" or "August 2013" often sends full dates or midnight timestamps
+**Padded dates.** A writer that only knew "2012" or "August 2013" often sends full dates or midnight timestamps
 (`2012-01-01T00:00:00Z` .. `2012-12-31T00:00:00Z`; the index API has no precision field). Two rules apply on write, in the
 backfill, and to query window bounds:
 - A timestamp at exactly 00:00 is read as that **whole calendar day** in its own offset (the interpreting timezone when it
@@ -252,22 +262,22 @@ Values that already carry their precision (`2012`, `2013-08`, `2012年`) are nev
 than padded dates.
 
 **Dates for answers (D8).** Each TKG fact also carries `when`: its dates at the precision they have, built from the ranges —
-`2024-07 (no end date stated)`, `2008 to 2013`, `2010-06-01`, `2011-01..2011-06` (some time in those months), or the instants of a
+`2024-07 (no end date stated)`, `2015-08 (ongoing)` (still going on), `2008 to 2013`, `2010-06-01`, `2011-01..2011-06` (some time in those months), or the instants of a
 timestamp — read in the fact's own `timezone`; a row not backfilled yet is read from its `time_*` strings. And `precision` as stored.
 An answer should state dates from `when`, never from the padded `time_start` / `time_end` (a model given `2024-07-01` writes
 "1 July"). Module 21's TKG agent does.
 
 `max_depth` is clamped 1..5. The raw-query endpoint and the `graph` query-override are validated by a read-only guard (see [§8](#8-behaviors--caveats)).
 
-### PA-8 — Kafka publish (`/personal/publish`, `publish.py`)
+### Kafka publish (`/personal/publish`, `publish.py`)
 
 | Method | Path | Body |
 |---|---|---|
 | POST | `/personal/publish/index-request` | `PublishIndexRequest{branch_id (req), version_id?, chunks[], entities[], relationships[], temporal_facts[]}` |
 
-Wraps the flat lists into the worker envelope and publishes to Kafka; returns `{status:"published", topic, branch_id, counts:{...}}`. A **test/demo producer** that simulates workers 09-12 so the whole ingest pipeline can be driven from Swagger (see [§6](#6-kafka-ingest-pipeline-pa-8)).
+Wraps the flat lists into the worker envelope and publishes to Kafka; returns `{status:"published", topic, branch_id, counts:{...}}`. A **test/demo producer** that simulates workers 09-12 so the whole ingest pipeline can be driven from Swagger (see [§6](#6-kafka-ingest-pipeline)).
 
-### People layer — face traces, Identity API, People Search (dev plan v1.4 §4.2–4.6)
+### People layer — face traces, Identity API, People Search
 
 Module 13 exposes these as `/api/{v}/identity/*` and `/api/{v}/search/people` (adding presigned `image_url` / `asset_url`); its Swagger has the user-facing descriptions. People Search there requires the caller's **`face_detection` consent** (off by default — biometric data): without it Module 13 answers 403 `PERMISSION_DENIED` and never asks Module 25; if consent can't be read, 503 `CONSENT_CHECK_UNAVAILABLE`. The seed-photo upload (`POST /api/{v}/identity/{id}/profile-image`) needs the same consent, and Module 11 detects faces only for users who granted it. Withdrawing it makes Module 33 call `DELETE /internal/gdpr/faces/user/{user_id}` here, which deletes the whole face layer -- every Face, FaceTrace, FaceGroup, Identity and IdentityHistory vertex -- and leaves the rest of the user database. Module 21's PeopleAgent uses the same two gateway routes, as the end user: it lists the user's people, keeps the ones the question names, and searches each. Errors: **404** unknown person/history or no user DB, **409** a change to a merged/deleted person, merging into itself, or undo/redo in the wrong state or past the 24-h deadline, **400** missing `X-User-ID`.
 
@@ -277,7 +287,7 @@ Module 13 exposes these as `/api/{v}/identity/*` and `/api/{v}/search/people` (a
 |---|---|---|---|
 | POST | `/personal/index/face-traces` | 201 | `FaceTracesRequest{version_id, asset_path?, filename?, traces[{trace_id, start_sec, end_sec, embedding(512), frames[], representative{…, image_path, image_version_id}}], groups[{group_id, embedding(512), trace_ids[]}]}` → `{version_id, traces_written, groups_written, replaced{…}, matches[{group_id, identity_id, created_identity, score, skipped_small_face}]}` |
 
-Replaces any earlier write of the same `version_id` (a re-analysis never leaves stale traces). Each group is then **matched across videos** (1.4 §4.5 step 5): the best weighted similarity among other videos' groups (× `face_group_match_weight` 0.95) and the user's seed photos (× `face_seed_match_weight` 1.0), `face_match_candidates` (10) neighbours per index.
+Replaces any earlier write of the same `version_id` (a re-analysis never leaves stale traces). Each group is then **matched across videos**: the best weighted similarity among other videos' groups (× `face_group_match_weight` 0.95) and the user's seed photos (× `face_seed_match_weight` 1.0), `face_match_candidates` (10) neighbours per index.
 - below `face_match_threshold` (0.50), or a representative face smaller than `face_match_min_face_px` (60 px): the group stays **unassigned** — it appears on the video's pending list (`identity_id: null`);
 - a hit on a group or seed photo that has an Identity: linked to it;
 - a hit on another video's still-unassigned group: both become one new `pending` Identity (`source: auto`, `created_identity: true`) — someone seen in several videos becomes one person before anyone names them.
@@ -331,7 +341,7 @@ above) — the caller (Module 13) already has that context from its own query.
 
 ### `index_chunk` (`app/services/indexer.py`)
 
-1. `_ensure_ready` — 404 if the DB doesn't exist (DB creation is PA-2's job).
+1. `_ensure_ready` — 404 if the DB doesn't exist (DB creation is the lifecycle route's job).
 2. **Auto-embed** when `embedding is None`: pick `text` (if `embedding_type=="text"`) or `summary`, falling back to whichever is present; `ValueError` if neither; embed with local BGE-M3.
 3. `UPDATE Chunk SET <provided fields> UPSERT RETURN AFTER @rid WHERE chunk_id = :chunk_id` — idempotent via the unique index; only non-null fields are written.
 4. If `version_id` present → `_link_source`: upsert the `Source` vertex, then create `HAS_CHUNK(Source→Chunk)` exactly once (check-then-create).
@@ -356,7 +366,7 @@ Query embeddings come from `app/services/embedder.py` — a local `SentenceTrans
 - **`bm25_search`** — `SEARCH_INDEX('Chunk[text]') OR SEARCH_INDEX('Chunk[summary]')` (chunk text **and** whole-asset summary) + filters; rank-based scores.
 - **`hybrid_search`** — `vector.fuse(vectorNeighbors(...), (SELECT ... BM25 ...), {fusion:'RRF', limit:top_k})`; combines dense + BM25 inside the database. *(0.3's cross-encoder rerank after RRF is not yet ported — TODO.)*
 - **`graph_search`** — `TRAVERSE both('RELATION') ... MAXDEPTH <depth>` from the named entity → entities + `RELATION` edges + `shortestPath` paths. An optional raw `query` override must pass the read-only guard.
-- **`tkg_search`** — `TemporalFact` by named entity, evidence keywords, or the time window alone (TMP-4), filtered by the window (UTC ms ranges, TMP-3) or by Allen relations to it (`match` / `relations`, P07), ordered by `time_start ASC`.
+- **`tkg_search`** — `TemporalFact` by named entity, evidence keywords, or the time window alone, filtered by the window (UTC ms ranges) or by Allen relations to it (`match` / `relations`), ordered by `time_start ASC`.
 - **`graphrag_search`** — vector-rank chunks, then a **second query** backfills each chunk's mentioned entities (`out('MENTIONS')` does not resolve on the temporary records produced by `expand(vectorNeighbors(...))`, hence two queries).
 - **`list_entities` / `get_entity`** — entity listing (by `mention_count DESC`) and detail with incoming/outgoing relations.
 
@@ -364,7 +374,7 @@ Query embeddings come from `app/services/embedder.py` — a local `SentenceTrans
 
 ---
 
-## 6. Kafka ingest pipeline (PA-8)
+## 6. Kafka ingest pipeline
 
 Keeps each personal DB in sync with uploads automatically. Workers 09-12 publish the same index payload they send to the global DBs onto the `personal-index-requests` topic; this service's consumer routes each message to the right per-user DB.
 
@@ -373,10 +383,10 @@ Keeps each personal DB in sync with uploads automatically. Workers 09-12 publish
 - Topic `personal-index-requests`, group `personal-db-service`, `auto_offset_reset=earliest`, **manual commit after successful handling** (no message lost on crash).
 - **Dedup**: Redis key `personal:indexed:{branch_id}:{chunk_id}` with 7-day TTL, per tenant. A hit is trusted only while the tenant's `Chunk` row (or, for a summary, the `Source` summary) still exists -- the key outlives a delete-by-version, and a re-upload must not be skipped.
 - **Auto-creates** the user DB + schema on first message for a new branch (consumer-side equivalent of `/internal/db/init`).
-- **Embeds** content if the message carries no vector (same BGE-M3 fallback as PA-4).
-- Routes graph-layer entries to the PA-5 indexers; a missing required field skips that entry (logged) instead of failing the whole message.
-- **Capture / publish time (P13)**: a chunk entry may carry `capture_time` / `capture_time_source` (the file's own creation date, read by the worker); stored on `Chunk` and `Source` as read, validated by `app/temporal/anchor.py`, and used by the temporal job to date deictic phrases. See doc/temporal.md.
-- **Temporal job (P12)**: for every source, any medium, records a durable temporal job (`temporal_jobs.enqueue()`) right after its chunks are indexed, before the offset commits; the job runs in the background worker (`TemporalJobRunner`). See doc/temporal.md, "Durable temporal jobs (P12)".
+- **Embeds** content if the message carries no vector (same BGE-M3 fallback as chunk indexing).
+- Routes graph-layer entries to the graph indexers; a missing required field skips that entry (logged) instead of failing the whole message.
+- **Capture / publish time**: a chunk entry may carry `capture_time` / `capture_time_source` (the file's own creation date, read by the worker); stored on `Chunk` and `Source` as read, validated by `app/temporal/anchor.py`, and used by the temporal job to date deictic phrases. See doc/temporal.md.
+- **Temporal job**: for every source, any medium, records a durable temporal job (`temporal_jobs.enqueue()`) right after its chunks are indexed, before the offset commits; the job runs in the background worker (`TemporalJobRunner`). See doc/temporal.md, "Durable temporal jobs".
 - **Video graph extraction** (entities/relations only): after a video's chunks are indexed, spawns `graph_extractor.extract_and_index_video()` as a background `asyncio` task (bounded by `PD_GRAPH_EXTRACTION_MAX_CONCURRENCY`, default 1) rather than awaiting it inline — `personal-index-requests` is one topic shared by every media type and every user, and the LLM calls this makes (90s timeout each) would otherwise block every other queued message behind a slow video. Only anchors MENTIONS/OBSERVED_IN edges to `chunk_id`s actually written as `Chunk` rows in the same message. On shutdown, in-flight extractions are cancelled (`drain_graph_extraction_tasks()`), not waited out — graph data here is best-effort, not core search.
 
 **Envelope shape** (also produced by `build_envelope`):
@@ -418,12 +428,13 @@ Entries may be flat (as above) or wrapped in a nested `payload`; chunk entries c
 | `PD_HTTP_TIMEOUT` | `60.0` | ArcadeDB client |
 | `PD_LLM_BASE_URL` / `PD_CHAT_MODEL_NAME` | `http://host.docker.internal:11434/v1` / `gemma4:12b` | Ollama endpoint for personal-graph entity extraction (video only); same values as Module 20's `LLM_BASE_URL`/`CHAT_MODEL_NAME` if sharing one Ollama instance |
 | `PD_GRAPH_EXTRACTION_ENABLED` | `True` | `False` disables video graph extraction entirely |
-| `PD_TEMPORAL_JOBS_ENABLED` | `True` | P12 durable temporal job per indexed source (every medium) |
+| `PD_TEMPORAL_JOBS_ENABLED` | `True` | durable temporal job per indexed source (every medium) |
 | `PD_TEMPORAL_LLM_ENABLED` | `True` | `False`: rules-only temporal extraction, no Module 07 calls |
 | `PD_TEMPORAL_LLM_CONCURRENCY` | `1` | concurrent Module 07 calls for temporal extraction |
 | `PD_TEMPORAL_JOB_WORKERS` | `2` | temporal jobs run side by side; their model calls still take turns |
 | `PD_TEMPORAL_LLM_TIMEOUT` / `PD_TEMPORAL_LLM_RETRIES` | `180` / `3` | per call; retried on connection errors, 502/503/504 and unreadable JSON |
 | `PD_TEMPORAL_SEGMENT_MAX_ATTEMPTS` | `3` | job runs after which a failing segment stays failed |
+| `PD_TKG_CANDIDATE_BUDGET` | `2000` | most facts one read of a v2 TKG request takes; past it the page is `complete: false` with a `cursor` that continues the read |
 | `PD_GRAPH_EXTRACTION_MAX_CONCURRENCY` | `1` | max videos extracting concurrently — runs as background tasks so a burst of uploads can't flood the LLM endpoint |
 
 Deps (`requirements.txt`): fastapi, uvicorn[standard], httpx, pydantic(-settings), sentence-transformers, aiokafka, redis.
@@ -460,7 +471,7 @@ Swagger `GET /docs` · health `GET /health`.
 
 ---
 
-## 9. Tests (PA-10)
+## 9. Tests
 
 `pytest.ini`: `asyncio_mode=auto`, `testpaths=tests`. Integration tests hit a **real ArcadeDB** and self-skip if it's unreachable:
 
@@ -477,14 +488,14 @@ Fixtures (`conftest.py`): `fake_vector` (deterministic pseudo-embedding), `make_
 | `test_search.py` | vector / bm25 / hybrid (ordering + timing); type filter |
 | `test_graph.py` | traversal returns entities + edges + paths over a `knows` chain |
 | `test_graph_search.py` | read-only SQL guard (allow SELECT, reject DML/chaining); dedup/edges/paths; depth clamp; TKG filters + ordering (pure unit, `FakeClient`) |
-| `test_tkg_allen_match.py` (unit + integration) | P07 match modes, certainty, strict after, one-sided windows, legacy rows; the intersection prefilter checked exhaustively never to drop an accepted fact |
+| `test_tkg_allen_match.py` (unit + integration) | match modes, certainty, strict after, one-sided windows, legacy rows; the intersection prefilter checked exhaustively never to drop an accepted fact |
 | `test_isolation.py` | branch A indexes; A sees 1, B sees 0 |
 | `test_kafka.py` | consumer indexes + dedupes; auto-creates DB for a new user; routes entities to the graph indexer |
 | `test_embedder.py` | real BGE-M3: 1024-dim normalized vectors; relevant-first ranking |
 
 ---
 
-## 10. Module 24 — ArcadeDB server (PA-1)
+## 10. Module 24 — ArcadeDB server
 
 The infrastructure ticket underneath the Personal DB Service: ArcadeDB deployed as its own Docker Compose stack (`deployment/modules/24-arcadedb-server/`) so Module 25 can create and access one database per user. ArcadeDB is a multi-model engine (graph + vector + BM25 in one process), which is what lets a single per-user database replace the 0.3 Qdrant + OpenSearch + Neo4j trio.
 

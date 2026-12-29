@@ -4,9 +4,9 @@
 #   docker compose up -d --build
 
 services:
-  raptor-demo-v1:
+  raptor-demo:
     build: .
-    container_name: raptor-demo-frontend-v1
+    container_name: raptor-demo-frontend
     ports:
       - "${DEMO_PORT:-3000}:80"
     env_file:

@@ -1,0 +1,32 @@
+# Grafana Tempo - trace storage for modules that set TRACING_ENABLED=true (OTLP/HTTP on 4318)
+server:
+  http_listen_port: 3200
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+
+ingester:
+  max_block_duration: 5m
+
+compactor:
+  compaction:
+    block_retention: ${TEMPO_RETENTION:-720h}
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+overrides:
+  defaults:
+    global:
+      # A long video's trace (one ASR chunk = several Kafka spans) passes the 5 MB default.
+      max_bytes_per_trace: 20000000

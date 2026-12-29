@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 from fastapi import WebSocket
 from fastapi.responses import JSONResponse
+from raptor_tracing import new_trace
 from starlette.websockets import WebSocketState
 
 from app.audio import DecodeError, make_decoder
@@ -727,6 +728,10 @@ class Connection:
         """Write the final (partial) session state; the Redis record lives on until its TTL."""
         if self.state.state in TERMINAL:
             return
+        with new_trace("voice session end", {"raptor.session_id": self.session_id, "raptor.end_reason": reason}):
+            await self._write_final(reason, final_state)
+
+    async def _write_final(self, reason: str, final_state: str) -> None:
         if self.recorder is not None:
             try:
                 await asyncio.shield(self.recorder.finish(reason))
@@ -824,7 +829,11 @@ class Connection:
 
     async def _turn(self, utt: Utterance, transcript: Transcript) -> None:
         """One final transcript: screened (RTA-X6), indexed (Module 25), then answered (RA-5) -- or,
-        with an external brain, left to the client (RTA-X9)."""
+        with an external brain, left to the client (RTA-X9).  One trace per turn, not per connection."""
+        with new_trace("voice turn", {"raptor.session_id": self.session_id, "raptor.utterance": utt.index}):
+            await self._answer(utt, transcript)
+
+    async def _answer(self, utt: Utterance, transcript: Transcript) -> None:
         request_id = uuid.uuid4().hex
         text, warned = transcript.text, False
         guard = self._guard("input")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
@@ -45,6 +46,9 @@ class QueryPlanResponse(BaseModel):
     temporal_reason: str | None = None     # UNRESOLVED: "parse_failure", or Module 25's reason
     temporal_constraint_applied: bool = False
     answer: str | None = None
+    # TMP-10 (P09, §5.9): the question's TKG request in contract v2 -- the shape Module 25, the gateway and
+    # MCP take -- for Module 21's TKG agent to send as is. None when the time condition is UNRESOLVED.
+    tkg: dict[str, Any] | None = None
     confidence: float
     routing_strategy: str = "rule_based"   # "rule_based" | "llm"
     matched_rules: list[str] = []         # 匹配的規則 ID 列表
@@ -81,6 +85,24 @@ def _temporal(query: str, signals) -> dict:
             "reference": parsed.get("reference"), "reference_relations": parsed.get("reference_relations")}
 
 
+def tkg_request(temporal: dict, tz: str) -> dict[str, Any] | None:
+    """The plan's TKG condition as a contract-v2 request (§5.9). Only the fields the question set are
+    present; Module 21 adds the query, its limits and the source scope."""
+    if temporal["temporal_status"] == "UNRESOLVED":
+        return None
+    req: dict[str, Any] = {"version": 2, "timezone": tz}
+    if temporal["time_from"] or temporal["time_to"]:
+        req["window"] = {"start": temporal["time_from"], "end": temporal["time_to"]}
+    if temporal["match"]:
+        req["match"] = temporal["match"]
+    if temporal["keywords"]:
+        req["keywords"] = list(temporal["keywords"])
+    if temporal["reference"] and temporal["reference_relations"]:       # Module 25 needs both (P16)
+        req["reference"] = {"text": temporal["reference"]}
+        req["reference_relations"] = list(temporal["reference_relations"] or [])
+    return req
+
+
 @router.post("/classify", response_model=QueryPlanResponse)
 def classify_endpoint(body: ClassifyRequest, request: Request):
     classifier: IntentClassifierService = request.app.state.intent_classifier
@@ -109,6 +131,7 @@ def classify_endpoint(body: ClassifyRequest, request: Request):
         group_by_doc=signals.group_by_doc,
         top_k_override=signals.top_k_override,
         **temporal,
+        tkg=tkg_request(temporal, get_settings().timezone),
         people_intent=people_intent,
         rel_position=signals.rel_position,
         tail_seconds=signals.tail_seconds,

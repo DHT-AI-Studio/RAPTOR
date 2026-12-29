@@ -14,7 +14,7 @@
     <img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License">
   </a>
   <a href="https://github.com/DHT-AI-Studio/RAPTOR/releases">
-    <img src="https://img.shields.io/badge/version-Aigle%200.5%20(Community%20Beta)-orange.svg" alt="Version">
+    <img src="https://img.shields.io/badge/version-Aigle%200.5.1%20(Community%20Beta)-orange.svg" alt="Version">
   </a>
   <img src="https://img.shields.io/badge/status-Beta-yellow.svg" alt="Status">
   <img src="https://img.shields.io/badge/python-3.8%2B-blue.svg" alt="Python">
@@ -42,7 +42,9 @@
 
 ## 🚀 Current Release
 
-**Aigle 0.5** - Community Beta (November 2026)
+**Aigle 0.5.1** - Community Beta (December 2026)
+
+Aigle 0.5.1 is a maintenance release of Aigle 0.5, in the same `Aigle/0.5/` folder. It adds backup, restore and rollback tools, guardrail screening at all six registered entry points, faster speech recognition on both amd64 and ARM64, fixes for long videos in audio analysis, OpenTelemetry tracing, and the remaining gRPC RPCs (`GetAsset`, `Chat`). Read the upgrade notes in [`Aigle/0.5/docs/CHANGELOG.md`](Aigle/0.5/docs/CHANGELOG.md) before upgrading: several settings are now required and startup fails without them.
 
 This release continues the open-source RAPTOR framework, codenamed "Aigle". Release 0.5 grows the platform to **36 module IDs, 28 of them independently deployable** (three earlier modules — hybrid-search, graph-database, graph-service — stay retired and kept only for rollback; four more are empty placeholders reserved for future modules) driven by the same single build system (`Aigle/0.5/deployment/modules/build.py`), and delivers the v0.5 roadmap: a dedicated gRPC gateway, real-time audio chat, a cross-service GDPR/CCPA privacy-compliance service, and a split-out LLM inference service for text and voice.
 
@@ -56,7 +58,7 @@ This release continues the open-source RAPTOR framework, codenamed "Aigle". Rele
 - 💻 **ARM64/GB10 support** — every currently-deployable module except the training service now builds and runs on both amd64 and arm64, confirmed on real GB10/GX10 hardware
 - 🔌 **MCP Server, Memory Service, Personal DB, Guardrail, Benchmark** — carried over from Aigle 0.4 (see [Features](#-features) below)
 
-Known limitations for this release (incomplete guardrail coverage across entry points, a few permanently-unimplemented gRPC RPCs, the training service's amd64-only build, and others) are tracked in [`Aigle/0.5/docs/CHANGELOG.md`](Aigle/0.5/docs/CHANGELOG.md).
+Known limitations for this release (the training service's amd64-only build, no consumer for the media-pipeline dead-letter queues, the fixed account used by MCP over stdio, and others) are tracked in [`Aigle/0.5/docs/CHANGELOG.md`](Aigle/0.5/docs/CHANGELOG.md).
 
 See [`Aigle/0.5/README.md`](Aigle/0.5/README.md) for the module reference, [`Aigle/0.5/docs/BUILD.md`](Aigle/0.5/docs/BUILD.md) for the build guide, [`Aigle/0.5/docs/API_REFERENCE.md`](Aigle/0.5/docs/API_REFERENCE.md) for the API reference, and [`Aigle/0.5/docs/MCP_REFERENCE.md`](Aigle/0.5/docs/MCP_REFERENCE.md) for the MCP reference.
 
@@ -112,6 +114,15 @@ For detailed API documentation, usage examples, and access instructions, see [`A
 6. **Open + Enterprise Model**: Open-source core with premium enterprise features; Docker Compose today, with a Kubernetes-native production path planned for v1.0
 
 ## ✨ Features
+
+### Version Aigle 0.5.1
+
+- **Backup, restore and rollback**: checksummed backups, a backup → restore → verify drill that reports RPO and RTO, and tools to move data from 0.4 to 0.5 and back
+- **Guardrail coverage**: all six registered entry points are screened, and strict mode fails closed when screening is unavailable
+- **Media pipeline**: faster speech recognition on amd64 and ARM64, long videos no longer fail in audio analysis, single-pass keyframe extraction
+- **Observability**: OpenTelemetry traces in Tempo across chat, A2A, MCP and media processing; a richer gateway access log; `/health` reports the build
+- **gRPC Gateway**: `GetAsset` and `Chat` are implemented; `GetJobStatus` and `StreamVideo` are removed in favor of `GetJob`/`WatchJob` and `StreamVideoSegment`
+- **Security**: no default secrets in code, a CI scan for weak defaults, OpenSearch certificate checks on by default
 
 ### Version Aigle 0.5
 
@@ -670,9 +681,10 @@ Implement **Model Context Protocol (MCP)** interfaces for core services:
 | **v0.3**   | June 2026 ✅ | AI enhancement & retrieval  | Advanced video, Graph DB & GraphRAG, Agents/JSON-RPC, temporal KG, BM25, contextual embeddings — **Delivered** |
 | **v0.4**   | Aug 2026 ✅ | LLM interoperability & memory | MCP integration across core services, persistent session-based multimodal memory, per-user isolated multi-model databases with hybrid/graph/temporal search, Guardrail content moderation, Benchmark scoring service — **Delivered** |
 | **v0.5**   | Nov 2026 ✅ | Interfaces, media & compliance | gRPC gateway, real-time audio processing, GDPR/CCPA privacy compliance, split-out LLM inference service, ARM64/GB10 support — **Delivered** |
+| **v0.5.1** | Dec 2026 ✅ | Maintenance release        | Backup/restore/rollback tools, guardrail at all six entry points, faster speech recognition, tracing — **Delivered** |
 | **v1.0**   | Q4 2026   | Production ready            | Kubernetes, ELK Stack, 99.9% SLA                                                       |
 
-**Current Status**: Aigle 0.5 (Community Beta) - November 2026 ✅  
+**Current Status**: Aigle 0.5.1 (Community Beta) - December 2026 ✅  
 **Next Milestone**: v1.0 (Q4 2026)  
 **Production Target**: v1.0 in Q4 2026
 

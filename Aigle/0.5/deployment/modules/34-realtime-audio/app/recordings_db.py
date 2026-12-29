@@ -4,6 +4,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rt_audio_recordings (
@@ -43,6 +44,26 @@ def _recording(r) -> Recording:
                      r["created_at"], r["expires_at"])
 
 
+async def _create_database(dsn: str) -> bool:
+    """Create the DSN's database (module 03 only creates it on a fresh volume or a redeploy). False if we can't."""
+    import asyncpg
+
+    database = urlparse(dsn).path.lstrip("/")
+    try:
+        admin = await asyncpg.connect(dsn, database="postgres")
+    except (OSError, asyncpg.PostgresError):
+        return False
+    try:
+        await admin.execute(f'CREATE DATABASE "{database}"')
+    except asyncpg.DuplicateDatabaseError:
+        pass
+    except asyncpg.PostgresError:
+        return False
+    finally:
+        await admin.close()
+    return True
+
+
 class RecordingsDb:
     def __init__(self, dsn: str) -> None:
         self.dsn = dsn
@@ -55,7 +76,9 @@ class RecordingsDb:
             try:
                 self._pool = await asyncpg.create_pool(self.dsn, min_size=1, max_size=4, command_timeout=10)
             except asyncpg.InvalidCatalogNameError as exc:
-                raise NoDatabase(str(exc)) from exc
+                if not await _create_database(self.dsn):
+                    raise NoDatabase(str(exc)) from exc
+                self._pool = await asyncpg.create_pool(self.dsn, min_size=1, max_size=4, command_timeout=10)
             async with self._pool.acquire() as conn:
                 await conn.execute(SCHEMA)
         return self._pool

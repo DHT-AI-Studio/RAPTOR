@@ -99,6 +99,10 @@ class ConsentSource(str, Enum):
     # PRIV-X3 / VIE01-357: a GDPR Art. 21 objection -- a withdrawal that stops
     # future processing without GD-5's deletion cascade.
     OBJECTION = "objection"
+    # PRIV-X6: CCPA choices -- withdrawals made by a sensitive-data limit
+    # (§ 1798.121, no deletion cascade) and the opt-out of sale/sharing (§ 1798.120).
+    CCPA_SENSITIVE_LIMIT = "ccpa_sensitive_limit"
+    CCPA_OPT_OUT = "ccpa_opt_out_of_sale"
 
 
 class ConsentRecord(BaseModel):

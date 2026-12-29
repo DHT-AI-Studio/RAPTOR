@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 # Kafka 配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_TOPIC_DIARIZATION_REQUEST = "audio-diarization-requests"
 KAFKA_TOPIC_DIARIZATION_RESULT = "audio-diarization-results"
 KAFKA_TOPIC_DLQ = "audio-diarization-dlq"

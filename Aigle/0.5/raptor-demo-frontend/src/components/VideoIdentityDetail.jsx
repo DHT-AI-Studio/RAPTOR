@@ -172,15 +172,20 @@ export function IdentityGroupingPanel({ commit, onSeek }) {
   const boundCount = rows.filter(r => r.identity).length
   const allSelected = rows.length > 0 && selected.size === rows.length
 
+  // Fills whatever height the caller gives it (HistoryScreen sizes this to
+  // match the video player exactly, so the two sit in one row without a
+  // column-balance problem to solve) -- the grid area below is flex-1, not
+  // a fixed max-height, so it always uses exactly what's left over, not a
+  // number carried over from the caller.
   return (
-    <div className="card">
-      <div className="flex items-center justify-between gap-3 mb-3">
+    <div className="card h-full flex flex-col">
+      <div className="flex items-center justify-between gap-3 mb-3 flex-shrink-0">
         <div className="flex items-center gap-2">
           <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>Identity Grouping Results</h2>
           <span className="text-xs cursor-help" style={{ color: 'var(--text-muted)' }}
             title="Each group is a cluster of faces the pipeline believes is one person. Click a thumbnail to see every trace in the group.">ⓘ</span>
           {rows.length > 0 && (
-            <span className="text-[11px] px-2 py-0.5 rounded-full" style={{ background: 'var(--bg-raised)', color: 'var(--text-muted)' }}>
+            <span className="text-[12px] px-2 py-0.5 rounded-full" style={{ background: 'var(--bg-raised)', color: 'var(--text-muted)' }}>
               {boundCount}/{rows.length} bound
             </span>
           )}
@@ -188,48 +193,58 @@ export function IdentityGroupingPanel({ commit, onSeek }) {
         <RefreshButton onClick={refresh} loading={loading} />
       </div>
 
-      {error && <div className="error-box mb-3 text-[11px]">{error}</div>}
+      {error && <div className="error-box mb-3 text-[12px] flex-shrink-0">{error}</div>}
 
       {/* Batch Actions bar -- one Bind/Unbind pair for however many groups are checked,
           instead of a Bind+Unbind button pair repeated on every row. */}
       {rows.length > 0 && (
-        <div className="flex items-center gap-3 mb-3 px-3 py-2 rounded-xl"
+        <div className="flex items-center gap-3 mb-3 px-3 py-2 rounded-xl flex-shrink-0"
           style={{ background: 'var(--bg-overlay)', border: '1px solid var(--border)' }}>
           <label className="flex items-center gap-2 cursor-pointer flex-shrink-0">
             <input type="checkbox" checked={allSelected}
               onChange={() => setSelected(allSelected ? new Set() : new Set(rows.map(r => r.key)))} />
-            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            <span className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
               {selected.size > 0 ? `${selected.size} selected` : 'Select all'}
             </span>
           </label>
           <div className="flex-1" />
           <button onClick={() => setBindRows(selectedRows)} disabled={selected.size === 0 || batchBusy}
-            className="btn-primary text-[11px] px-3 py-1.5">Bind</button>
+            className="btn-primary text-[12px] px-3 py-1.5">Bind</button>
           <button onClick={handleBatchUnbind} disabled={!canUnbind || batchBusy}
-            className="btn-secondary text-[11px] px-3 py-1.5">
+            className="btn-secondary text-[12px] px-3 py-1.5">
             {batchBusy ? <Spinner className="h-3 w-3" /> : 'Unbind'}
           </button>
         </div>
       )}
 
       {loading && rows.length === 0 ? (
-        <div className="flex flex-col items-center py-10">
+        <div className="flex flex-col items-center justify-center py-10 flex-1">
           <Spinner className="h-6 w-6 mb-3" />
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Loading groups…</p>
         </div>
       ) : rows.length === 0 ? (
-        <p className="text-xs py-10 text-center" style={{ color: 'var(--text-muted)' }}>No faces detected in this video.</p>
+        <p className="text-xs py-10 text-center flex-1" style={{ color: 'var(--text-muted)' }}>No faces detected in this video.</p>
       ) : (
-        <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(116px, 140px))' }}>
-          {rows.map((row, i) => (
-            <GroupTile key={row.key} index={i + 1} row={row}
-              checked={selected.has(row.key)}
-              onToggle={() => toggleSelected(row.key)}
-              onExpand={() => setTraceModal({
-                title: row.identity ? (row.identity.name || '(unnamed)') : `Group ${i + 1}`,
-                traces: row.traces,
-              })} />
-          ))}
+        // A video can cluster into 100+ groups -- left unbounded, the grid
+        // pushes the whole page into one long scroll instead of staying a
+        // panel on a page of other panels (confirmed live with a 105-group
+        // video). Scoped to its own scrollable area instead, same as any
+        // dense exploratory grid at this scale (full virtualization is for
+        // orders of magnitude more items than this ever has). flex-1, not a
+        // fixed max-height: fills exactly what's left in whatever height the
+        // caller gave the panel as a whole.
+        <div className="flex-1 min-h-0 overflow-y-auto pr-1 -mr-1">
+          <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(116px, 140px))' }}>
+            {rows.map((row, i) => (
+              <GroupTile key={row.key} index={i + 1} row={row}
+                checked={selected.has(row.key)}
+                onToggle={() => toggleSelected(row.key)}
+                onExpand={() => setTraceModal({
+                  title: row.identity ? (row.identity.name || '(unnamed)') : `Group ${i + 1}`,
+                  traces: row.traces,
+                })} />
+            ))}
+          </div>
         </div>
       )}
 
@@ -280,17 +295,17 @@ function GroupTile({ index, row, checked, onToggle, onExpand }) {
           {checked && <svg viewBox="0 0 12 12" fill="none" stroke="white" strokeWidth="2" className="w-3 h-3"><path strokeLinecap="round" strokeLinejoin="round" d="M2.5 6l2.5 2.5 4.5-5" /></svg>}
         </button>
 
-        <span className="absolute bottom-1.5 right-1.5 text-[10px] font-mono px-1 rounded pointer-events-none"
+        <span className="absolute bottom-1.5 right-1.5 text-[11px] font-mono px-1 rounded pointer-events-none"
           style={{ background: 'rgba(0,0,0,0.5)', color: 'white' }}>{traces.length}</span>
       </div>
 
       <div className="px-0.5">
-        <p className="text-[11px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+        <p className="text-[12px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
           {bound ? (identity.name || '(unnamed)') : `Group ${index}`}
         </p>
         {bound
-          ? <p className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>{merged ? `${groups.length} groups merged` : 'Bound'}</p>
-          : <span className="badge text-[9px] mt-0.5 inline-block">Unbound</span>}
+          ? <p className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>{merged ? `${groups.length} groups merged` : 'Bound'}</p>
+          : <span className="badge text-[10px] mt-0.5 inline-block">Unbound</span>}
       </div>
     </div>
   )
@@ -310,13 +325,13 @@ function TraceThumbsModal({ title, traces, onClose, onSeek }) {
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.55)' }}
       onClick={onClose}>
       <div className="card w-full max-w-2xl" role="dialog" aria-modal="true" aria-label={`${title} appearances`}
-        style={{ background: 'var(--bg-surface)' }} onClick={e => e.stopPropagation()}>
+        style={{ background: 'var(--bg-overlay)', boxShadow: '0 0 0 1.5px rgba(255,255,255,0.3), 0 25px 70px -10px rgba(0,0,0,0.8)' }} onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between mb-4">
           <p className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
             {title} · {traces.length} appearance{traces.length !== 1 ? 's' : ''}
           </p>
           <button onClick={onClose} aria-label="Close" autoFocus className="text-sm w-7 h-7 flex items-center justify-center rounded-lg transition-colors focus-visible:outline focus-visible:outline-2"
-            style={{ color: 'var(--text-muted)', outlineColor: 'var(--accent)' }}>✕</button>
+            style={{ color: 'var(--text-muted)', outlineColor: 'var(--accent)' }}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" className="w-4 h-4"><path strokeLinecap="round" d="M4 4l8 8M12 4l-8 8"/></svg></button>
         </div>
 
         {/* Horizontal, wrapping grid -- never a vertical list, so many traces stay compact */}
@@ -334,7 +349,7 @@ function TraceThumbsModal({ title, traces, onClose, onSeek }) {
                   <FaceThumb url={t.representative?.image_url} />
                 </div>
               </div>
-              <span className="text-[11px] font-mono" style={{ color: 'var(--text-secondary)' }}>
+              <span className="text-[12px] font-mono" style={{ color: 'var(--text-secondary)' }}>
                 {timeStr(t.start_sec)} → {timeStr(t.end_sec)}
               </span>
             </button>
@@ -414,11 +429,11 @@ function BindModal({ rows, versionId, token, onClose, onBound }) {
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.55)' }}
       onClick={onClose}>
       <div className="card w-full max-w-md" role="dialog" aria-modal="true" aria-label="Bind identity"
-        style={{ background: 'var(--bg-surface)' }} onClick={e => e.stopPropagation()}>
+        style={{ background: 'var(--bg-overlay)', boxShadow: '0 0 0 1.5px rgba(255,255,255,0.3), 0 25px 70px -10px rgba(0,0,0,0.8)' }} onClick={e => e.stopPropagation()}>
         <div className="flex items-start justify-between mb-4">
           <p className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>Bind Identity</p>
           <button onClick={onClose} aria-label="Close" autoFocus className="text-sm w-7 h-7 flex items-center justify-center rounded-lg transition-colors focus-visible:outline focus-visible:outline-2"
-            style={{ color: 'var(--text-muted)', outlineColor: 'var(--accent)' }}>✕</button>
+            style={{ color: 'var(--text-muted)', outlineColor: 'var(--accent)' }}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" className="w-4 h-4"><path strokeLinecap="round" d="M4 4l8 8M12 4l-8 8"/></svg></button>
         </div>
 
         <div className="flex flex-wrap gap-2 mb-2">
@@ -432,9 +447,9 @@ function BindModal({ rows, versionId, token, onClose, onBound }) {
             </div>
           ))}
         </div>
-        <p className="text-[11px] mb-4" style={{ color: 'var(--text-muted)' }}>Selected Groups ({allGroups.length})</p>
+        <p className="text-[12px] mb-4" style={{ color: 'var(--text-muted)' }}>Selected Groups ({allGroups.length})</p>
 
-        {error && <div className="error-box mb-3 text-[11px]">{error}</div>}
+        {error && <div className="error-box mb-3 text-[12px]">{error}</div>}
 
         <label className="flex items-center gap-2 mb-2 cursor-pointer">
           <input type="radio" checked={mode === 'existing'} onChange={() => setMode('existing')} disabled={identities.length === 0} />

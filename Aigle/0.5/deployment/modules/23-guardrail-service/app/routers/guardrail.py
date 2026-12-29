@@ -27,6 +27,7 @@ from typing import Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query
+from opentelemetry import trace
 
 from app.core.config import get_settings
 from app.models.check import CheckRequest, CheckResult
@@ -162,6 +163,11 @@ async def policy_decide(body: DecideRequest) -> DecideResponse:
             user_id=body.user_id, session_id=body.session_id,
         )
     codes = list(outcome.combined.categories) if outcome.combined and not outcome.combined.safe else []
+    span = trace.get_current_span()
+    span.set_attribute("guardrail.decision", decision)
+    span.set_attribute("guardrail.direction", body.direction)
+    if codes:
+        span.set_attribute("guardrail.categories", codes)
     extra: dict = {}
     if body.modality is not None:
         # CM-1: the same S-codes, read through the moderation taxonomy of the

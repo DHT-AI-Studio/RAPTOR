@@ -12,8 +12,6 @@ export default defineConfig(({ mode }) => {
           target: env.VITE_API_TARGET || 'http://localhost:8012',
           changeOrigin: true,
         },
-        // Used by the frontend to detect the gateway's actual API version
-        // (see resolveApiVersion() in src/api/client.js) instead of hardcoding it.
         '/health': {
           target: env.VITE_API_TARGET || 'http://localhost:8012',
           changeOrigin: true,

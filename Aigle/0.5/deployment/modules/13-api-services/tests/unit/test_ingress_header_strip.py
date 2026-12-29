@@ -135,7 +135,7 @@ def upstream(monkeypatch):
         gateway.dependency_overrides[get_current_user] = previous
 
 
-@pytest.mark.parametrize("prefix", [f"/api/{_V}", "/api/0.3"])
+@pytest.mark.parametrize("prefix", [f"/api/{_V}", "/api/0.3", "/api/0.4"])
 def test_a2a_proxy_never_forwards_spoofed_headers(upstream, prefix):
     response = TestClient(gateway).get(f"{prefix}/a2a/agents", headers={"Authorization": "Bearer t", **SPOOFED})
     assert response.status_code == 200

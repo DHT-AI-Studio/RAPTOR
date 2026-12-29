@@ -4,6 +4,7 @@ import logging
 import torch
 from app.core.config import settings
 from app.core.exceptions import EmbeddingError
+from app.core.hf_models import load_cached_first
 from fastapi import HTTPException, status
 from sentence_transformers import SentenceTransformer
 
@@ -21,7 +22,7 @@ class EmbeddingManager:
             logger.info(f"Loading Embedding Model: {settings.EMBEDDING_MODEL}")
             if torch.cuda.is_available():
                 logger.info(f"GPU memory before loading: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
-            self.model = SentenceTransformer(settings.EMBEDDING_MODEL)
+            self.model = load_cached_first(SentenceTransformer, settings.EMBEDDING_MODEL)
             self.is_ready = True
             if torch.cuda.is_available():
                 logger.info(f"GPU memory after loading: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")

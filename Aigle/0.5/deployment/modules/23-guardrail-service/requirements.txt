@@ -22,3 +22,14 @@ pillow==13.0.0; python_version >= "3.11"
 pillow==12.3.0; python_version < "3.11"
 sentencepiece==0.2.1
 bitsandbytes==0.50.2
+
+# Tracing (TRACING_ENABLED); same versions as module 13
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-aiokafka==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1
+
+# CF-3 / GRD-X2: read (never trust) token claims for service-auth DEBUG logs
+PyJWT==2.15.1

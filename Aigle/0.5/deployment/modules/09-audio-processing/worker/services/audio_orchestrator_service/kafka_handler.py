@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import aiohttp
 import opencc
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import KafkaError
@@ -36,6 +37,8 @@ from config import (
 )
 from dotenv import load_dotenv
 from message_utils import MessageBuilder, create_final_result_message
+from moderation_flag_reporter import report_moderation_flags
+from raptor_tracing import consume
 from redis_manager import RedisStateManager
 
 # 計算上層資料夾的路徑
@@ -49,6 +52,40 @@ load_dotenv(dotenv_path)
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
 
 logger = logging.getLogger(__name__)
+
+
+async def _report_flagged_chunks(flagged_chunks: list[dict[str, Any]]) -> None:
+    """GB-6: report chunks moderation_scan.py flagged, now that indexing is confirmed done."""
+    if not flagged_chunks:
+        return
+    url = os.environ.get("GUARDRAIL_URL", "http://raptor-guardrail-service:8026")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        for chunk in flagged_chunks:
+            try:
+                await report_moderation_flags(
+                    session, url, branch_id=chunk["branch_id"], version_id=chunk["version_id"],
+                    asset_path=chunk["asset_path"], categories=chunk["categories"],
+                    model="llama-guard-3", chunk_id=chunk["chunk_id"],
+                )
+            except Exception as exc:  # noqa: BLE001 -- fire-and-forget, must never affect the job's own completion
+                logger.warning(f"[moderation-flag] report failed for {chunk.get('chunk_id')}: {exc}")
+
+
+async def _report_summary_flag(branch_id: str, version_id: str, asset_path: str, moderation_flag: dict[str, Any]) -> None:
+    """GB-6: whole-asset flag (moment_id/chunk_id both None) for a summary kept despite a guardrail block."""
+    categories = [c for c in (moderation_flag.get("category") or "").split(",") if c]
+    if not categories:
+        return
+    url = os.environ.get("GUARDRAIL_URL", "http://raptor-guardrail-service:8026")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        try:
+            await report_moderation_flags(
+                session, url, branch_id=branch_id, version_id=version_id, asset_path=asset_path,
+                categories=categories, model="guardrail-policy-decide",
+            )
+        except Exception as exc:  # noqa: BLE001 -- fire-and-forget
+            logger.warning(f"[moderation-flag] whole-asset report failed for {asset_path}: {exc}")
+
 
 class AudioOrchestratorKafkaHandler:
     def __init__(self):
@@ -252,7 +289,7 @@ class AudioOrchestratorKafkaHandler:
             if ids is None:
                 # Malformed message -- nothing to claim; let the existing
                 # validate_message()-driven error path in handle_audio_request run.
-                await self.handle_audio_request(message.value, producer)
+                await consume(message, self.handle_audio_request(message.value, producer))
                 await consumer.commit()
                 continue
 
@@ -268,13 +305,13 @@ class AudioOrchestratorKafkaHandler:
                 logger.warning(f"Claim failed (transient) for {correlation_id}: leaving uncommitted for redelivery")
                 continue  # do NOT commit -- next poll/rebalance redelivers this message
 
-            await self.handle_audio_request(message.value, producer)
+            await consume(message, self.handle_audio_request(message.value, producer))
             await consumer.commit()
     
     async def process_results(self, consumer: AIOKafkaConsumer, producer: AIOKafkaProducer):
         """處理各服務的結果"""
         async for message in consumer:
-            await self.handle_service_result(message.value, producer, message.topic)
+            await consume(message, self.handle_service_result(message.value, producer, message.topic))
     
     async def handle_audio_request(self, message: dict[str, Any], producer: AIOKafkaProducer):
         """處理音頻處理請求"""
@@ -686,6 +723,11 @@ class AudioOrchestratorKafkaHandler:
         
         logger.info(f"Summary result path extracted: {summary_result_path}")
 
+        # GB-6: carried through for handle_index_completed() to report
+        moderation_flag = parameters.get("moderation_flag")
+        if moderation_flag:
+            self.redis_manager.update_state(correlation_id, {"moderation_flag": moderation_flag})
+
         # Pre-read summary file while it still exists (indexer deletes it after indexing)
         _summary_pre = None
         _text_parts_pre = []
@@ -764,6 +806,9 @@ class AudioOrchestratorKafkaHandler:
                 "summary": summary,
                 "text": combined_text,
                 "branch_id": latest_state.get("branch_id", ""),
+                # GB-6: carried through for handle_index_completed() to report
+                "moderation_flagged_chunks": message["payload"].get("results", {}).get("moderation_flagged_chunks", []),
+                "moderation_flag": latest_state.get("moderation_flag"),
                 # set_state() below replaces the whole stored value -- original_message
                 # must survive the trim: handle_index_completed() needs it to flip
                 # status later, and handle_processing_error() needs it on any
@@ -813,6 +858,10 @@ class AudioOrchestratorKafkaHandler:
             if ids:
                 asset_path, version_id, _cid, user_id, branch_id = ids
                 await self.seaweedfs_client.update_asset_status(user_id, branch_id, asset_path, version_id, "active")
+                await _report_flagged_chunks(state.get("moderation_flagged_chunks") or [])
+                moderation_flag = state.get("moderation_flag")
+                if moderation_flag:
+                    await _report_summary_flag(branch_id, version_id, asset_path, moderation_flag)
 
             logger.info(f"Audio processing completed for: {correlation_id}")
 

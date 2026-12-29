@@ -2,232 +2,174 @@
 @tailwind components;
 @tailwind utilities;
 
-/* ── Default vars (midnight) applied by ThemeContext on mount ── */
 :root {
-  --bg-base:       #0d192e;
-  --bg-surface:    #122038;
-  --bg-raised:     #182948;
-  --bg-overlay:    #1f3358;
-  --border:        rgba(255,255,255,0.07);
-  --border-md:     rgba(255,255,255,0.12);
-  --border-lg:     rgba(255,255,255,0.18);
-  --accent:        #3b82f6;
-  --accent-2:      #2563eb;
-  --accent-dim:    rgba(59,130,246,0.15);
-  --accent-glow:   rgba(59,130,246,0.28);
-  --accent-text:   #60a5fa;
-  --text-primary:  #f0f4f8;
-  --text-secondary:#a8b8cc;
-  --text-muted:    #94a3b8;
-  --glass-bg:      rgba(30,47,74,0.75);
-  --glass-border:  rgba(255,255,255,0.07);
-  --shadow-card:   0 4px 24px rgba(0,0,0,0.45);
-  --orb1:          rgba(59,130,246,0.07);
-  --orb2:          rgba(99,102,241,0.05);
+  /* Pre-hydration fallback only -- ThemeContext.jsx applies the real,
+     switchable theme (light/dark) as inline styles on this element right
+     after mount, which wins over this stylesheet rule at equal specificity.
+     Keep this block byte-identical to THEMES.light.vars; it is not a second
+     place to edit colors. */
+  --bg-canvas:        #ffffff;
+  --bg-sidebar:        #f0f1f4;
+  --bg-sidebar-hover:  #e2e4e9;
+  --bg-sidebar-active: #dbe6fd;
+  --bg-raised:         #eceef2;
+  --bg-overlay:        #e0e2e8;
+
+  --border:            rgba(0,0,0,0.13);
+  --border-md:         rgba(0,0,0,0.22);
+
+  --text-primary:      #0d0d0f;
+  --text-secondary:    #595a63;
+  --text-muted:        #5f6470;
+  --text-on-accent:    #ffffff;
+
+  --accent:            #2563eb;
+  --accent-hover:       #1d4ed8;
+  --accent-dim:         rgba(37,99,235,0.08);
+  --accent-text:        #2563eb;
+
+  --danger:            #dc2626;
+  --danger-dim:         rgba(220,38,38,0.08);
+  --warning-text:       #92400e;
+  --warning-dim:        rgba(217,119,6,0.08);
+  --warning-border:    rgba(217,119,6,0.25);
+  --success-text:       #15803d;
+
+  /* Aliases so screens ported from the sibling (dark-glassmorphism) project
+     keep working unmodified: no actual glass/glow effect here, these just
+     point at this theme's flat equivalents. */
+  --bg-surface:         var(--bg-canvas);
+  --glass-bg:           var(--bg-canvas);
+  --glass-border:       var(--border);
+  --accent-2:           var(--accent-hover);
+  --accent-glow:        var(--accent-dim);
+  --border-lg:          rgba(0,0,0,0.3);
+  --shadow-card:        0 2px 6px rgba(0,0,0,0.1), 0 1px 2px rgba(0,0,0,0.08);
+
+  color-scheme: light;
 }
 
-@layer base {
-  html { font-size: 15px; }
-  body {
-    @apply antialiased;
-    background-color: var(--bg-base);
-    color: var(--text-primary);
-    font-family: 'Inter', system-ui, sans-serif;
-    font-weight: 450;
-    transition: background-color 0.3s ease, color 0.3s ease;
-  }
-  ::-webkit-scrollbar { width: 4px; height: 4px; }
-  ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb {
-    background: var(--border-md);
-    border-radius: 99px;
-  }
-  ::-webkit-scrollbar-thumb:hover { background: var(--border-lg); }
-  * { scrollbar-width: thin; scrollbar-color: var(--border-md) transparent; }
+* { box-sizing: border-box; }
+
+html { font-size: 16px; }
+
+body {
+  margin: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
 }
+
+/* Browser surfaces -- themed rather than left as unstyled defaults */
+::selection { background: var(--accent); color: var(--text-on-accent); }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(0,0,0,0.14); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background: rgba(0,0,0,0.22); background-clip: content-box; }
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button { font-family: inherit; }
 
 @layer components {
-
-  /* ── Glass card — the main "premium" element ── */
-  .card {
-    @apply rounded-2xl p-4;
-    background: var(--glass-bg);
-    border: 1px solid var(--glass-border);
-    box-shadow: var(--shadow-card), inset 0 1px 0 rgba(255,255,255,0.06);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  .sidebar-item {
+    @apply flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors cursor-pointer;
+    color: var(--text-secondary);
   }
-  .card:hover {
-    border-color: var(--border-md);
-    box-shadow: var(--shadow-card), inset 0 1px 0 rgba(255,255,255,0.08), 0 0 0 1px var(--border-md);
-  }
+  .sidebar-item:hover { background: var(--bg-sidebar-hover); color: var(--text-primary); }
+  .sidebar-item.active { background: var(--bg-sidebar-active); color: var(--accent-text); font-weight: 500; }
 
-  /* Card with accent top line */
-  .card-accent {
-    @apply card;
-    border-top-color: var(--accent);
-    border-top-width: 1.5px;
-  }
-
-  /* ── Buttons ── */
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-1.5 px-4 py-2
-           rounded-xl text-sm font-medium text-white
-           transition-all duration-150
-           disabled:opacity-40 disabled:cursor-not-allowed;
-    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
-    box-shadow: 0 1px 3px rgba(0,0,0,0.3), 0 0 0 1px rgba(255,255,255,0.08) inset;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed;
+    background: var(--accent);
+    color: var(--text-on-accent);
   }
-  .btn-primary:not(:disabled):hover {
-    filter: brightness(1.1);
-    box-shadow: 0 4px 16px var(--accent-glow), 0 0 0 1px rgba(255,255,255,0.1) inset;
-    transform: translateY(-1px);
-  }
-  .btn-primary:not(:disabled):active { transform: translateY(0); filter: brightness(0.97); }
-  .btn-primary:focus-visible, .btn-secondary:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-1.5 px-4 py-2
-           rounded-xl text-sm font-semibold
-           transition-all duration-150
-           disabled:opacity-40 disabled:cursor-not-allowed;
-    color: var(--text-secondary);
-    background: var(--bg-raised);
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
     border: 1px solid var(--border-md);
   }
-  .btn-secondary:not(:disabled):hover {
-    color: var(--text-primary);
-    background: var(--bg-overlay);
-    border-color: var(--border-lg);
-  }
+  .btn-secondary:hover:not(:disabled) { background: var(--bg-sidebar-hover); }
 
-  /* ── Inputs ── */
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm transition-colors disabled:opacity-50;
+    color: var(--text-secondary);
+  }
+  .btn-ghost:hover:not(:disabled) { background: var(--bg-sidebar-hover); color: var(--text-primary); }
+
   .input-field {
-    @apply w-full px-3 py-2 rounded-xl text-sm
-           focus:outline-none transition-all duration-150;
+    @apply w-full rounded-lg px-3 py-2 text-sm transition-colors;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-md);
     color: var(--text-primary);
-    background: var(--bg-raised);
-    border: 1px solid var(--border-md);
   }
+  .input-field:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
   .input-field::placeholder { color: var(--text-muted); }
-  .input-field:focus {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-dim);
-  }
-  .input-field:hover:not(:focus) { border-color: var(--border-lg); }
 
-  /* ── Badges ── */
+  .card {
+    @apply rounded-xl p-4;
+    /* --bg-raised, not --bg-canvas -- a card the same color as the page it
+       sits on only separates via its 1px hairline border, which reads as
+       barely-there. A visibly different fill is what actually makes it
+       look like a distinct surface. */
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
+  }
+
+  .popover {
+    @apply rounded-xl shadow-popover;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+  }
+
   .badge {
-    @apply inline-flex items-center px-2 py-0.5 rounded-lg text-xs font-semibold;
+    @apply inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium;
     background: var(--bg-overlay);
-    border: 1px solid var(--border-md);
     color: var(--text-secondary);
   }
-  .badge-accent {
-    background: var(--accent-dim);
-    border-color: var(--accent-glow);
-    color: var(--accent-text);
-  }
-  .badge-green  { background:rgba(16,185,129,0.1); border-color:rgba(16,185,129,0.25); color:#6ee7b7; }
-  .badge-yellow { background:rgba(234,179,8,0.1);  border-color:rgba(234,179,8,0.25);  color:#fde047; }
-  .badge-red    { background:rgba(239,68,68,0.1);  border-color:rgba(239,68,68,0.25);  color:#fca5a5; }
-  .badge-purple { background:rgba(168,85,247,0.1); border-color:rgba(168,85,247,0.25); color:#d8b4fe; }
-  .badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .badge-accent { background: var(--accent-dim); color: var(--accent-text); }
+  .badge-green  { background: rgba(22,163,74,0.08); color: #15803d; }
+  .badge-yellow { background: rgba(217,119,6,0.08); color: #b45309; }
+  .badge-purple { background: rgba(147,51,234,0.08); color: #7e22ce; }
 
-  /* ── Light theme badge overrides (dark-mode colors are too pale on white) ── */
-  [data-theme="light"] .badge-green  { background:rgba(5,150,105,0.10);  border-color:rgba(5,150,105,0.25);  color:#065f46; }
-  [data-theme="light"] .badge-yellow { background:rgba(180,83,9,0.08);   border-color:rgba(180,83,9,0.22);   color:#92400e; }
-  [data-theme="light"] .badge-red    { background:rgba(220,38,38,0.08);  border-color:rgba(220,38,38,0.22);  color:#b91c1c; }
-  [data-theme="light"] .badge-purple { background:rgba(124,58,237,0.08); border-color:rgba(124,58,237,0.22); color:#6d28d9; }
-  [data-theme="light"] .badge-accent { color: #1d4ed8; }
-  [data-theme="light"] .error-box    { color: #b91c1c; }
-
-  /* ── Error box ── */
-  .error-box {
-    @apply rounded-xl px-4 py-3 text-sm;
-    background: rgba(239,68,68,0.08);
-    border: 1px solid rgba(239,68,68,0.2);
-    color: #fca5a5;
-  }
-
-  /* ── Page header ── */
   .page-header {
     @apply px-6 pt-6 pb-5 flex-shrink-0;
     border-bottom: 1px solid var(--border);
-    background: linear-gradient(to bottom, var(--accent-dim), transparent 100%);
   }
   .page-title {
-    @apply text-2xl font-bold tracking-tight;
+    @apply text-xl font-semibold tracking-tight;
     color: var(--text-primary);
   }
   .page-desc {
-    @apply text-sm font-medium mt-0.5;
+    @apply text-sm mt-0.5;
     color: var(--text-secondary);
   }
 
-  /* ── Range slider ── */
-  input[type="range"]::-webkit-slider-runnable-track {
-    height: 6px;
-    border-radius: 9999px;
-    background: var(--border-md);
-  }
-  input[type="range"]::-moz-range-track {
-    height: 6px;
-    border-radius: 9999px;
-    background: var(--border-md);
-  }
-  input[type="range"]::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: 16px;
-    height: 16px;
-    border-radius: 9999px;
-    background: var(--accent);
-    margin-top: -5px;
-    cursor: pointer;
-  }
-  input[type="range"]::-moz-range-thumb {
-    width: 16px;
-    height: 16px;
-    border-radius: 9999px;
-    background: var(--accent);
-    border: none;
-    cursor: pointer;
-  }
-
-  /* ── Divider ── */
-  .divider {
-    height: 1px;
-    background: var(--border);
-  }
-
-  /* ── Score bar ── */
-  .score-bar {
-    @apply flex items-center gap-2;
-  }
-
-  /* ── Loading dots ── */
-  @keyframes dotBlink {
-    0%, 80%, 100% { opacity: 0.2; transform: scale(0.8); }
-    40%           { opacity: 1;   transform: scale(1);   }
-  }
-  .dot-pulse span {
-    @apply inline-block w-1.5 h-1.5 rounded-full mx-0.5;
-    background: var(--accent-text);
-    animation: dotBlink 1.4s infinite both;
-  }
-  .dot-pulse span:nth-child(2) { animation-delay: 0.2s; }
-  .dot-pulse span:nth-child(3) { animation-delay: 0.4s; }
-
-  /* ── Background orbs ── */
-  .bg-orb {
-    position: fixed;
-    border-radius: 50%;
-    pointer-events: none;
-    z-index: 0;
-    filter: blur(80px);
+  .error-box {
+    @apply rounded-lg px-3 py-2 text-sm;
+    background: var(--danger-dim);
+    color: var(--danger);
+    border: 1px solid rgba(220,38,38,0.2);
   }
 }
+
+@keyframes dotBlink {
+  0%, 80%, 100% { opacity: 0.2; }
+  40% { opacity: 1; }
+}
+.dot-pulse span {
+  @apply inline-block w-1.5 h-1.5 rounded-full mx-0.5;
+  background: var(--text-muted);
+  animation: dotBlink 1.4s infinite both;
+}
+.dot-pulse span:nth-child(2) { animation-delay: 0.2s; }
+.dot-pulse span:nth-child(3) { animation-delay: 0.4s; }

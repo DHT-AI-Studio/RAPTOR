@@ -1,16 +1,19 @@
 """
 Proxy router for Model & Dataset APIs
-Forward requests to: http://192.168.157.167:8010
+Forward requests to: http://raptor-ai-lifecycle-api:8010 (settings.aiml_lifecycle_api_url)
 """
 
 from enum import Enum
+from typing import Any
 
 import httpx
-from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Body, Depends, Query, Request
 from pydantic import BaseModel, Field
 
+from app.api.dependencies import require_model_admin
 from app.core.config import get_settings
+from app.core.problem import proxy_json_response
+from app.core.rate_limiter import check_hourly_quota
 
 router = APIRouter(tags=["Model & Dataset Proxy"])
 
@@ -48,36 +51,38 @@ async def forward_request(request: Request, path: str):
     settings = get_settings()
     url = f"{settings.aiml_lifecycle_api_url}{path}"
 
-    try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            body = await request.body()
-            response = await client.request(
-                method=request.method,
-                url=url,
-                headers={
-                    k: v for k, v in request.headers.items()
-                    if k.lower() != "host"
-                },
-                params=request.query_params,
-                content=body
-            )
-
-        return JSONResponse(
-            status_code=response.status_code,
-            content=response.json() if response.content else None
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        body = await request.body()
+        response = await client.request(
+            method=request.method,
+            url=url,
+            headers={
+                k: v for k, v in request.headers.items()
+                if k.lower() != "host"
+            },
+            params=request.query_params,
+            content=body
         )
 
-    except httpx.RequestError as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Failed to connect to backend service: {e!s}"
-        )
+    # Failures: a service error becomes a problem document (body logged, not returned); an
+    # unreachable or timed-out service propagates to the gateway's 503/504 handler.
+    return proxy_json_response(request, response)
+
+
+async def download_guard(request: Request, current_user: dict[str, Any] = Depends(require_model_admin)) -> None:
+    """BF05-7 / VIE01-432: downloads pull models/datasets onto this server -- model-admin only,
+    plus an hourly per-user quota (models and datasets share one count)."""
+    redis = getattr(request.app.state, "redis_client", None)
+    if redis is not None:
+        await check_hourly_quota(redis, "aiml_download", current_user["sub"],
+                                 get_settings().aiml_downloads_per_user_per_hour)
 
 
 # --- Proxy Endpoints ---
 
 @router.post(
     "/models/download",
+    dependencies=[Depends(download_guard)],
     summary="從來源下載模型",
     description="""
 從指定的來源下載模型到本地暫存區
@@ -106,6 +111,7 @@ async def download_model_proxy(
 
 @router.post(
     "/datasets/download_from_network",
+    dependencies=[Depends(download_guard)],
     summary="從網路下載數據集",
     description="""
 從 HuggingFace Hub 等網路來源下載數據集到本地，支援多媒體數據集。

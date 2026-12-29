@@ -48,4 +48,4 @@ COPY config.yaml ./
 # --- 啟動命令 ---
 # CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "${PORT_FASTAPI}", "--reload"]
 
-CMD sh -c "uvicorn src.main:app --host 0.0.0.0 --port ${PORT_FASTAPI:-8009} --reload"
+CMD sh -c "uvicorn src.main:app --host 0.0.0.0 --port ${PORT_FASTAPI:-8009}"

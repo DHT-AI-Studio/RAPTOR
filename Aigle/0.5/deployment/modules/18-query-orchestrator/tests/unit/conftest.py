@@ -1,4 +1,9 @@
+import sys
+from pathlib import Path
+
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "common"))  # raptor_tracing, copied into the image
 from app.services.temporal_parse import parse_client
 
 

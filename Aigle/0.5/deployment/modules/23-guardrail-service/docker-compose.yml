@@ -27,10 +27,31 @@ services:
     hostname: raptor-guardrail-service
     environment:
       OLLAMA_URL:                  ${OLLAMA_HOST}
+      OLLAMA_KEEP_ALIVE:           ${OLLAMA_KEEP_ALIVE:-300}
+      GUARD_NUM_CTX:               ${GUARD_NUM_CTX:-32768}
       REQUEST_TIMEOUT:             ${GUARDRAIL_REQUEST_TIMEOUT:-120.0}
-      LOG_LEVEL:                   ${LOG_LEVEL:-INFO}
+      # GUARDRAIL_LOG_LEVEL (the 07<->23 debugging switch, also read by module 07's hook) wins
+      # when set; otherwise the platform-wide LOG_LEVEL, then INFO.
+      LOG_LEVEL:                   ${GUARDRAIL_LOG_LEVEL:-${LOG_LEVEL:-INFO}}
       TZ:                          ${TIMEZONE:-Asia/Taipei}
+      TRACING_ENABLED:             ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT:        ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
+      # CF-3 / GRD-X2: service-to-service auth (docs/_internal/security/workload-identity-design.md).
+      # Off unless SERVICE_AUTH_ENABLED=true; then every route except /health is checked by asking
+      # raptor-keycloak-api (GET .../admin/keycloak/client/authenticate) and the service refuses to
+      # start without SERVICE_AUTH_VERIFY_URL. No secret lives here. ALLOWED_CLIENTS is optional.
+      SERVICE_AUTH_ENABLED:          ${SERVICE_AUTH_ENABLED:-false}
+      SERVICE_AUTH_VERIFY_URL:       ${SERVICE_AUTH_VERIFY_URL:-http://raptor-keycloak-api:8800/admin/keycloak/client/authenticate}
+      SERVICE_AUTH_ALLOWED_CLIENTS:  ${SERVICE_AUTH_ALLOWED_CLIENTS:-}
+      SERVICE_AUTH_CACHE_SECONDS:    ${SERVICE_AUTH_CACHE_SECONDS:-30}
+      # Dual identity on admin routes (/guardrail/policies*, /guardrail/system/*), active whenever
+      # SERVICE_AUTH_ENABLED is: the caller's user token in X-User-Authorization must verify at
+      # USER_AUTH_VERIFY_URL and carry ADMIN_ROLE, and the service must be in ADMIN_ALLOWED_CLIENTS.
+      USER_AUTH_VERIFY_URL:          ${USER_AUTH_VERIFY_URL:-http://raptor-keycloak-api:8800/admin/keycloak/user/authenticate}
+      ADMIN_ROLE:                    ${GUARDRAIL_ADMIN_ROLE:-guardrail-admin}
+      ADMIN_ALLOWED_CLIENTS:         ${GUARDRAIL_ADMIN_ALLOWED_CLIENTS:-svc-13-api-gateway}
       PROXY_MODEL:                 ${PROXY_MODEL:-gemma4:12b}
+      PROXY_NUM_CTX:               ${PROXY_NUM_CTX:-262144}
       PROXY_MODE:                  ${PROXY_MODE:-monitor}
       PROXY_CONFIDENCE_THRESHOLD:  ${PROXY_CONFIDENCE_THRESHOLD:-0.7}
       DEFAULT_MODEL:               ${DEFAULT_MODEL:-gemma4:31b}

@@ -108,7 +108,7 @@ def _safe_calculate(expression: str):
 
 @tool
 def unified_search_tool(query: str) -> str:
-    """執行統一搜尋（跨多個集合）"""
+    """搜尋使用者上傳的影片、音訊、圖片與文件內容。問題涉及這些內容時使用；閒聊、常識或計算不需要。query 請給簡短關鍵字，例如「黃仁勳 聽證會」。"""
     return json.dumps({"status": "pending", "query": query}, ensure_ascii=False)
 
 
@@ -177,6 +177,7 @@ class UnifiedChatService:
         memory_client: MemoryClient | None = None,
         llm_fallback_base_url: str | None = None,
         guardrail_fallback: bool = True,
+        llm_auth: httpx.Auth | None = None,
     ):
         self.http_client = http_client
         self.redis_client = redis_client
@@ -221,6 +222,15 @@ class UnifiedChatService:
             primary_config["max_retries"] = 0
         if llm_base_url:
             primary_config["base_url"] = llm_base_url
+        if llm_auth is not None:
+            # Service-to-service auth toward module 23 (svc-15-chat, see service_identity.py): the auth
+            # swaps the placeholder api_key for a Keycloak service token on every request. Only the
+            # primary client carries it; the fallback talks to module 07, which needs no credentials.
+            # Same pool limits as the openai SDK's own default client; timeouts stay per-request.
+            primary_config["http_async_client"] = httpx.AsyncClient(
+                auth=llm_auth,
+                limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+            )
 
         self.tools = [unified_search_tool, calculate, get_current_time]
         self.llm = ChatOpenAI(**primary_config)
@@ -256,7 +266,7 @@ class UnifiedChatService:
     #     search_service: HybridSearchService,
     #     model_name: str = "Qwen3-14B-AWQ",
     #     temperature: float = 0.7,
-    #     llm_base_url: str = "http://192.168.157.135:11434/v1",
+    #     llm_base_url: str = "http://<ollama-host>:11434/v1",
     #     num_ctx: int = 32768,
     #     memory_context_window: int = 5,
     #     memory_ttl: int = 3600,
@@ -340,11 +350,11 @@ class UnifiedChatService:
         if hasattr(last_message, "tool_calls") and last_message.tool_calls:
             tool_calls_to_execute.extend(last_message.tool_calls)
         if not tool_calls_to_execute and self._should_trigger_search(current_query, state.get("search_triggered", False)):
-            tool_calls_to_execute.append({
-                "name": "unified_search_tool",
-                "args": {"query": current_query},
-                "id": "auto_search_" + str(int(time.time())),
-            })
+            auto_call = {"name": "unified_search_tool", "args": {"query": current_query},
+                         "id": "auto_search_" + str(int(time.time())), "type": "tool_call"}
+            tool_calls_to_execute.append(auto_call)
+            # The model only reads a tool result answering a tool call it (apparently) made.
+            messages.append(AIMessage(content="", tool_calls=[auto_call]))
 
         user_id = state.get("user_id", "")
         user_dict = {"user_id": user_id, "branch_id": user_id}
@@ -383,27 +393,11 @@ class UnifiedChatService:
                 "original_user_query": current_query,
             })
 
-            formatted_results = []
-            for idx, result in enumerate(sorted_results[:5], 1):
-                payload = result.get("payload", {})
-                item_type = payload.get("type", "unknown")
-                formatted_results.append({
-                    "rank": idx,
-                    "relevance_score": f"{result.get('score', 0):.2%}",
-                    "type": item_type,
-                    "key_info": self._extract_key_info(item_type, payload),
-                    "full_payload": result,
-                })
-
             messages.append(ToolMessage(
                 content=json.dumps({
                     "success": True,
-                    "user_original_question": current_query,
                     "search_query": query,
-                    "results_count": len(sorted_results),
-                    "formatted_results": formatted_results,
-                    "summary": f"搜尋『{query}』，找到 {len(sorted_results)} 個結果。",
-                    "collection_stats": collection_stats,
+                    "results": [self._result_for_llm(i, r) for i, r in enumerate(sorted_results[:5], 1)],
                 }, ensure_ascii=False, default=str),
                 tool_call_id=tool_call.get("id"),
                 name=tool_name,
@@ -438,16 +432,18 @@ class UnifiedChatService:
         messages.append(ToolMessage(content=content, tool_call_id=tool_call.get("id"), name=tool_call.get("name")))
         tool_calls_log.append({"tool": tool_call.get("name"), "result": content, "status": "success"})
 
-    def _extract_key_info(self, item_type: str, payload: dict[str, Any]) -> str:
-        if item_type == "image":
-            return f"[圖片] {payload.get('filename', 'N/A')} - {payload.get('text', 'N/A')[:100]}"
-        if item_type == "video":
-            return f"[視頻] {payload.get('filename', 'N/A')} ({payload.get('start_time', 'N/A')}-{payload.get('end_time', 'N/A')}s) - {payload.get('text', 'N/A')[:80]}"
-        if item_type == "audio":
-            return f"[音頻] {payload.get('filename', 'N/A')} ({payload.get('start_time', 'N/A')}-{payload.get('end_time', 'N/A')}s) - {payload.get('text', 'N/A')[:80]}"
-        if item_type == "document":
-            return f"[文檔] {payload.get('filename', 'N/A')} (頁: {payload.get('page_numbers', 'N/A')}) - {payload.get('text', 'N/A')[:80]}"
-        return f"[{item_type.upper()}] 結果"
+    @staticmethod
+    def _result_for_llm(rank: int, result: dict[str, Any]) -> dict[str, Any]:
+        # what the answer cites (source, time or page, text); ids, paths and URLs only cost tokens
+        p = result.get("payload") or {}
+        item = {"rank": rank, "score": round(float(result.get("score") or 0), 3),
+                "type": p.get("type"), "source": p.get("filename") or p.get("asset_path")}
+        if p.get("start_time") is not None or p.get("end_time") is not None:
+            item["time_s"] = [p.get("start_time"), p.get("end_time")]
+        if p.get("page_numbers"):
+            item["pages"] = p.get("page_numbers")
+        item["text"] = p.get("text") or p.get("summary") or ""
+        return item
 
     async def _generate_response(self, state: ChatState) -> dict[str, Any]:
         response = await self._ainvoke_llm(state["messages"])
@@ -592,7 +588,8 @@ class UnifiedChatService:
             "你是一個有幫助的 AI 助手。\n\n"
             "【核心職責】\n"
             "- 當用戶詢問與資料庫/檔案/影片/音訊/圖片內容相關的問題，必須優先調用 unified_search_tool 搜尋證據，再作答。\n"
-            "- 包含以下情況：詢問某文件/圖片/影片/音訊的內容、要求找資料、引用來源、包含關鍵詞如: search/find/查/找/搜尋/pdf/image/video/audio/document。\n\n"
+            "- 包含以下情況：詢問某文件/圖片/影片/音訊的內容、要求找資料、引用來源、包含關鍵詞如: search/find/查/找/搜尋/pdf/image/video/audio/document。\n"
+            "- 不要在沒搜尋的情況下說「沒有相關資訊」。\n\n"
             "【回答格式要求】\n"
             "- 直接回答用戶的具體問題，用搜尋結果的具體信息支持回答\n"
             "- 必須標記引用來源（文件名、時間戳、頁碼等）和相似度分數\n"
@@ -636,10 +633,10 @@ class UnifiedChatService:
             return False
         text = user_text.lower()
         keywords = [
-            "search", "find", "查", "找", "搜尋", "來源", "哪裡", "參考",
+            "search", "find", "查", "找", "搜尋", "來源", "參考",
             "pdf", "document", "doc", "image", "圖片", "video", "影片", "audio", "音訊", "音頻",
         ]
-        return any(k in text for k in keywords) or "?" in text or "？" in text
+        return any(k in text for k in keywords)  # not "?": the model already decides when a question needs a search
 
     async def _save_memory(self, state: ChatState) -> dict[str, Any]:
         memory_key = self._memory_key(state["user_id"], state.get("session_id"))
@@ -650,6 +647,9 @@ class UnifiedChatService:
                     final_response = to_traditional(strip_think_tags(msg.content))
                     break
 
+            if not final_response:
+                _logger.warning("empty assistant reply, not saved to memory")
+                return {"final_response": ""}
             memory_item: ConversationMemory = {
                 "timestamp": time.time(),
                 "user_message": state["current_query"],
@@ -677,7 +677,7 @@ class UnifiedChatService:
         Cross-session persistence is a bonus on top of Redis, not a
         requirement — never await the call or let it affect the response.
         """
-        if self.memory_client is None:
+        if self.memory_client is None or not state.get("final_response"):
             return {}
         _track_background_task(self.memory_client.append_turn(
             user_id=state["user_id"],

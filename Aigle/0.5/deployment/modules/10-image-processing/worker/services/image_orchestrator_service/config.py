@@ -3,7 +3,6 @@
 SERVICE_NAME = "image_orchestrator_service"
 
 # Kafka配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_GROUP_ID = 'image-orchestrator-service-group'
 
 # Topic配置 - listen to
@@ -31,7 +30,6 @@ import os
 ASSET_MANAGEMENT_URL = os.environ.get("ASSET_MANAGEMENT_URL", "http://raptor-asset-management:8000")
 
 # SeaweedFS配置
-#SEAWEEDFS_BASE_URL = "http://192.168.57.156:8086"
 SEAWEEDFS_TIMEOUT = 30
 SEAWEEDFS_RETRY_COUNT = 3
 
@@ -56,7 +54,6 @@ LOG_FILE = "image_orchestrator_service.log"
 
 
 # Redis 配置
-#REDIS_HOST = "192.168.57.156"
 #REDIS_PORT = 6391
 REDIS_DB = 0
 REDIS_KEY_PREFIX = "image_orchestrator:"

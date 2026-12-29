@@ -20,6 +20,7 @@ from ..core.config import settings
 from ..services.chat_service import UnifiedChatService, strip_think_tags
 from ..services.memory_client import MemoryClient
 from ..services.search_service import HybridSearchService
+from ..services.service_identity import ServiceTokenAuth
 
 _logger = logging.getLogger(__name__)
 
@@ -81,6 +82,7 @@ async def get_chat_service(request: Request) -> UnifiedChatService:
             llm_base_url=settings.LLM_BASE_URL,
             llm_fallback_base_url=settings.LLM_FALLBACK_BASE_URL or None,
             guardrail_fallback=settings.GUARDRAIL_FALLBACK_PASSTHROUGH,
+            llm_auth=ServiceTokenAuth(),
             num_ctx=settings.LLM_NUM_CTX,
             think=settings.LLM_THINK,
             memory_context_window=settings.MEMORY_CONTEXT_WINDOW,

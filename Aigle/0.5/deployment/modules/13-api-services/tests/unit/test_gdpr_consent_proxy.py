@@ -45,6 +45,10 @@ class _FakeClient:
         self.calls.append({"method": method, "url": url, "headers": dict(headers or {}), "json": json})
         return httpx.Response(self.status, json=self.body, request=httpx.Request(method, url))
 
+    async def get(self, url, headers=None, timeout=None, **kwargs):
+        # PRIV-X6: the benchmark routes' CCPA sensitive-limit check -- not limited here.
+        return httpx.Response(200, json={"sensitive_limit": False}, request=httpx.Request("GET", url))
+
 
 @pytest.fixture
 def fake():
@@ -97,6 +101,13 @@ def test_put_consent_forwards_body_sub_and_forwarded_for(fake):
     assert call["headers"]["X-User-ID"] == FAKE_SUB
     assert call["headers"]["X-Forwarded-For"] == "203.0.113.7"
 
+
+
+def test_put_consent_ignores_a_forwarded_for_the_caller_put_before_the_proxys(fake):
+    client.put(f"{GDPR_PREFIX}/consent/analytics", json={"granted": True},
+               headers=[("Authorization", "Bearer x"), ("X-Forwarded-For", "198.51.100.1"),
+                        ("X-Forwarded-For", "203.0.113.7")])
+    assert fake.calls[0]["headers"]["X-Forwarded-For"] == "203.0.113.7"
 
 def test_put_consent_without_proxy_uses_client_address(fake):
     client.put(f"{GDPR_PREFIX}/consent/analytics", json={"granted": True}, headers={"Authorization": "Bearer x"})

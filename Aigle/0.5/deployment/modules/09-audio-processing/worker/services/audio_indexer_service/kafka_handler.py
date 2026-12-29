@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from message_utils import create_response_message
 from moderation_scan import scan_entries
 from personal_index_publisher import _load_entries, publish_personal_index
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,7 +55,7 @@ class AudioIndexerKafkaHandler:
         
         try:
             async for message in self.consumer:
-                await self.process_message(message.value)
+                await consume(message, self.process_message(message.value))
         finally:
             await self.consumer.stop()
             await self.producer.stop()
@@ -83,12 +84,16 @@ class AudioIndexerKafkaHandler:
             entries = _load_entries(None, summary_result_path)
 
             if config.M09_MODERATION_SCAN_ENABLED and config.GUARDRAIL_URL and entries:
-                await scan_entries(
+                _unsafe_count, flagged_chunks = await scan_entries(
                     entries,
                     config.GUARDRAIL_URL,
                     config.M09_MODERATION_SCAN_TIMEOUT_MS,
                     scan_module="09",
+                    fail_mode=config.M09_MODERATION_SCAN_FAIL_MODE,
                 )
+                if flagged_chunks:
+                    # GB-6: reported later by the orchestrator, not here (see moderation_scan.py)
+                    results["moderation_flagged_chunks"] = flagged_chunks
             # Personal DB side-output (VIE01-190). Before the `finally` block
             # deletes summary_result_path — that file is the only copy of the
             # entries here. Fire-and-forget: never fails this handler.

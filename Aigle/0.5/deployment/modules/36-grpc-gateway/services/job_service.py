@@ -157,7 +157,7 @@ async def _current_state(redis_client, media_type: str, job_id: str) -> tuple[in
     that. Only a terminal state is trusted this way: if the key is gone and no final
     state was ever seen, the answer stays UNSPECIFIED -- not QUEUED, and not the last
     non-terminal state, either of which would claim progress nobody has confirmed
-    ("we lost track of it", mirroring GetJobStatus's own fallback).
+    ("we lost track of it").
 
     Limit: a job nobody asked about between finishing and 24 h later has no stored
     result, so it reads UNSPECIFIED. Closing that needs the workers to keep their key

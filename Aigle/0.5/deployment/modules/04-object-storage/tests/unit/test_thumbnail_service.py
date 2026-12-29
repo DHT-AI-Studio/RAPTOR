@@ -61,6 +61,9 @@ class _FakeObjectStore:
         self.calls.append((key, version_id))
         return self.url
 
+    def to_internal_url(self, presigned_url):
+        return presigned_url + "#internal"
+
 
 class _FakeRedis:
     """In-memory stand-in -- no real Redis connection."""
@@ -168,7 +171,7 @@ async def test_cache_miss_calls_worker_and_populates_cache(monkeypatch):
 
     assert result == b"fresh-jpeg-bytes"
     assert object_store.calls == [("video/mp4/foo/foo.mp4", "v1")], "presigned URL must use asset_path/primary_filename as the key"
-    assert extract_calls == [("https://fake-presigned/video.mp4", 12.5)]
+    assert extract_calls == [("https://fake-presigned/video.mp4#internal", 12.5)]
 
     cache_key = svc._cache_key("video/mp4/foo", "v1", 12.5)
     assert redis.setex_calls == [(cache_key, 7 * 24 * 3600)]
@@ -243,6 +246,16 @@ async def test_extract_via_worker_passes_through_worker_error_status(monkeypatch
         await svc._extract_via_worker("https://fake/video.mp4", 1.0)
     assert exc_info.value.status_code == 502
     assert exc_info.value.detail == "Thumbnail extraction failed"
+
+
+@pytest.mark.asyncio
+async def test_extract_via_worker_logs_the_worker_error(monkeypatch, caplog):
+    monkeypatch.setattr("asset_management.thumbnail_service.httpx.AsyncClient", _FakeWorkerClient)
+    _FakeWorkerClient.response = _FakeWorkerResponse(502, json_body={"detail": "Could not parse video duration"})
+
+    with caplog.at_level("WARNING", logger="asset_management.thumbnail_service"), pytest.raises(HTTPException):
+        await _make_service(db=_FakeDB())._extract_via_worker("https://fake/video.mp4", 1.0)
+    assert "thumbnail-worker returned 502: Could not parse video duration" in caplog.text
 
 
 @pytest.mark.asyncio

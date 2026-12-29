@@ -24,6 +24,7 @@ from config import (
 )
 from dotenv import load_dotenv
 from message_utils import MessageBuilder
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +38,7 @@ KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
 INFERENCE_URL = os.getenv("INFERENCE_URL", "http://raptor-ai-lifecycle-api:8010")
 INFERENCE_MODEL = os.getenv("INFERENCE_MODEL", "gemma4:12b")
 INFERENCE_THINK = os.getenv("INFERENCE_THINK", "false").lower() == "true"
+INFERENCE_NUM_CTX = int(os.getenv("INFERENCE_NUM_CTX", "262144"))
 logger = logging.getLogger(__name__)
 
 class AudioSummaryKafkaHandler:
@@ -50,7 +52,8 @@ class AudioSummaryKafkaHandler:
             max_tokens_per_batch=AUDIO_SUMMARY_CONFIG["max_tokens_per_batch"],
             max_summary_length=AUDIO_SUMMARY_CONFIG["max_summary_length"],
             inference_url=INFERENCE_URL,
-            think=INFERENCE_THINK
+            think=INFERENCE_THINK,
+            num_ctx=INFERENCE_NUM_CTX,
         )
         self.service_name = "audio_summary_service"
         
@@ -83,7 +86,7 @@ class AudioSummaryKafkaHandler:
         
         try:
             async for message in consumer:
-                asyncio.create_task(self.process_message(message.value, producer))
+                asyncio.create_task(consume(message, self.process_message(message.value, producer)))
         finally:
             await consumer.stop()
             await producer.stop()
@@ -187,7 +190,7 @@ class AudioSummaryKafkaHandler:
             
             # 處理摘要
             start_time = datetime.now()
-            summary_text = self.summarizer.process_summary(file_path)
+            summary_text, guardrail_flag = self.summarizer.process_summary(file_path)
             processing_time = (datetime.now() - start_time).total_seconds()
             
             # 檢查摘要結果
@@ -281,20 +284,23 @@ class AudioSummaryKafkaHandler:
             summary_length = len(summary_text)
             
             # 返回成功結果
+            result_parameters = {
+                "summary_result_path": summary_result_path,
+                "filename": filename,
+                "summary_length": summary_length,
+                "file_size_bytes": file_size_bytes,
+                "processing_time_seconds": processing_time,
+                "items_processed": len(new_data)
+            }
+            if guardrail_flag:
+                result_parameters["moderation_flag"] = guardrail_flag  # GB-6
             return {
                 "request_id": request_id,
                 "action": "audio_summary",
                 "status": "success",
-                "parameters": {
-                    "summary_result_path": summary_result_path,
-                    "filename": filename,
-                    "summary_length": summary_length,
-                    "file_size_bytes": file_size_bytes,
-                    "processing_time_seconds": processing_time,
-                    "items_processed": len(new_data) 
-                }
+                "parameters": result_parameters
             }
-            
+
         except Exception as e:  # noqa: BLE001 -- file-IO/dict-access/opencc conversion mix multiple error types; fail-open with logged error response
             logger.error(f"Error generating audio summary: {e}")
             return {

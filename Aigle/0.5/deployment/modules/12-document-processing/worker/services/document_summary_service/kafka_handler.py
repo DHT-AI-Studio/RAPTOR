@@ -23,6 +23,7 @@ from config import (
 from document_summary import DocumentSummarizer
 from dotenv import load_dotenv
 from message_utils import MessageBuilder
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -36,6 +37,7 @@ KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
 INFERENCE_URL = os.getenv("INFERENCE_URL", "http://raptor-ai-lifecycle-api:8010")
 INFERENCE_MODEL = os.getenv("INFERENCE_MODEL", "gemma4:12b")
 INFERENCE_THINK = os.getenv("INFERENCE_THINK", "false").lower() == "true"
+INFERENCE_NUM_CTX = int(os.getenv("INFERENCE_NUM_CTX", "262144"))
 logger = logging.getLogger(__name__)
 
 class DocumentSummaryKafkaHandler:
@@ -47,7 +49,8 @@ class DocumentSummaryKafkaHandler:
         self.summarizer = DocumentSummarizer(
             inference_url=INFERENCE_URL,
             model_name=INFERENCE_MODEL,
-            think=INFERENCE_THINK
+            think=INFERENCE_THINK,
+            num_ctx=INFERENCE_NUM_CTX,
         )
         self.service_name = "document_summary_service"
 
@@ -85,7 +88,7 @@ class DocumentSummaryKafkaHandler:
         
         try:
             async for message in consumer:
-                asyncio.create_task(self.process_message_async(message.value, producer))
+                asyncio.create_task(consume(message, self.process_message_async(message.value, producer)))
         finally:
             await consumer.stop()
             await producer.stop()
@@ -263,10 +266,8 @@ class DocumentSummaryKafkaHandler:
             
             # 處理摘要
             start_time = datetime.now()
-            summary_result = self.summarizer.summarize_from_json(analysis_result_path)
+            summary_text, guardrail_flag = self.summarizer.summarize_from_json(analysis_result_path)
             processing_time = (datetime.now() - start_time).total_seconds()
-
-            summary_text = str(summary_result)
 
             # 檢查摘要結果
             if not summary_text or summary_text.startswith(("處理文件時發生錯誤", "摘要生成失敗")):
@@ -361,23 +362,26 @@ class DocumentSummaryKafkaHandler:
                 logger.warning(f"Failed to cleanup analysis result file: {cleanup_err}")
 
             # 返回成功結果
+            result_parameters = {
+                "summary_result_path": summary_result_path,
+                # "summary_text": summary_text,
+                "filename": filename,
+                "summary_length": summary_length,
+                "file_size_bytes": file_size_bytes,
+                "processing_time_seconds": processing_time,
+                "asset_path": asset_path,
+                "version_id": version_id,
+                "source_analysis_path": analysis_result_path,
+                "output_format": "json",
+                "items_processed": len(original_data) if 'original_data' in locals() else 0
+            }
+            if guardrail_flag:
+                result_parameters["moderation_flag"] = guardrail_flag  # GB-6
             return {
                 "request_id": request_id,
                 "action": "document_summary",
                 "status": "success",
-                "parameters": {
-                    "summary_result_path": summary_result_path,
-                    # "summary_text": summary_text,
-                    "filename": filename,
-                    "summary_length": summary_length,
-                    "file_size_bytes": file_size_bytes,
-                    "processing_time_seconds": processing_time,
-                    "asset_path": asset_path,
-                    "version_id": version_id,
-                    "source_analysis_path": analysis_result_path,
-                    "output_format": "json",
-                    "items_processed": len(original_data) if 'original_data' in locals() else 0
-                }
+                "parameters": result_parameters
             }
 
         except Exception as e:  # noqa: BLE001 -- spans file IO, JSON handling and LLM-backed summarization; already logged + returns structured error

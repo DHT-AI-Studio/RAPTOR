@@ -87,6 +87,9 @@ def run():
     sys.path.insert(0, service_dir)
     logger.info(f"Starting worker '{worker_type}' from {service_dir}")
 
+    import raptor_tracing
+    raptor_tracing.init_worker_tracing(f"media-worker-{worker_type.replace('_', '-')}")
+
     from main import main as service_main
     asyncio.run(service_main())
 

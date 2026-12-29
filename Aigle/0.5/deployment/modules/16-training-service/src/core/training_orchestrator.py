@@ -17,28 +17,31 @@ class TrainingOrchestrator:
         
     def __init__(
         self,
-        task_type: str,  # "qa", "text" 
+        task_type: str,  # "qa", "text"
         config: TrainerConfig,
         dataset_config: DatasetConfig,
         cancel_token: Any = None,
         mlflow_uri: str | None = None,
+        branch_id: str | None = None,
     ):
         self.task_type = task_type
         self.config = config
         self.dataset_config = dataset_config
         self.trainer: LightningTrainer | None = None
-        self.dataset = None 
+        self.dataset = None
         self.tokenizer: PreTrainedTokenizer | None = None
         self.cancel_token = cancel_token
         self.mlflow_uri = mlflow_uri
+        self.branch_id = branch_id
 
     def _init_components(self):
         """Unified initialization of Trainer and Dataset components"""
-        
+
         logger.info(f"Initializing components for task: {self.task_type}")
 
         # 1. Initialize Trainer
-        self.trainer = LightningTrainer(self.config, cancel_token=self.cancel_token, mlflow_uri=self.mlflow_uri)
+        self.trainer = LightningTrainer(self.config, cancel_token=self.cancel_token, mlflow_uri=self.mlflow_uri,
+                                        branch_id=self.branch_id)
         self.tokenizer = self.trainer.tokenizer
         logger.info("LightningTrainer and Module initialized.")
 

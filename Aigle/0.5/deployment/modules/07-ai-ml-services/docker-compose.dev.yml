@@ -31,7 +31,7 @@ services:
     container_name: aiml-dev-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-raptor}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-raptor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deployment/modules/.env}
       POSTGRES_DB: ${POSTGRES_DB:-raptor}
       TZ: ${TIMEZONE:-Asia/Taipei}
     ports:

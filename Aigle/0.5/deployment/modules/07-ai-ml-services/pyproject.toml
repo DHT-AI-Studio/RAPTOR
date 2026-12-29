@@ -1,12 +1,17 @@
 [project]
 name = "ai-model-lifecycle"
-version = "0.1.0"
+version = "0.5.1"
 description = "AI Model Lifecycle Management Platform"
 requires-python = ">=3.10"
 dependencies = [
     "fastapi",
     "uvicorn",
     "prometheus-fastapi-instrumentator>=7.1.0",
+    # Tracing (TRACING_ENABLED); otel 1.38.0 / 0.59b0 is what mlflow 3.5.1 already pins
+    "opentelemetry-exporter-otlp-proto-http==1.38.0",
+    "opentelemetry-instrumentation-fastapi==0.59b0",
+    "opentelemetry-instrumentation-httpx==0.59b0",
+    "opentelemetry-instrumentation-requests==0.59b0",
     "pydantic",
     "python-multipart",
     "mlflow",

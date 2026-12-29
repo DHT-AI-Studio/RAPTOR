@@ -22,6 +22,7 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
+from raptor_tracing import init_tracing
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
@@ -180,7 +181,8 @@ async def lifespan(app: FastAPI):
 
 
 # -------------------- FastAPI app --------------------
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(version="0.5.1", lifespan=lifespan)
+init_tracing(app, "asset-management", requests_too=True)
 app.add_middleware(MaintenanceModeMiddleware)
 
 
@@ -330,6 +332,7 @@ async def download_asset(
     asset_path: str,
     version_id: str,
     return_file_content: bool = False,
+    internal: bool = Query(False, include_in_schema=False),
     user: User = Depends(get_user)
 ):
     return await manager.retrieve_asset(
@@ -337,7 +340,8 @@ async def download_asset(
         branch=user.branch_id,
         asset_path=asset_path,
         version_id=version_id,
-        return_file_content=return_file_content
+        return_file_content=return_file_content,
+        internal=internal,
     )
 
 

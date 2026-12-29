@@ -97,16 +97,33 @@ def _build_body(pipeline: str, data: dict[str, Any],
 
 def _build_headers(pipeline: str, data: dict[str, Any],
                    run_branch_id: str | None = None) -> dict[str, str] | None:
-    """Extra headers search/rag need beyond the JSON body -- both ultimately hit
-    Module 25's per-branch ArcadeDB, so both need a branch_id. Precedence: a
-    test case's own input.branch_id/input.user_id wins, else run_branch_id
-    (the run submitter's own sub, injected by Module 13 -- see
-    routers/benchmark.py). Errors rather than silently searching empty/wrong
-    data: rag in particular degrades silently (Module 21's /query treats a
-    missing X-Branch-ID as "no results", not an error) and answers as if
-    nothing was found -- an ungrounded answer that still looks like a normal
-    completed run.
+    """Extra headers search/rag/local_infer need beyond the JSON body.
+
+    search/rag ultimately hit Module 25's per-branch ArcadeDB, so both need a
+    branch_id. Precedence: a test case's own input.branch_id/input.user_id
+    wins, else run_branch_id (the run submitter's own sub, injected by Module
+    13 -- see routers/benchmark.py). Errors rather than silently searching
+    empty/wrong data: rag in particular degrades silently (Module 21's /query
+    treats a missing X-Branch-ID as "no results", not an error) and answers as
+    if nothing was found -- an ungrounded answer that still looks like a
+    normal completed run.
+
+    local_infer hits Module 16, which has no JWT/session verification of its
+    own: X-Branch-ID is only trusted there alongside X-Internal-Token, and
+    model_path must resolve inside that branch's own directory (see Module
+    16's inference_api.py) -- so a benchmark run can only ever score a model
+    the run's own submitter actually trained.
     """
+    if pipeline == "local_infer":
+        branch_id = data.get("branch_id") or data.get("user_id") or run_branch_id
+        if not branch_id:
+            raise ValueError(
+                "target_pipeline=local_infer has no branch_id to present to Module 16 -- "
+                "either the test case sets input.branch_id/input.user_id, or the run must "
+                "be submitted by an authenticated caller (Module 13 injects the submitter's "
+                "branch_id automatically)"
+            )
+        return {"X-Internal-Token": get_settings().training_internal_token, "X-Branch-ID": branch_id}
     if pipeline not in ("search", "rag"):
         return None
     branch_id = data.get("branch_id") or data.get("user_id") or run_branch_id
@@ -278,11 +295,16 @@ async def infer_batch_local(
     inputs: list[dict[str, Any]],
     target_url: str | None = None,
     config_override: dict[str, Any] | None = None,
+    run_branch_id: str | None = None,
 ) -> dict[str, Any]:
     """Batch local_infer: one request generates outputs for all test-case inputs.
 
     Returns {outputs: List[str], latency_ms[, error]}. On any failure returns an
     empty ``outputs`` list so the caller can fall back to per-case inference.
+
+    One model_path serves the whole batch, so there's no per-case branch_id to
+    prefer the way call_pipeline's local_infer does -- run_branch_id (the run
+    submitter's own branch) is the only candidate.
     """
     settings = get_settings()
     cfg = config_override or {}
@@ -295,8 +317,13 @@ async def infer_batch_local(
     for key in ("max_new_tokens", "temperature", "batch_size"):
         if key in cfg:
             body[key] = cfg[key]
+    if not run_branch_id:
+        return {"outputs": [], "latency_ms": 0.0,
+                "error": "local_infer batch has no branch_id to present to Module 16 -- the run "
+                         "must be submitted by an authenticated caller"}
+    headers = {"X-Internal-Token": settings.training_internal_token, "X-Branch-ID": run_branch_id}
 
-    raw, latency_ms, error = await _timed_post(url, body, settings.local_infer_timeout)
+    raw, latency_ms, error = await _timed_post(url, body, settings.local_infer_timeout, headers)
     if error is not None:
         logger.warning("Batch local_infer failed (%s) — caller will fall back", error)
         return {"outputs": [], "latency_ms": latency_ms, "error": error}
@@ -304,19 +331,28 @@ async def infer_batch_local(
 
 
 async def unload_local_infer(target_url: str | None = None,
-                             model_path: str | None = None) -> None:
+                             model_path: str | None = None,
+                             run_branch_id: str | None = None) -> None:
     """Best-effort: ask Module 16 to unload the resident model and free VRAM.
 
     Called after a local_infer run finishes so the checkpoint does not sit on the
     GPU between benchmark/optimization iterations. Never raises — freeing memory
-    is opportunistic, and a failure must not fail the run.
+    is opportunistic, and a failure must not fail the run. Module 16 requires the
+    same X-Internal-Token/X-Branch-ID as /infer; without a branch_id this is
+    skipped entirely rather than sent unauthenticated (the model still gets
+    evicted eventually, by whichever branch's next /infer call replaces it in
+    the 1-slot cache).
     """
+    if not run_branch_id:
+        logger.info("local_infer unload skipped: no branch_id to present to Module 16")
+        return
     settings = get_settings()
     base = target_url or settings.local_infer_url
     url = base.rstrip("/") + "/api/v1/inference/unload"
+    headers = {"X-Internal-Token": settings.training_internal_token, "X-Branch-ID": run_branch_id}
     try:
         async with httpx.AsyncClient(timeout=settings.pipeline_timeout) as client:
-            await client.post(url, json={"model_path": model_path})
+            await client.post(url, json={"model_path": model_path}, headers=headers)
         logger.info("Requested local_infer model unload (%s)", model_path)
     except httpx.HTTPError as exc:
         logger.warning("local_infer unload failed: %s", exc)

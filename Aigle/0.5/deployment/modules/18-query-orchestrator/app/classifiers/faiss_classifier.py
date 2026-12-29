@@ -17,6 +17,7 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 
 from ..core.config import get_settings
+from ..core.hf_models import load_cached_first
 from ..data.intent_taxonomy import load_intent_taxonomy
 from ..models.classification import Candidate, ClassificationResult
 from ..models.intent import IntentTaxonomy
@@ -33,7 +34,7 @@ class FAISSClassifier(BaseClassifier):
         s = get_settings()
         self.model_name = model_name or s.MODEL_NAME
         logger.info("Loading embedding model: %s", self.model_name)
-        self.model = SentenceTransformer(self.model_name)
+        self.model = load_cached_first(SentenceTransformer, self.model_name)
         self.index = None
         self.intent_map: dict[int, str] = {}
         self.taxonomy = taxonomy or load_intent_taxonomy()

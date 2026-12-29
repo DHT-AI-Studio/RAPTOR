@@ -99,9 +99,9 @@ def test_object_passes_the_callers_ip_for_hashing(fake):
     assert call["json"] == {"processing_purpose": "analytics"}
 
 
-def test_module_33_errors_pass_through(fake):
+def test_module_33_error_status_passes_through_without_its_text(fake):
     async def reject(method, url, headers=None, timeout=None, json=None, **kwargs):
         return httpx.Response(422, json={"detail": "isn't supported yet"}, request=httpx.Request(method, url))
     fake.request = reject
     r = client.post(f"{GDPR}/object", json={"processing_purpose": "face_detection"}, headers=AUTH)
-    assert r.status_code == 422 and "isn't supported yet" in json.dumps(r.json())
+    assert r.status_code == 422 and "isn't supported yet" not in json.dumps(r.json())

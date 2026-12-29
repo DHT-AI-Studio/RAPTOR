@@ -73,6 +73,20 @@ def test_categories_are_the_guard_codes_even_when_the_policy_allows(client, poli
     assert (body["decision"], body["categories"]) == ("allow", ["S7"])
 
 
+def test_decision_and_categories_are_recorded_on_the_span(client, policy_env, monkeypatch):
+    attrs = {}
+
+    class _Span:
+        def set_attribute(self, key, value):
+            attrs[key] = value
+
+    monkeypatch.setattr(guardrail.trace, "get_current_span", lambda: _Span())
+    policy_env.verdicts = [unsafe_verdict("S5")]
+    body = _decide(client, direction="input")
+    assert attrs == {"guardrail.decision": body["decision"], "guardrail.direction": "input",
+                     "guardrail.categories": ["S5"]}
+
+
 def test_disabled_reports_no_categories(client, policy_env):
     policy_env.enabled = False
     policy_env.verdicts = [unsafe_verdict("S7")]

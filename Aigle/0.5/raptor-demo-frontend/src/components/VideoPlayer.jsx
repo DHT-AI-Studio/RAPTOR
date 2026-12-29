@@ -11,7 +11,7 @@ function isTsSource(url, assetPath) {
   return check(url?.split('?')[0]) || check(assetPath)
 }
 
-const VideoPlayer = forwardRef(function VideoPlayer({ src, assetPath, className, preload, onError }, ref) {
+const VideoPlayer = forwardRef(function VideoPlayer({ src, assetPath, className, preload, onError, onAspectRatio }, ref) {
   const videoRef = useRef(null)
   const playerRef = useRef(null)
   const [transcodedUrl, setTranscodedUrl] = useState(null)
@@ -81,6 +81,17 @@ const VideoPlayer = forwardRef(function VideoPlayer({ src, assetPath, className,
     }, 250)
   }
 
+  // Reported once real dimensions are known, so a caller sizing the
+  // player's container (letterboxed to a shared height next to something
+  // else, e.g. HistoryScreen's file detail) can size it by this video's
+  // actual aspect ratio instead of a fixed guess -- a portrait clip and a
+  // 16:9 clip need different widths at the same height, not the same box
+  // with black bars either way.
+  const handleLoadedMetadata = () => {
+    const v = videoRef.current
+    if (v?.videoWidth && v?.videoHeight) onAspectRatio?.(v.videoWidth / v.videoHeight)
+  }
+
   const handleCanPlay = () => {
     convertingRef.current = false
     setConverting(false)
@@ -108,7 +119,7 @@ const VideoPlayer = forwardRef(function VideoPlayer({ src, assetPath, className,
             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/>
             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4l3-3-3-3v4a8 8 0 00-8 8h4z"/>
           </svg>
-          <p className="text-xs text-gray-400">正在轉換 H.265 → H.264，請稍候…</p>
+          <p className="text-xs text-gray-400">Converting H.265 → H.264, please wait…</p>
         </div>
       )}
       <video
@@ -120,6 +131,7 @@ const VideoPlayer = forwardRef(function VideoPlayer({ src, assetPath, className,
         onCanPlay={handleCanPlay}
         onError={isTs ? undefined : (transcodedUrl ? () => onError?.() : handleNativeError)}
         onLoadedData={isTs || transcodedUrl ? undefined : handleLoadedData}
+        onLoadedMetadata={handleLoadedMetadata}
       />
     </>
   )

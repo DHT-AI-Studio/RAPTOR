@@ -18,6 +18,7 @@ import sys
 import types
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -149,3 +150,35 @@ async def test_allowlist_trims_whitespace_around_commas(monkeypatch):
         tm=tm,
     )
     assert result.agent_token == "mcp-agent-fake-token"
+
+
+def _keycloak_status_error(code: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "http://keycloak:8080/realms/x/protocol/openid-connect/token")
+    return httpx.HTTPStatusError("boom", request=request,
+                                 response=httpx.Response(code, text="keycloak said hunter2", request=request))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "expected"), [
+    (_keycloak_status_error(401), 400),   # invalid_client: the caller's credentials
+    (_keycloak_status_error(400), 400),   # unauthorized_client / bad scope: the caller's request
+    (_keycloak_status_error(503), 502),   # Keycloak itself failing: not the caller's credentials
+    (_keycloak_status_error(404), 502),   # realm missing: a deployment fault
+    (httpx.ConnectError("refused keycloak:8080"), 503),
+    (ValueError("Fernet key must be 32 url-safe base64-encoded bytes"), 500),
+])
+async def test_registration_failures_say_whose_fault_it_is(monkeypatch, failure, expected):
+    """VIE01-442 review: the old catch-all answered 401 for all of these, so a Keycloak outage
+    told the caller their client_secret was wrong. No exception text reaches the caller."""
+    monkeypatch.setenv("MCP_AGENT_ALLOWED_CLIENT_IDS", "approved-agent-1")
+    tm = _fake_token_manager()
+    tm.register_agent.side_effect = failure
+    with pytest.raises(HTTPException) as exc_info:
+        await register_agent(
+            body=RegisterRequest(client_id="approved-agent-1", client_secret="s3cr3t"),
+            _human_jwt="some.jwt.token",
+            tm=tm,
+        )
+    assert exc_info.value.status_code == expected
+    assert "hunter2" not in str(exc_info.value.detail) and "keycloak:8080" not in str(exc_info.value.detail)
+    assert "Fernet" not in str(exc_info.value.detail)

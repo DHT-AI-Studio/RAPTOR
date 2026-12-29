@@ -1,0 +1,5 @@
+# Lazy-imported store clients for the five verifications' store legs; the stdlib-only
+# pure-logic unit tests need none of them. Same pins as deployment/tools/data-migration.
+httpx==0.28.1
+asyncpg==0.30.0
+redis==6.4.0

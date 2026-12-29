@@ -1,6 +1,7 @@
 # services/audio_summary_service/audio_summary.py
 
 import json
+import logging
 from typing import Any
 
 import opencc
@@ -11,6 +12,8 @@ from tenacity import (
     stop_after_attempt,
     wait_incrementing,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class _TransientInferenceError(Exception):
@@ -31,7 +34,12 @@ class _ContentPolicyBlockedError(Exception):
     same content will never succeed, so this is deliberately NOT one of
     the exception types @retry below watches for. Caught at
     generate_summary()'s boundary same as _TransientInferenceError, just
-    without the pointless 3x retry first."""
+    without the pointless 3x retry first. Input-direction only (GB-6)."""
+
+    def __init__(self, category: str | None, direction: str | None):
+        self.category = category
+        self.direction = direction
+        super().__init__(f"內容被guardrail政策擋下 (category={category}, direction={direction})")
 
 
 def _is_failed_summary(text: str) -> bool:
@@ -50,12 +58,13 @@ def _is_failed_summary(text: str) -> bool:
 
 
 class AudioSummary:
-    def __init__(self, model_name="gemma4:12b", max_tokens_per_batch=1600, max_summary_length=200, inference_url="http://raptor-ai-lifecycle-api:8010", think=False):
+    def __init__(self, model_name="gemma4:12b", max_tokens_per_batch=1600, max_summary_length=200, inference_url="http://raptor-ai-lifecycle-api:8010", think=False, num_ctx=262144):
         self.model_name = model_name
         self.max_tokens_per_batch = max_tokens_per_batch
         self.max_summary_length = max_summary_length
         self.inference_url = inference_url
         self.think = think
+        self.num_ctx = num_ctx
         self.cc = opencc.OpenCC('s2twp')
     
     def load_audio_data(self, file_path: str) -> list[dict]:
@@ -110,8 +119,8 @@ class AudioSummary:
         
         return batches
     
-    def generate_summary(self, content: str, is_final=False) -> str:
-        """使用本地Ollama生成摘要"""
+    def generate_summary(self, content: str, is_final=False) -> tuple[str, dict[str, Any] | None]:
+        """使用本地Ollama生成摘要。回傳 (summary_text, guardrail_flag)，見 GB-6。"""
         if is_final:
             prompt = f"""請將以下內容整合成一個簡潔的摘要，限制在{self.max_summary_length}字以內，概述音訊的主要內容：
 
@@ -143,35 +152,35 @@ class AudioSummary:
             "options": {
                 "max_length": self.max_summary_length if is_final else 200,
                 "temperature": 0.3,
+                "num_ctx": self.num_ctx,
                 "think": self.think
-            }
+            },
+            "on_output_block": "flag",  # GB-6: keep the summary instead of discarding it on an output block
         }
 
         try:
-            summary = self._call_inference(payload)
+            summary, guardrail_flag = self._call_inference(payload)
         except _ContentPolicyBlockedError as e:
-            # Permanent -- never retried (see class docstring). Same
-            # "摘要生成失敗" prefix as the other branches so
-            # _is_failed_summary()/kafka_handler.py's checks still catch it.
-            print(f"摘要生成被 guardrail 擋下: {e}")
-            return f"摘要生成失敗: {e}"
+            # Permanent, input-direction only -- category returned for process_summary() to report (GB-6).
+            logger.warning(f"摘要生成被 guardrail 擋下: {e}")
+            return f"摘要生成失敗: {e}", {"category": e.category, "direction": e.direction}
         except _TransientInferenceError as e:
-            print(f"摘要生成重試 3 次後仍失敗: {e}")
-            return str(e)
+            logger.error(f"摘要生成重試 3 次後仍失敗: {e}")
+            return str(e), None
         except requests.exceptions.Timeout:
             error_msg = "摘要生成失敗: 請求超時(300秒)"
-            print(f"摘要生成重試 3 次後仍失敗: {error_msg}")
-            return error_msg
+            logger.error(f"摘要生成重試 3 次後仍失敗: {error_msg}")
+            return error_msg, None
         except requests.exceptions.RequestException as e:
             error_msg = f"摘要生成失敗: 連接錯誤 - {e!s}"
-            print(f"摘要生成重試 3 次後仍失敗: {error_msg}")
-            return error_msg
+            logger.error(f"摘要生成重試 3 次後仍失敗: {error_msg}")
+            return error_msg, None
         except Exception as e:  # noqa: BLE001 -- last-resort after all known transient/policy types handled above; detail preserved in the returned message, not lost
             # Not a transient network/load issue -- tenacity never retried this.
-            return f"摘要生成失敗: {e!s}"
+            return f"摘要生成失敗: {e!s}", None
 
         # 轉換為繁體中文
-        return self.cc.convert(summary)
+        return self.cc.convert(summary), guardrail_flag
 
     @retry(
         stop=stop_after_attempt(3),
@@ -181,9 +190,8 @@ class AudioSummary:
         )),
         reraise=True,
     )
-    def _call_inference(self, payload: dict[str, Any]) -> str:
-        """One inference call. Raises on anything retryable; returns the raw
-        (not yet traditional-Chinese-converted) model response on success."""
+    def _call_inference(self, payload: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        """One inference call. Raises on anything retryable; returns the raw model response plus guardrail flag."""
         headers = {'accept': 'application/json', 'Content-Type': 'application/json'}
         response = requests.post(
             f"{self.inference_url}/inference/infer",
@@ -202,10 +210,7 @@ class AudioSummary:
             if not isinstance(detail, dict):
                 detail = {}
             if detail.get("error_type") == "PolicyViolationError":
-                raise _ContentPolicyBlockedError(
-                    f"內容被guardrail政策擋下 (category={detail.get('category')}, "
-                    f"direction={detail.get('direction')})"
-                )
+                raise _ContentPolicyBlockedError(detail.get("category"), detail.get("direction"))
         if response.status_code != 200:
             raise _TransientInferenceError(f"摘要生成失敗: HTTP {response.status_code}")
 
@@ -215,9 +220,9 @@ class AudioSummary:
         # 只是 HF pipeline 內部中繼變數名稱，07 對外回應從未用過這個 key）
         summary = result.get('result', {}).get('response', '').strip()
         if not summary:
-            print(f"警告: 未找到 response，完整回應: {json.dumps(result, ensure_ascii=False, indent=2)}")
+            logger.warning(f"警告: 未找到 response，完整回應: {json.dumps(result, ensure_ascii=False, indent=2)}")
             raise _TransientInferenceError("模型未返回有效回應")
-        return summary
+        return summary, result.get("guardrail_flag")
         
         # try:
         #     response = requests.post(
@@ -243,84 +248,105 @@ class AudioSummary:
         # except Exception as e:
         #     return f"摘要生成失敗: {str(e)}"
     
-    def process_summary(self, file_path: str) -> str:
-        """主要處理函數"""
+    def process_summary(self, file_path: str) -> tuple[str, dict[str, Any] | None]:
+        """主要處理函數。回傳 (summary_text, guardrail_flag)，見 GB-6。"""
         # 載入數據
         try:
             data = self.load_audio_data(file_path)
         except FileNotFoundError:
-            return f"錯誤: 找不到檔案 {file_path}"
+            return f"錯誤: 找不到檔案 {file_path}", None
         except json.JSONDecodeError:
-            return f"錯誤: 檔案 {file_path} 不是有效的JSON格式"
-        
+            return f"錯誤: 檔案 {file_path} 不是有效的JSON格式", None
+
         if not data:
-            return "無音訊數據可供摘要"
-        
+            return "無音訊數據可供摘要", None
+
         # 提取音訊資訊和標籤
         audio_info, labels = self.extract_audio_info(data)
-        
+
         # 添加標籤資訊
         labels_info = f"音訊類別標籤: {', '.join(labels)}\n\n" if labels else ""
         full_content = labels_info + audio_info
-        
+
         # 計算總token數
         total_tokens = self.calculate_tokens(full_content)
-        print(f"總token數: {total_tokens}")
-        
+        logger.info(f"總token數: {total_tokens}")
+
         if total_tokens <= self.max_tokens_per_batch:
             # 單次摘要
-            print("執行單次摘要...")
-            return self.generate_summary(full_content, is_final=True)
+            logger.info("執行單次摘要...")
+            summary, flag = self.generate_summary(full_content, is_final=True)
+            if flag and _is_failed_summary(summary):
+                return self._all_batches_blocked_result([flag], "")  # GB-6: same rule as _all_batches_blocked_result below
+            return summary, flag
         else:
             # 多層摘要
-            print(f"執行多層摘要，總token數: {total_tokens}")
+            logger.info(f"執行多層摘要，總token數: {total_tokens}")
             batches = self.split_into_batches(audio_info)
             batch_summaries = []
-            
+            collected_flags: list[dict[str, Any]] = []
+
             # 第一層：對每個批次進行詳細摘要
-            print(f"第一層摘要：處理 {len(batches)} 個批次")
+            logger.info(f"第一層摘要：處理 {len(batches)} 個批次")
             for i, batch in enumerate(batches):
                 batch_content = labels_info + batch if i == 0 else batch
-                summary = self.generate_summary(batch_content, is_final=False)
+                summary, flag = self.generate_summary(batch_content, is_final=False)
+                if flag:
+                    collected_flags.append(flag)
                 if _is_failed_summary(summary):
                     # Skip this batch -- its error text must not be blended
                     # into a later combine prompt (see _is_failed_summary()'s
                     # docstring) -- but other batches' content is unaffected,
                     # so keep going rather than failing the whole file.
-                    print(f"第 {i+1}/{len(batches)} 批次摘要失敗，略過此批次: {summary}")
+                    logger.warning(f"第 {i+1}/{len(batches)} 批次摘要失敗，略過此批次: {summary}")
                     continue
                 batch_summaries.append(summary)
-                print(f"完成第 {i+1}/{len(batches)} 批次摘要")
+                logger.info(f"完成第 {i+1}/{len(batches)} 批次摘要")
 
             if not batch_summaries:
-                return "摘要生成失敗: 所有批次均無法生成摘要"
+                return self._all_batches_blocked_result(collected_flags, "所有批次均無法生成摘要")
 
             # 第二層：整合所有批次摘要
             combined_summaries = labels_info + "\n".join(batch_summaries)
-            
+
             # 檢查是否需要更多層次的摘要
             layer = 2
             while self.calculate_tokens(combined_summaries) > self.max_tokens_per_batch:
-                print(f"第{layer}層摘要：token數仍超過限制，繼續分層處理")
+                logger.info(f"第{layer}層摘要：token數仍超過限制，繼續分層處理")
                 # 將批次摘要再次分批
                 summary_batches = self.split_into_batches("\n".join(batch_summaries))
                 new_summaries = []
-                
+
                 for i, batch in enumerate(summary_batches):
-                    summary = self.generate_summary(batch, is_final=False)
+                    summary, flag = self.generate_summary(batch, is_final=False)
+                    if flag:
+                        collected_flags.append(flag)
                     if _is_failed_summary(summary):
-                        print(f"第{layer}層第 {i+1}/{len(summary_batches)} 批次摘要失敗，略過此批次: {summary}")
+                        logger.warning(f"第{layer}層第 {i+1}/{len(summary_batches)} 批次摘要失敗，略過此批次: {summary}")
                         continue
                     new_summaries.append(summary)
-                    print(f"完成第{layer}層第 {i+1}/{len(summary_batches)} 批次摘要")
+                    logger.info(f"完成第{layer}層第 {i+1}/{len(summary_batches)} 批次摘要")
 
                 if not new_summaries:
-                    return "摘要生成失敗: 所有批次均無法生成摘要"
+                    return self._all_batches_blocked_result(collected_flags, "所有批次均無法生成摘要")
                 batch_summaries = new_summaries
                 combined_summaries = labels_info + "\n".join(batch_summaries)
                 layer += 1
-            
+
             # 最終摘要
-            print("生成最終摘要...")
-            final_summary = self.generate_summary(combined_summaries, is_final=True)
-            return final_summary
+            logger.info("生成最終摘要...")
+            final_summary, final_flag = self.generate_summary(combined_summaries, is_final=True)
+            if _is_failed_summary(final_summary):
+                if final_flag is None:
+                    return final_summary, None  # this call's own failure, not an earlier batch's unrelated flag
+                return self._all_batches_blocked_result(collected_flags + [final_flag], "最終摘要生成失敗")
+            return final_summary, final_flag or (collected_flags[0] if collected_flags else None)
+
+    @staticmethod
+    def _all_batches_blocked_result(flags: list[dict[str, Any]], generic_error: str) -> tuple[str, dict[str, Any] | None]:
+        """GB-6: every batch failed -- a placeholder+flag if any was a guardrail block, else the generic failure."""
+        if not flags:
+            return f"摘要生成失敗: {generic_error}", None
+        categories = sorted({c for f in flags for c in (f.get("category") or "").split(",") if c})
+        merged = {"category": ",".join(categories), "direction": flags[0].get("direction")}
+        return f"本段摘要因來源內容被 guardrail 判定為 {merged['category'] or '未知'} 類別疑慮，未生成摘要", merged

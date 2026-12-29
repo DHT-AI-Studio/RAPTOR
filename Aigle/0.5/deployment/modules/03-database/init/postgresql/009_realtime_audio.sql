@@ -1,10 +1,10 @@
 -- RA-9 / RTA-X7 (VIE01-302 / VIE01-327): Module 34 session recordings.
 --
--- Like the other service databases this only runs on a brand-new Postgres data volume; on an
--- existing deployment apply it manually: `psql -h $POSTGRES_HOST -U $POSTGRES_USER -f 009_realtime_audio.sql`.
--- The recording consumer also creates the table (IF NOT EXISTS) once the database exists.
+-- Applied on a fresh volume and again on every deploy (postgres-migrate); keep every statement re-runnable.
+-- Module 34 also creates the database and the table itself on first use.
 
-CREATE DATABASE realtime_audio; -- 34-realtime-audio
+-- 34-realtime-audio
+SELECT 'CREATE DATABASE realtime_audio' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'realtime_audio')\gexec
 
 \connect realtime_audio
 

@@ -98,7 +98,8 @@ async def default_dedup_llm(new_text: str, candidates: list[dict]) -> str:
                 "engine": "ollama",
                 "model_name": settings.extraction_model,
                 "data": {"inputs": prompt},
-                "options": {"temperature": 0, "max_tokens": 32, "clean_input": False, "think": settings.inference_think},
+                "options": {"temperature": 0, "max_tokens": 32, "clean_input": False,
+                            "num_ctx": settings.inference_num_ctx, "think": settings.inference_think},
             },
         )
         resp.raise_for_status()

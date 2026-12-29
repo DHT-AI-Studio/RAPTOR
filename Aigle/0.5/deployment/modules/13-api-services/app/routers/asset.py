@@ -340,7 +340,7 @@ async def add_associated_files(
     tags=["Asset"],
     status_code=status.HTTP_200_OK,
     summary="Get file download link",
-    description="Obtain `asset_path` and `version_id` from the upload response or `/users/commits`. Set `return_file_content=true` to return the raw file bytes; otherwise a pre-signed URL is returned.",
+    description="Obtain `asset_path` and `version_id` from the upload response or `/users/commits`. By default each file comes with a pre-signed `url`. With `return_file_content=true` each file (associated files included) also carries `content`: the file base64-encoded inside this JSON response, not the raw bytes.",
 )
 async def download_asset(
     asset_path: str,

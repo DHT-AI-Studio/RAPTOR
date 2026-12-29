@@ -1,14 +1,24 @@
 services:
   api-gateway:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 13-api-services/Dockerfile
+      args:
+        GIT_SHA: ${RAPTOR_GIT_SHA:-unknown}
+        GIT_DESCRIBE: ${RAPTOR_GIT_DESCRIBE:-unknown}
+        BUILD_TIME: ${RAPTOR_BUILD_TIME:-unknown}
     image: raptor/api-gateway:${RAPTOR_VERSION}
     container_name: raptor-api-gateway-${RAPTOR_VERSION}
     restart: always
     # CF-3: public entry point -- the API gateway is the only HTTP ingress for clients; it must stay published.
+    # BF05-10: do NOT add the metrics port (GATEWAY_METRICS_PORT, 9012) here. /metrics is served only
+    # on that unpublished port so Prometheus can scrape it over the raptor network while the host and
+    # the internet cannot; 8012 no longer serves /metrics at all.
+    # BF05-11 / VIE01-436: behind the TLS entry (06's tls profile, https on PORT_GATEWAY_TLS) set
+    # GATEWAY_BIND_ADDR=127.0.0.1 so plain HTTP is refused from other machines; the TLS proxy reaches
+    # the gateway over the docker network, not this port. Default 0.0.0.0: every IPv4 interface.
     ports:
-      - "${PORT_API_GATEWAY:-8012}:8012"
+      - "${GATEWAY_BIND_ADDR:-0.0.0.0}:${PORT_API_GATEWAY:-8012}:8012"
     env_file:
       - .env
       - path: ../.env
@@ -18,6 +28,8 @@ services:
       # X-Internal-Token. GD_INTERNAL_TOKEN stays the single source of truth;
       # expanded here since env_file: doesn't do ${VAR} interpolation on its own.
       GATEWAY_GDPR_INTERNAL_TOKEN: ${GD_INTERNAL_TOKEN:-}
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       # VIE01-369: same shared secret scripts/nfs-freeze-archive.sh presents
       # as X-Internal-Token to /admin/maintenance/*. NFS_BACKUP_GATEWAY_INTERNAL_TOKEN
       # (root .env's "01" Backup section) stays the single source of truth --
@@ -26,9 +38,30 @@ services:
       # literal, unexpanded string "${NFS_BACKUP_GATEWAY_INTERNAL_TOKEN}"
       # otherwise, which would never match any real caller's token.
       GATEWAY_INTERNAL_ADMIN_TOKEN: ${NFS_BACKUP_GATEWAY_INTERNAL_TOKEN:-}
+      # VIE01-431: /admin/maintenance/* is off (404) unless this is true; when true the gateway
+      # refuses to start without the token above.
+      GATEWAY_MAINTENANCE_ENABLED: ${GATEWAY_MAINTENANCE_ENABLED:-false}
+      # CF-3 / GRD-X2: at startup the gateway creates its own Keycloak client (svc-13-api-gateway)
+      # through raptor-keycloak-api (POST /admin/keycloak/client), the same way module 07 does, and
+      # keeps the generated secret on the service_auth volume. Tokens come from
+      # GET /admin/keycloak/client/token and go to module 23 as Bearer. The admin login is used only
+      # to create the client; leave it unset to skip creation. GATEWAY_-prefixed so the shared
+      # SERVICE_AUTH_CLIENT_ID (module 07's svc-07-aiml) can't leak in.
+      GATEWAY_SERVICE_AUTH_CLIENT_ID: ${GATEWAY_SERVICE_AUTH_CLIENT_ID:-svc-13-api-gateway}
+      GATEWAY_SERVICE_AUTH_CLIENT_SECRET: ${GATEWAY_SERVICE_AUTH_CLIENT_SECRET:-}
+      GATEWAY_SERVICE_AUTH_SECRET_FILE: /app/service-auth/client-secret
+      PERMANENT_MASTER_ADMIN_USER: ${PERMANENT_MASTER_ADMIN_USER:-}
+      PERMANENT_ADMIN_PASSWORD: ${PERMANENT_ADMIN_PASSWORD:-}
+      # Opt-in DEBUG for the guardrail middleware / service identity (why module 23 said 401). Empty = off.
+      GUARDRAIL_LOG_LEVEL: ${GUARDRAIL_LOG_LEVEL:-}
+      # RA-7 / VIE01-300: Module 34 WebSocket proxy target on the shared raptor network.
+      # Module 34 lives in its own docker-compose.yml (GPU-optional), so compose `depends_on`
+      # cannot reference it here; the gateway answers 503 if realtime-audio is not running.
+      GATEWAY_REALTIME_AUDIO_URL: ${GATEWAY_REALTIME_AUDIO_URL:-http://raptor-realtime-audio:8034}
     volumes:
       - ./app:/app/app
       - media-tmp:/tmp/media_processing
+      - gateway_service_auth:/app/service-auth
     networks:
       raptor:
         aliases:
@@ -56,6 +89,9 @@ services:
           - "raptor-upload-cleanup"
 
 volumes:
+  # CF-3 / GRD-X2: the generated svc-13-api-gateway client secret (local volume: NFS handles chmod poorly).
+  # Not "service_auth": every module shares COMPOSE_PROJECT_NAME, so that name is module 07's volume.
+  gateway_service_auth:
   media-tmp:
     driver: local
     driver_opts:

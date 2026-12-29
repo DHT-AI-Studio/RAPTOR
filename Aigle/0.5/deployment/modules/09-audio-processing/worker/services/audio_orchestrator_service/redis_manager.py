@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import time
 from typing import Any
 
 import redis
@@ -28,6 +29,17 @@ REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
 REDIS_PORT = os.getenv("REDIS_PORT")
 
 logger = logging.getLogger(__name__)
+
+# VIE01 / BF05-23 (VIE01-448): GET /processing/cache/all (module 13) reads each
+# caller's own jobs from this per-owner index instead of scanning every user's
+# keys. set_state() below ZADDs the job's key into a sorted set scored by the
+# write time, so module 13 can page it newest-first with a bounded ZREVRANGE.
+# Entries older than the job TTL are trimmed on every write (the job key itself
+# expires key_ttl after its last write), so the index stays bounded. Same key
+# name is duplicated in module 13's processing.py -- no shared import path.
+# The old user_jobs:{branch_id} SET is no longer written; module 13 folds any
+# leftover one into this index once.
+USER_JOBS_INDEX_PREFIX = "user_jobs_z:"
 
 class RedisStateManager:
     def __init__(self):
@@ -63,12 +75,30 @@ class RedisStateManager:
             # 將 state 序列化為 JSON
             value = json.dumps(state, ensure_ascii=False, default=str)
             self.client.setex(key, self.key_ttl, value)
+            self._index_for_owner(key, state.get("branch_id"))
             logger.debug(f"State saved to Redis: {correlation_id}")
             return True
         except redis.RedisError as e:
             logger.error(f"Failed to set state in Redis: {e}")
             return False
-    
+
+    def _index_for_owner(self, key: str, branch_id: str | None) -> None:
+        """Best-effort: adds `key` to its owner's job index. Never fails set_state --
+        losing this index just means that one job falls back to not showing up in
+        GET /cache/all (the job's own record is unaffected)."""
+        if not branch_id:
+            return
+        try:
+            index_key = f"{USER_JOBS_INDEX_PREFIX}{branch_id}"
+            now = time.time()
+            pipe = self.client.pipeline(transaction=False)
+            pipe.zadd(index_key, {key: now})
+            pipe.zremrangebyscore(index_key, "-inf", now - self.key_ttl)
+            pipe.expire(index_key, self.key_ttl)
+            pipe.execute()
+        except Exception as e:  # noqa: BLE001 -- best-effort side index, must never fail set_state itself
+            logger.warning(f"Failed to index {key} for owner {branch_id}: {e}")
+
     def get_state(self, correlation_id: str) -> dict[str, Any] | None:
         """獲取處理狀態"""
         try:

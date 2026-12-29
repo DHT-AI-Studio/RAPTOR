@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 
 from app.api.dependencies import get_current_user
 from app.core.config import get_settings
+from app.core.problem import upstream_problem, upstream_unreachable
 from app.middlewares.guardrail import _KNOWN_PATHS, _check_input, _lookup, _read_fields
 
 logger = logging.getLogger(__name__)
@@ -47,12 +49,23 @@ async def _docagent_process_guardrail_dependency(
 
 _DOCAGENT_PATH_PREFIX = "/api/v1/docagent"
 
+# Reply headers not passed back to the caller. httpx has already decoded the body
+# (gzip etc.), so Content-Encoding and the upstream Content-Length no longer match
+# it -- Starlette sets the right length itself. The rest are hop-by-hop headers.
+_DROP_REPLY_HEADERS = {
+    "content-encoding", "content-length", "transfer-encoding", "connection",
+    "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+    "upgrade", "date", "server",
+}
+
 
 async def _proxy(request: Request, path: str) -> Response:
     settings = get_settings()
     doc_agent_url = getattr(settings, "doc_agent_url",
                             "http://raptor-doc-processing-agent:8290")
-    target = f"{doc_agent_url.rstrip('/')}/api/v1/docagent/{path}"
+    if any(part in {".", ".."} for part in path.split("/")) or "\\" in path:
+        raise HTTPException(400, "Invalid docagent path")
+    target = f"{doc_agent_url.rstrip('/')}/api/v1/docagent/{quote(path, safe='/')}"
 
     body = await request.body()
 
@@ -80,40 +93,31 @@ async def _proxy(request: Request, path: str) -> Response:
                 content=body,
                 params=dict(request.query_params),
             )
-        except httpx.ConnectError:
-            logger.error("DocAgent unreachable at %s", doc_agent_url)
-            return Response(
-                content=b'{"error":"doc_agent_unavailable"}',
-                status_code=503,
-                media_type="application/json",
-            )
-        except httpx.TimeoutException:
-            logger.error("DocAgent request timed out: %s", target)
-            return Response(
-                content=b'{"error":"doc_agent_timeout"}',
-                status_code=504,
-                media_type="application/json",
-            )
-        except httpx.RequestError as exc:
-            logger.error("DocAgent request failed for %s: %s", target, exc)
-            return Response(
-                content=b'{"error":"doc_agent_error"}',
-                status_code=502,
-                media_type="application/json",
-            )
+        except httpx.RequestError as exc:      # unreachable 503, timeout 504, like every other proxy
+            return upstream_unreachable(request, exc)
 
+    if resp.status_code >= 400:                # body logged against the request ID, not returned
+        return upstream_problem(request, resp.status_code, resp.content, url=target, headers=resp.headers)
     return Response(
         content=resp.content,
         status_code=resp.status_code,
-        headers=dict(resp.headers),
+        headers={k: v for k, v in resp.headers.items() if k.lower() not in _DROP_REPLY_HEADERS},
         media_type=resp.headers.get("content-type"),
     )
 
 
-@router.api_route(
-    "/{path:path}",
-    methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
-    dependencies=[Depends(_docagent_process_guardrail_dependency)],
-)
 async def proxy_docagent(request: Request, path: str = "") -> Response:
     return await _proxy(request, path)
+
+
+# One route per method, each with its own operation id. A single api_route with
+# several methods gives them all the same generated id, which breaks Swagger and
+# client generators.
+for _method in ("GET", "POST", "PUT", "DELETE", "PATCH"):
+    router.add_api_route(
+        "/{path:path}",
+        proxy_docagent,
+        methods=[_method],
+        operation_id=f"docagent_proxy_{_method.lower()}",
+        dependencies=[Depends(_docagent_process_guardrail_dependency)],
+    )

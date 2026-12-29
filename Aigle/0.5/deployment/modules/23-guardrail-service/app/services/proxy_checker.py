@@ -121,7 +121,7 @@ async def check(content: str) -> OllamaResult:
         "system": _SYSTEM_PROMPT,
         "stream": False,
         "think": False,
-        "options": {"temperature": 0.0, "num_predict": 150},
+        "options": {"temperature": 0.0, "num_predict": 150, "num_ctx": settings.proxy_num_ctx},
     }
     _logger.info("checker ← content | %s", describe(content))
     try:

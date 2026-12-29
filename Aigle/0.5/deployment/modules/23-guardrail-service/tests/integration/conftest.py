@@ -15,9 +15,10 @@ still runs anywhere, same as every other module's tests/integration/). Ollama
 real GPU-backed Ollama with the configured models pulled, out of scope for a
 suite meant to run from a plain dev checkout.
 
-None of these endpoints take auth (confirmed against app/routers/guardrail_policies.py
-and app/routers/system.py -- no Depends on either), matching how they're meant to be
-reached: from inside the platform network, not exposed to end users.
+Service authentication (CF-3 / GRD-X2) is off by default (SERVICE_AUTH_ENABLED=false), so
+this suite runs unauthenticated. Against an instance with it on, both routers here are admin
+routes and need a dual identity: set SERVICE_AUTH_TEST_TOKEN to a svc-13-api-gateway service
+JWT and USER_AUTH_TEST_TOKEN to a JWT of a user holding guardrail-admin.
 """
 from __future__ import annotations
 
@@ -45,7 +46,12 @@ async def _reachable(client: httpx.AsyncClient) -> bool:
 @pytest_asyncio.fixture
 async def client():
     """A real httpx client against BASE_URL, or skip if it's not reachable."""
-    async with httpx.AsyncClient(base_url=BASE_URL) as c:
+    token = os.environ.get("SERVICE_AUTH_TEST_TOKEN")
+    user_token = os.environ.get("USER_AUTH_TEST_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    if user_token:
+        headers["X-User-Authorization"] = f"Bearer {user_token}"
+    async with httpx.AsyncClient(base_url=BASE_URL, headers=headers) as c:
         if not await _reachable(c):
             pytest.skip(f"module 23 not reachable at {BASE_URL} (set GUARDRAIL_BASE_URL)")
         yield c

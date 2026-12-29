@@ -45,6 +45,7 @@ class FakeSeaweedFSClient:
         self.status_calls = []
         self.status_raises = False
         self.moderation_calls = []
+        self.moderation_raises = False
 
     async def claim_processing(self, asset_path, version_id, correlation_id, user_id, branch_id):
         self.claim_calls.append((asset_path, version_id, correlation_id, user_id, branch_id))
@@ -57,6 +58,8 @@ class FakeSeaweedFSClient:
 
     async def update_moderation(self, user_id, branch_id, asset_path, version_id, flags):
         self.moderation_calls.append((user_id, branch_id, asset_path, version_id, flags))
+        if self.moderation_raises:
+            raise RuntimeError("Module 04 unreachable")
 
     def cleanup_temp_file(self, file_path):
         pass

@@ -109,11 +109,11 @@ async def test_legacy_coverage_shape(client_empty):
     assert set(entry.keys()) >= {"endpoint", "method", "policy_aware", "deprecated", "story", "description"}
 
 
-# ── /api/0.4/guardrail/coverage/integration ──────────────────────────────────
+# ── /api/0.5/guardrail/coverage/integration ──────────────────────────────────
 
 @pytest.mark.asyncio
 async def test_integration_coverage_returns_six_rows(client_empty):
-    r = await client_empty.get("/api/0.4/guardrail/coverage/integration")
+    r = await client_empty.get("/api/0.5/guardrail/coverage/integration")
     assert r.status_code == 200
     data = r.json()
     assert len(data) == 6
@@ -121,20 +121,20 @@ async def test_integration_coverage_returns_six_rows(client_empty):
 
 @pytest.mark.asyncio
 async def test_integration_coverage_all_screened_false_when_redis_empty(client_empty):
-    r = await client_empty.get("/api/0.4/guardrail/coverage/integration")
+    r = await client_empty.get("/api/0.5/guardrail/coverage/integration")
     assert all(not row["screened"] for row in r.json())
 
 
 @pytest.mark.asyncio
 async def test_integration_coverage_all_screened_true_when_all_keys_set(client_all):
-    r = await client_all.get("/api/0.4/guardrail/coverage/integration")
+    r = await client_all.get("/api/0.5/guardrail/coverage/integration")
     assert r.status_code == 200
     assert all(row["screened"] for row in r.json())
 
 
 @pytest.mark.asyncio
 async def test_integration_coverage_partial(client_partial):
-    r = await client_partial.get("/api/0.4/guardrail/coverage/integration")
+    r = await client_partial.get("/api/0.5/guardrail/coverage/integration")
     data = r.json()
     screened = {row["entry_point"]: row["screened"] for row in data}
     assert screened["gateway_middleware"] is True
@@ -147,7 +147,7 @@ async def test_integration_coverage_partial(client_partial):
 
 @pytest.mark.asyncio
 async def test_integration_coverage_required_fields(client_empty):
-    r = await client_empty.get("/api/0.4/guardrail/coverage/integration")
+    r = await client_empty.get("/api/0.5/guardrail/coverage/integration")
     row = r.json()[0]
     assert set(row.keys()) == {
         "entry_point", "module", "tier", "screened", "method", "env_var", "story_reference"
@@ -156,7 +156,7 @@ async def test_integration_coverage_required_fields(client_empty):
 
 @pytest.mark.asyncio
 async def test_integration_coverage_known_entry_points(client_empty):
-    r = await client_empty.get("/api/0.4/guardrail/coverage/integration")
+    r = await client_empty.get("/api/0.5/guardrail/coverage/integration")
     entry_points = {row["entry_point"] for row in r.json()}
     assert entry_points == {
         "module_07_hook",
@@ -170,7 +170,7 @@ async def test_integration_coverage_known_entry_points(client_empty):
 
 @pytest.mark.asyncio
 async def test_integration_coverage_story_references(client_empty):
-    r = await client_empty.get("/api/0.4/guardrail/coverage/integration")
+    r = await client_empty.get("/api/0.5/guardrail/coverage/integration")
     stories = {row["entry_point"]: row["story_reference"] for row in r.json()}
     assert stories["module_07_hook"] == "GB-6"
     assert stories["module_15_proxy"] == "GB-12"
@@ -180,11 +180,22 @@ async def test_integration_coverage_story_references(client_empty):
     assert stories["a2a_host_orchestrator"] == "GB-21"
 
 
-# ── /api/0.4/guardrail/coverage/integration/summary ──────────────────────────
+@pytest.mark.asyncio
+async def test_mcp_tool_calls_coverage_reports_module_27_partially_screened(client_empty):
+    """The mcp_tool_calls entry attributes module 27's tools to the gateway, and reports
+    only the ones traversing a guarded route as screened."""
+    r = await client_empty.get("/api/0.5/guardrail/coverage/integration")
+    row = next(row for row in r.json() if row["entry_point"] == "mcp_tool_calls")
+    assert row["module"] == "27-mcp-server (partially screened by 13-api-services)"
+    assert row["env_var"] == "GR_ENABLED (module 13)"
+    assert "11 traverse" in row["method"] and "are not guarded" in row["method"]
+
+
+# ── /api/0.5/guardrail/coverage/integration/summary ──────────────────────────
 
 @pytest.mark.asyncio
 async def test_summary_all_unscreened(client_empty):
-    r = await client_empty.get("/api/0.4/guardrail/coverage/integration/summary")
+    r = await client_empty.get("/api/0.5/guardrail/coverage/integration/summary")
     assert r.status_code == 200
     s = r.json()
     assert s["total"] == 6
@@ -195,7 +206,7 @@ async def test_summary_all_unscreened(client_empty):
 
 @pytest.mark.asyncio
 async def test_summary_all_screened(client_all):
-    r = await client_all.get("/api/0.4/guardrail/coverage/integration/summary")
+    r = await client_all.get("/api/0.5/guardrail/coverage/integration/summary")
     s = r.json()
     assert s["total"] == 6
     assert s["screened"] == 6
@@ -205,7 +216,7 @@ async def test_summary_all_screened(client_all):
 
 @pytest.mark.asyncio
 async def test_summary_partial(client_partial):
-    r = await client_partial.get("/api/0.4/guardrail/coverage/integration/summary")
+    r = await client_partial.get("/api/0.5/guardrail/coverage/integration/summary")
     s = r.json()
     assert s["total"] == 6
     assert s["screened"] == 2
@@ -216,13 +227,13 @@ async def test_summary_partial(client_partial):
 @pytest.mark.asyncio
 async def test_summary_coverage_pct_formula(client_partial):
     """coverage_pct must equal screened/total*100 rounded to 2 dp."""
-    r = await client_partial.get("/api/0.4/guardrail/coverage/integration/summary")
+    r = await client_partial.get("/api/0.5/guardrail/coverage/integration/summary")
     s = r.json()
     expected = round(s["screened"] / s["total"] * 100, 2)
     assert s["coverage_pct"] == expected
 
 
-# ── POST /api/0.4/guardrail/integration/register ─────────────────────────────
+# ── POST /api/0.5/guardrail/integration/register ─────────────────────────────
 
 @pytest.mark.asyncio
 async def test_register_known_entry_point(fake_redis_empty):
@@ -230,7 +241,7 @@ async def test_register_known_entry_point(fake_redis_empty):
     with patch("app.routers.coverage.get_redis", new=AsyncMock(return_value=fake_redis_empty)):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
             r = await c.post(
-                "/api/0.4/guardrail/integration/register",
+                "/api/0.5/guardrail/integration/register",
                 json={"entry_point": "module_07_hook", "module": "07-ai-ml-services"},
             )
     assert r.status_code == 204
@@ -247,7 +258,7 @@ async def test_register_sets_redis_key(fake_redis_empty):
                 "gateway_middleware", "grpc_interceptor", "a2a_host_orchestrator",
             ]:
                 r = await c.post(
-                    "/api/0.4/guardrail/integration/register",
+                    "/api/0.5/guardrail/integration/register",
                     json={"entry_point": ep, "module": "test"},
                 )
                 assert r.status_code == 204, f"Failed for {ep}: {r.text}"
@@ -265,7 +276,7 @@ async def test_register_unknown_entry_point_returns_422(fake_redis_empty):
     with patch("app.routers.coverage.get_redis", new=AsyncMock(return_value=fake_redis_empty)):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
             r = await c.post(
-                "/api/0.4/guardrail/integration/register",
+                "/api/0.5/guardrail/integration/register",
                 json={"entry_point": "nonexistent_module", "module": "test"},
             )
     assert r.status_code == 422
@@ -279,10 +290,10 @@ async def test_register_then_coverage_reflects_change(fake_redis_empty):
     with patch("app.routers.coverage.get_redis", new=AsyncMock(return_value=fake_redis_empty)):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
             await c.post(
-                "/api/0.4/guardrail/integration/register",
+                "/api/0.5/guardrail/integration/register",
                 json={"entry_point": "grpc_interceptor", "module": "36-grpc-gateway"},
             )
-            r = await c.get("/api/0.4/guardrail/coverage/integration")
+            r = await c.get("/api/0.5/guardrail/coverage/integration")
 
     rows = {row["entry_point"]: row["screened"] for row in r.json()}
     assert rows["grpc_interceptor"] is True
@@ -295,7 +306,7 @@ async def test_register_missing_fields_returns_422(fake_redis_empty):
     with patch("app.routers.coverage.get_redis", new=AsyncMock(return_value=fake_redis_empty)):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
             r = await c.post(
-                "/api/0.4/guardrail/integration/register",
+                "/api/0.5/guardrail/integration/register",
                 json={"entry_point": "module_07_hook"},  # missing module
             )
     assert r.status_code == 422

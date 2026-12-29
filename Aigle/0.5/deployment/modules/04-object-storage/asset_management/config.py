@@ -27,6 +27,7 @@ def _parse_duration_seconds(s: str) -> int:
 class Settings(BaseSettings):
     s3_endpoint: str
     s3_public_url: str
+    s3_internal_url: str = "http://raptor-seaweedfs-s3:8333"  # signed URLs for other modules' workers, never returned to clients
     aws_access_key: str
     aws_secret_key: str
     s3_bucket: str
@@ -82,6 +83,10 @@ class Settings(BaseSettings):
     scan_concurrency: int = 10
    
     model_config = ConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @property
+    def presign_expiry_seconds(self) -> int:
+        return _parse_duration_seconds(self.lakefs_pre_signed_expiry)
 
     @property
     def presign_url_ttl(self) -> int:

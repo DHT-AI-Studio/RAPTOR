@@ -156,8 +156,8 @@ token = check("POST /sso/login",
     lambda: client.login())
 print(f"  token: {client._token[:40]}..." if client._token else "  no token")
 
-# logout 需要 browser cookie，預期回 400/422，算作已知行為
-check_expected("POST /sso/logout (no cookie)", lambda: client.logout(), {400, 401, 422})
+# logout is bearer-only now (VIE01-438) -- no cookie needed; expect 200
+check_expected("POST /sso/logout (bearer only)", lambda: client.logout(), {200})
 
 client.login()   # 重新取得 token
 
@@ -469,7 +469,7 @@ if dsar:
 check("GET /gdpr/audit-log/my",
     lambda: client.get_gdpr_audit_log_mine())
 
-export_job = check("GET /gdpr/export",
+export_job = check("POST /gdpr/export",
     lambda: client.request_gdpr_export())
 if export_job:
     job_id = export_job.get("job_id")

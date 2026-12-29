@@ -1,8 +1,8 @@
 -- PRIV-X4 / VIE01-358: Legal Holds and Erasure Exceptions (Module 33)
 --
 -- 002_gdpr.sql defines this table for fresh volumes; this file applies the
--- same, idempotent DDL to an existing deployment. Apply manually:
--- `psql -h $POSTGRES_HOST -U $POSTGRES_USER -f 010_gdpr_legal_hold.sql`
+-- same, idempotent DDL to an existing deployment.
+-- Applied on a fresh volume and again on every deploy (postgres-migrate); keep every statement re-runnable.
 -- Module 33 also runs this DDL at start-up (app/services/legal_hold_state.py),
 -- so an erasure never fails on a missing table.
 

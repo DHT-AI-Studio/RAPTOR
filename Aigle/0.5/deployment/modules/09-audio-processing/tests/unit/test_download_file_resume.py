@@ -150,3 +150,25 @@ async def test_download_file_cleans_up_and_raises_after_exhausting_retries(tmp_p
         )
     assert len(fake_session.presigned_get_calls) == 3
     assert list(tmp_path.iterdir()) == []  # partial file cleaned up, not left behind
+
+
+@pytest.mark.asyncio
+async def test_download_file_asks_module_04_for_an_internal_url(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_client, "TEMP_FILE_DIR", str(tmp_path))
+    metadata_params = []
+
+    class _Session(_FakeSession):
+        def get(self, url, headers=None, params=None):
+            if url == self.metadata_url:
+                metadata_params.append(params)
+                return _FakeResp(200, json_body={"primary_file": {"url": self.presigned_url}})
+            return _FakeResp(200, chunks=[b"data"])
+
+    fake_session = _Session(metadata_url="http://asset/filedownload/x/v1", presigned_url="http://presigned/x")
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda *a, **kw: fake_session)
+
+    await api_client.SeaweedFSClient().download_file(
+        download_url="http://asset/filedownload/x/v1",
+        download_headers={}, download_params={"return_file_content": "false"}, filename="f.bin",
+    )
+    assert metadata_params == [{"return_file_content": "false", "internal": "true"}]

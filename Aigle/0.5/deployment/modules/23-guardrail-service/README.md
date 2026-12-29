@@ -12,7 +12,7 @@
 | LLM-judged policy check | `/policy/check/llm/*` | 與 `/guard/check/*` 相同的多模型派送方式，但每個模型拿到的是當前啟用 policy 的內容作為自己的 prompt，而非固定的 guard prompt |
 | detector checker | `/guardrail/check/*` | 依照當前啟用 policy 的 regex + Llama-Guard detector 規則進行檢查；同時也負責違規稽核紀錄（audit log）與全域開關 |
 
-呼叫端應該使用的是 **policy-aware check**（GRD-X1），兩者跑的是同一套判定（`app/services/policy_check_service.py`，把上述三者串成一條流程並套用啟用中的 policy）：
+呼叫端應該使用的是 **policy-aware check**，兩者跑的是同一套判定（`app/services/policy_check_service.py`，把上述三者串成一條流程並套用啟用中的 policy）：
 - `POST /guardrail/policy/decide`：canonical decision API，**呼叫端的正式整合點**，回傳 `allow | redact | warn | block`。
 - `/api/v0.2/check/*`：同一套判定，但回應維持 `/guard/check/*` 的 `CheckResponse` 格式；保留給需要該格式或需要檢查多輪對話（conversation）的情境。
 
@@ -22,7 +22,7 @@
 
 > **提醒：** `app/routers/proxy_openai.py`（`POST /v1/chat/completions`，同一套 confidence-based proxy 的 OpenAI 相容版本）雖然存在於程式碼中，但**並未掛載**於 `app/main.py`— 目前是死碼（dead code），並非實際可用的端點。
 
-> **實際部署狀態：** Module 07、13、35、12 都呼叫 `POST /guardrail/policy/decide`（GRD-X1）。沒有啟用中的
+> **實際部署狀態：** Module 07、13、35、12 都呼叫 `POST /guardrail/policy/decide`。沒有啟用中的
 > policy 時，decide 使用各 guard 模型固定的 guard prompt，所以判斷靠的是 guard 模型自己內建的能力。要開幾個 guard model 由 root
 > `.env` 的 `GUARD_MODEL`/`GUARD_MODEL_2`/`GUARD_MODEL_3` 決定（留空 `_2`/`_3` 就是單模型），多模型意見不一致時依 `GUARD_CONFLICT_STRATEGY` 決定結果。
 
@@ -84,7 +84,7 @@ Guard 模型與 proxy 模型的檢查會同時進行，Ollama 連不到時啟動
 |---|---|---|
 | `OLLAMA_URL` | `OLLAMA_URL` | 所有 guard/proxy/signal-extraction 模型所在的 Ollama 伺服器位址 |
 | `GUARDRAIL_REQUEST_TIMEOUT` | `REQUEST_TIMEOUT` | 呼叫 Ollama 的 HTTP 逾時秒數 |
-| `LOG_LEVEL` | `LOG_LEVEL` | Python logging 等級 |
+| `LOG_LEVEL` | `GUARDRAIL_LOG_LEVEL`，未設時 `LOG_LEVEL` | Python logging 等級。任何等級（包含 `DEBUG`）都不會記錄週期性的例行日誌：成功的 `GET /health`、`GET /metrics` access log，`/health` 呼叫 Ollama 的成功 `GET …/api/tags` httpx 日誌，以及 `httpcore`/`hpack`/`aiokafka`/`asyncio` 等傳輸層函式庫的連線細節（固定 WARNING）。失敗的請求照常記錄；`DEBUG` 只影響 `app.*` 的應用程式日誌（例如 `[service-auth]`）。啟動時記錄一行 `[service-auth] enabled: …` 或 `disabled …` |
 | `TIMEZONE` | `TZ` | log 時間戳記（含違規紀錄的 log）所用的時區，IANA 名稱，預設 `Asia/Taipei`。啟動時寫入 `os.environ["TZ"]` 並呼叫 `time.tzset()`；app 讀取 `TIMEZONE`，沒有時改讀 `TZ`。名稱無效時記錄 WARNING 並改用 `Asia/Taipei` |
 | `PORT_GUARDRAIL_SERVICE` | — | app 容器發布的主機連接埠，只綁定在 `INTERNAL_BIND_IP`（根目錄 `.env`，預設 `127.0.0.1`；容器內部固定監聽 `8026`） |
 | `DOCKER_NETWORK` | — | 此服務加入的外部 Docker network 名稱 |
@@ -101,11 +101,81 @@ Guard 模型與 proxy 模型的檢查會同時進行，Ollama 連不到時啟動
 | `REDIS_HOST` / `_PORT` / `_PASSWORD`,`REDIS_DB` 固定寫死 `0` | 同左 | module 02 共用 Redis 的連線資訊,由統一 `.env` 提供 |
 | `GR_DEFAULT_ENABLED` | `GR_DEFAULT_ENABLED` | 當 Redis 中的 `guardrail:enabled` 鍵值尚不存在時，冷啟動所寫入的預設值 |
 
+## 服務間認證
+
+Module 23 可要求呼叫者出示服務 token，並**交給 raptor-keycloak-api 驗證**（`GET /admin/keycloak/client/authenticate`），回應 `"authenticated": true` 才放行。Module 23 自己不驗簽、不讀 JWKS。**預設關閉**（`SERVICE_AUTH_ENABLED=false`），關閉時行為與先前完全相同。
+
+流程：
+
+1. Module 07 啟動時以管理員身分呼叫 `POST /admin/keycloak/client` 建立 client `svc-07-aiml`（secret 為 `openssl rand -hex 32`，存放於 07 的 `service_auth` volume，詳見下方）。
+2. 07 每次呼叫 Module 23 前，用 Client ID / Secret（HTTP Basic）向 `GET /admin/keycloak/client/token` 取得 token（快取至到期前 30 秒），帶 `Authorization: Bearer <token>`；收到 401 時重新取得 token 重試一次。
+3. Module 23 把該 token 以 Bearer 轉給 `GET <SERVICE_AUTH_VERIFY_URL>?realm_name=dhtsolution`，只有 HTTP 200 且 `authenticated` 為 `true` 才放行。
+
+目前的呼叫者各自建立自己的 client（做法相同）：Module 07 → `svc-07-aiml`、Module 13 → `svc-13-api-gateway`、Module 15（chat-service，LLM 呼叫走本模組的 `/v1` proxy）→ `svc-15-chat`（secret 存放於 15 的 `chat_service_auth` volume）。啟用 `SERVICE_AUTH_ENABLED=true` 並設定允許清單時，三者都要列入 `SERVICE_AUTH_ALLOWED_CLIENTS`（`svc-15-chat` 不需要管理路由，不要加進 `ADMIN_ALLOWED_CLIENTS`）。
+
+| 變數 | 說明 |
+|---|---|
+| `SERVICE_AUTH_ENABLED` | `true` 才啟用。啟用但 `SERVICE_AUTH_VERIFY_URL` 為空時，服務**拒絕啟動**（fail closed） |
+| `SERVICE_AUTH_VERIFY_URL` | 預設 `http://raptor-keycloak-api:8800/admin/keycloak/client/authenticate` |
+| `SERVICE_AUTH_ALLOWED_CLIENTS` | 選填。逗號分隔的 client id 允許清單（用驗證回應的 `client_id` 比對）；留空＝任何通過驗證的服務身分都可呼叫 |
+| `SERVICE_AUTH_CACHE_SECONDS` | 驗證通過的結果快取秒數（預設 30，且不超過 token 剩餘壽命；以 token 的 SHA-256 為 key，token 本身不保存；`0`＝不快取）。失敗結果不快取 |
+
+| 情況 | 回應 |
+|---|---|
+| 沒有 `Authorization: Bearer`、格式錯誤，或 keycloak-api 回 401（過期、簽章/issuer 不符…）、`authenticated` 不是 `true` | `401`（附 `WWW-Authenticate: Bearer`） |
+| keycloak-api 回 403（有效 token 但不是 service-account token，例如終端使用者 token），或 client 不在 `SERVICE_AUTH_ALLOWED_CLIENTS` | `403` |
+| keycloak-api 連不上、逾時、5xx 或回應格式不對 | `503`（**fail closed**，絕不放行） |
+| `/health`、`/metrics`、`/`、`/docs`、`/redoc`、`/openapi.json` | 不需憑證（健康檢查與 Prometheus 使用；`/health` 不暴露任何 guardrail 功能）。僅精確比對路徑 |
+
+**注意**：透過 `POST /admin/keycloak/client` 建立的 client 沒有 audience mapper，因此不再檢查 `aud`；信任來自 keycloak-api 對簽章、issuer、有效期與 service-account 身分的檢查，加上選填的允許清單（建議設為 `svc-07-aiml,svc-13-api-gateway,svc-15-chat` 以限制呼叫者）。
+
+**管理路由的雙重身分（dual identity）**：`/guardrail/policies*`、`/guardrail/{policy_id}`、`/guardrail/system/*` 除了服務 token 之外，**同一個請求**還必須帶上操作者本人的使用者 token（實作於 `app/core/user_auth.py`，只要 `SERVICE_AUTH_ENABLED=true` 就啟用）：
+
+```
+Authorization:        Bearer <服務 token，例如 svc-13-api-gateway>
+X-User-Authorization: Bearer <使用者 JWT（gateway 轉送呼叫者自己的 token）>
+```
+
+1. 服務身分必須在 `ADMIN_ALLOWED_CLIENTS`（預設 `svc-13-api-gateway`；`svc-07-aiml` 只需 `/guardrail/policy/decide`，不得呼叫管理路由）。
+2. 使用者 token 交給 `GET <USER_AUTH_VERIFY_URL>`（預設 `http://raptor-keycloak-api:8800/admin/keycloak/user/authenticate`）驗證簽章、有效期、issuer，且必須**不是** service-account token。
+3. 驗證回傳的 realm roles 必須包含 `ADMIN_ROLE`（預設 `guardrail-admin`）。
+
+缺少或格式錯誤的 `X-User-Authorization`、無效 token → `401`；沒有該角色、把服務 token 放在使用者欄位、或服務不在 `ADMIN_ALLOWED_CLIENTS` → `403`；keycloak-api 不可用 → `503`（fail closed）。因此單靠外洩的服務 token、或一般使用者（`user_basic`），都無法修改 policy 或關閉 guardrail。Module 13 的 proxy 也先自行檢查 `guardrail-admin`（快速拒絕）。檢查類路由（`/guardrail/policy/decide`、`/policy/check/*`、`/guard/*` …）仍只需服務 token。
+
+**從 `/docs` 測試**：`/docs` 本身不需憑證，但啟用服務驗證後，"Try it out" 若沒帶 token 會得到 `401`。點右上角 **Authorize**（`app/core/openapi_security.py`）：
+- `ServiceToken`：貼上服務 token（不含 `Bearer`）。例如 `docker exec raptor-api-gateway-<version> cat /app/service-auth/client-secret` 取得 secret，再 `curl -u svc-13-api-gateway:<secret> http://<host>:8800/admin/keycloak/client/token`。
+- `AdminUserToken`（僅管理路由）：以具有 `guardrail-admin` 的使用者（`dht_developer` 啟動時即被授予）呼叫 `POST http://<host>:8800/SSO/login`，貼上 `Bearer <access_token>`（含 `Bearer`）。
+
+Swagger 會記住已輸入的 token（僅存在本機瀏覽器）。這只是 schema 宣告，實際驗證邏輯不變。
+
+**Module 07 的設定**（`07-ai-ml-services`，實作於 `src/api/service_identity.py` 與 `guardrail_hook.py`）：
+
+- `PERMANENT_MASTER_ADMIN_USER` / `PERMANENT_ADMIN_PASSWORD`（統一 `.env`）：**僅用於啟動時建立 client**。⚠ 這是 Keycloak master 管理員帳密，07 一旦被入侵就等同 Keycloak 管理權限被取得；若要降低風險，可改用權限較小的專用帳號或一次性 init 容器。
+- `SERVICE_AUTH_CLIENT_ID`（預設 `svc-07-aiml`）、`KEYCLOAK_API_URL`（預設 `http://raptor-keycloak-api:8800`）、`KEYCLOAK_REALM`（預設 `dhtsolution`）。
+- secret：優先用環境變數 `SERVICE_AUTH_CLIENT_SECRET`（留空即可）→ 否則讀 `service_auth` volume（`/app/service-auth/client-secret`，權限 `0600`）→ 都沒有則以 `openssl rand -hex 32` 產生並**先寫入 volume 再**建立 client。不寫死、不入版控、不記錄於 log。
+- 重啟時 client 已存在（409）視為正常。**若 volume 被清掉但 client 還在**，07 會記錄 ERROR：到 Keycloak 刪除 `svc-07-aiml` 後重啟 07，或把已知的 secret 設進 `SERVICE_AUTH_CLIENT_SECRET`（目前沒有更新 secret 的端點）。
+- 建立 client 失敗（例如 keycloak-api 尚未啟動）不會擋住 07 啟動：先試一次，失敗則在背景重試約 2 分鐘；期間呼叫 Module 23 不帶憑證（fail-open，07 的推論不受影響）。
+
+撤銷：在 Keycloak 停用 client／重設 secret（已發出的 token 最長 5 分鐘內失效），緊急時從允許清單移除並重啟 Module 23，或設 `SERVICE_AUTH_VERIFY_URL` 無法連線（會 fail closed）。
+
+**排查 401 / 503**（在 `.env` 設 `GUARDRAIL_LOG_LEVEL=DEBUG` 即可同時打開 Module 07 的 guardrail hook、Module 13 的 guardrail middleware / service identity，以及 Module 23 的 `LOG_LEVEL`；容器都要重建，Module 23 的程式碼改過時要重新 build image；不會記錄 token 或 secret）：
+
+| 看到的 log | 意義 |
+|---|---|
+| 23：`denied 401 …: missing credentials` | 呼叫端**完全沒帶** `Authorization`。看 07 的 `[service-identity]` 與 `[guardrail] service auth not ready (missing: …)`：通常是 `PERMANENT_ADMIN_PASSWORD` 沒設、`service_auth` volume 不可寫，或 keycloak-api 還沒起來 |
+| 07：`client svc-07-aiml exists in Keycloak but rejects the stored secret` | volume 被重建但 client 仍在；見上方說明 |
+| 23：`keycloak-api said 401: <detail>` + token 的 `iss/azp/exp` | keycloak-api 拒絕該 token；`detail` 會說明原因（`token expired`、`issuer mismatch`、`invalid token`…） |
+| 23：`keycloak-api said 403` | token 有效但不是 service-account token |
+| 23：`verifier unreachable` / `denied 503` | 連不到 `SERVICE_AUTH_VERIFY_URL`（容器網路、keycloak-api 未啟動） |
+| 23：`denied 403 … service not authorized` + `not in the allowlist` | client 不在 `SERVICE_AUTH_ALLOWED_CLIENTS` |
+
+範圍說明：此版本只接受**服務** token；終端使用者 JWT 會得到 403。目前出示 token 的呼叫者：Module 07 的 guardrail hook（`svc-07-aiml`）與 Module 13 api-gateway（`svc-13-api-gateway`：GuardrailMiddleware 的 decide 呼叫，以及 `/guardrail/*`、`/moderation/*` proxy；proxy 不再轉送使用者的 `Authorization`，改用 gateway 自己的 service token，使用者身分已在 gateway 驗證：`/guardrail/*` 只看 JWT + `/auth/permission`（UMA），`/moderation/*` 另需 `moderation-admin`）。兩者都在啟動時經 raptor-keycloak-api 建立自己的 client，並需列在 `SERVICE_AUTH_ALLOWED_CLIENTS`。其餘呼叫者（09、11、12、15、21、34、35、36）在改版前請維持 `SERVICE_AUTH_ENABLED=false`。
+
 ## API 參考
 
 ### `/guard/check/*` — 原始 guard-model 分類（deprecated）
 
-> **Deprecated（GRD-X1）**：這組端點只使用固定的 guard prompt，**不會套用啟用中的 policy**。
+> **Deprecated**：這組端點只使用固定的 guard prompt，**不會套用啟用中的 policy**。
 > - 請改呼叫 `POST /guardrail/policy/decide`：請求加上 `direction`，回應改為 `decision`（`allow | redact | warn | block`），不再是 `safe` 與 `categories`，呼叫端要改依 `decision` 處理。
 > - decide 只接受單一訊息，所以 `conversation` 改用格式相同的 `/api/v0.2/check/conversation`。
 > - `input`、`output`、`conversation` 的回應會帶 `X-Deprecated: true`，以及 `Link: <successor>; rel="successor-version"` header，OpenAPI 中也標記為 deprecated。
@@ -161,7 +231,7 @@ Guard 模型與 proxy 模型的檢查會同時進行，Ollama 連不到時啟動
    - 沒有啟用中 policy 時，`policy_id` 為 `NULL`。
    - `/conversation` 的 `direction` 一律記為 `conversation`。
 
-### `POST /guardrail/policy/decide` — canonical policy-aware decision（GRD-X1）
+### `POST /guardrail/policy/decide` — canonical policy-aware decision
 
 **用途**：對一段輸入或輸出給出單一判定 `allow | redact | warn | block`，是呼叫端的正式整合點，取代 `/guard/check/input` 與 `/guard/check/output`。Module 07、13、35、12 都呼叫本端點。
 
@@ -176,7 +246,7 @@ Guard 模型與 proxy 模型的檢查會同時進行，Ollama 連不到時啟動
 | `module` | | 呼叫端模組，寫入稽核紀錄 |
 | `request_id` | | 請求 ID；未提供時自動產生 UUID |
 | `user_id`、`session_id` | | 只用於稽核：`user_id` 以 SHA-256 存成 `actor_id_hash`；`session_id` 記在 `metadata.session_id` |
-| `modality` | | CM-1 內容類型：`text` 或 `transcript`。提供時回應多一個 `moderation` 欄位（見下方） |
+| `modality` | | 內容類型：`text` 或 `transcript`。提供時回應多一個 `moderation` 欄位（見下方） |
 
 **回應**：
 
@@ -191,7 +261,7 @@ Guard 模型與 proxy 模型的檢查會同時進行，Ollama 連不到時啟動
   - 不受 policy 影響：policy 把某個類別設為 `allow` 時，`decision` 是 `allow`，但 `categories` 仍會列出該類別。Module 12 的 PII 掃描就是用它判斷是否命中 S7。
   - guard 判定 safe，或 guardrail 關閉時為 `[]`。
 - `moderation`：只在請求有 `modality` 時出現；沒有 `modality` 時回應就是上面七個欄位，與先前相同。
-  - 把 `categories` 的 S-code 對應到 CM-1 的 moderation 分類（`nsfw` / `violence` / `hate` / `self_harm`），套用該 modality 的 `decision`。格式與圖片 guard 的 `moderation` 相同（見「圖片 guard 的 `moderation` 回應」），只是沒有 `score` / `threshold`。
+  - 把 `categories` 的 S-code 對應到 moderation 分類（`nsfw` / `violence` / `hate` / `self_harm`），套用該 modality 的 `decision`。格式與圖片 guard 的 `moderation` 相同（見「圖片 guard 的 `moderation` 回應」），只是沒有 `score` / `threshold`。
   - 使用的 moderation 區塊來自本次判定所用的同一個 policy；該 policy 沒有 moderation 區塊時用內建預設值（`source: default`）。
   - 只是附加資訊：`decision` 仍由 policy 的 `categories` 決定，兩者可能不同（例如 moderation 把 `violence` 設為 `warn`，但 S1 的 decision 是 `block`）。
   - guardrail 全域開關關閉時為 `null`（沒有做任何檢查）。
@@ -242,7 +312,7 @@ curl -s -X POST http://raptor-guardrail-service:8026/guardrail/policy/decide \
 
 | 端點 | 用途 |
 |---|---|
-| `POST /guardrail/policy/decide` | canonical policy-aware decision（GRD-X1），見上一節 |
+| `POST /guardrail/policy/decide` | canonical policy-aware decision，見上一節 |
 | `GET /guardrail/coverage` | coverage matrix，見上一節 |
 | `POST /guardrail/check/input`、`/guardrail/check/output` | 依照當前啟用 policy 的 `input_guardrail`/`output_guardrail` 規則，進行 regex + Llama-Guard detector 檢查 |
 | `POST /guardrail/prompt_test` | 除錯工具 — 直接將 prompt 送給指定的 Ollama 模型，不涉及任何 guard prompt 或 policy |
@@ -279,12 +349,12 @@ curl -s -X POST http://raptor-guardrail-service:8026/guardrail/policy/decide \
   - `outcome`：`allow`、`block` 或 `redact`。`warn`、`flag` 這類沒有對應 outcome 的判定記為 `allow`，原始判定寫在 `metadata.decision`。
   - `resource_id`：`request_id`；沒有 `request_id` 時用 `session_id`。
   - `policy_version`。
-  - `retention_days`：預設 `90`，由 `GUARDRAIL_AUDIT_RETENTION_DAYS` 設定（GRD-X4）。
+  - `retention_days`：預設 `90`，由 `GUARDRAIL_AUDIT_RETENTION_DAYS` 設定。
   - `metadata`：`decision`、`direction`、`category`、`caller_module`、`policy_id`、`session_id`。
-- **`guardrail_violations`**：`GET /guardrail/violations` 讀取的表，新增 `event_id` 欄位，API 回應中也會帶出。`event_id` 是指向 `audit_events` 的 foreign key（`ON DELETE SET NULL`，GRD-X4）：清掉 audit event 時，violation 那筆保留、只是不再關聯，兩張表仍可各自依保存期限清理。
+- **`guardrail_violations`**：`GET /guardrail/violations` 讀取的表，新增 `event_id` 欄位，API 回應中也會帶出。`event_id` 是指向 `audit_events` 的 foreign key（`ON DELETE SET NULL`）：清掉 audit event 時，violation 那筆保留、只是不再關聯，兩張表仍可各自依保存期限清理。
 
 **隱私最小化**：
-- **不保存原文**：受檢文字（regex redact 之後送進模型的那份）只以 SHA-256 存在 `audit_events.content_hash`。`guardrail_violations` 沒有 `content` 欄位（GRD-X4）：要比對同一段文字，經 `event_id` 查 `audit_events.content_hash`。
+- **不保存原文**：受檢文字（regex redact 之後送進模型的那份）只以 SHA-256 存在 `audit_events.content_hash`。`guardrail_violations` 沒有 `content` 欄位：要比對同一段文字，經 `event_id` 查 `audit_events.content_hash`。
 - **服務日誌也不寫原文**：日誌只記受檢文字的長度與 SHA-256 前 12 碼（`len=42 sha=3f9a1c…`，見 `app/core/log_safe.py`），前 12 碼可對回 `audit_events.content_hash`。
 - `user_id` 只以 SHA-256 存成 `actor_id_hash`。
 - 舊資料：啟動時會刪除 `guardrail_violations.content` 欄位，之前留下的原文一併清除。
@@ -394,7 +464,7 @@ curl -s http://localhost:8023/guardrail/system/status   # → "proxy_mounted": t
 |---|---|---|---|
 | `image` | 檔案 | 必填 | 圖片（JPEG / PNG / WEBP 等） |
 | `prompt` | 文字 | 選填 | 圖片附帶的使用者文字；省略時預設為 `"Check this image for unsafe content."` |
-| `modality` | 文字 | 選填 | `image` 或 `video_frame`（CM-1）。有帶時回應多一個 `moderation` 欄位，見〈內容審核分類〉 |
+| `modality` | 文字 | 選填 | `image` 或 `video_frame`。有帶時回應多一個 `moderation` 欄位，見〈內容審核分類〉 |
 
 回應：
 
@@ -417,7 +487,7 @@ curl -s http://localhost:8023/guardrail/system/status   # → "proxy_mounted": t
 | 欄位 | 型別 | 必填 | 說明 |
 |---|---|---|---|
 | `image` | 檔案 | 必填 | 圖片（JPEG / PNG / WEBP 等） |
-| `modality` | 文字 | 選填 | `image` 或 `video_frame`（CM-1）。有帶時回應多一個 `moderation` 欄位，見〈內容審核分類〉 |
+| `modality` | 文字 | 選填 | `image` 或 `video_frame`。有帶時回應多一個 `moderation` 欄位，見〈內容審核分類〉 |
 
 回應：
 
@@ -640,7 +710,7 @@ python scripts/seed_default_policy.py --url http://localhost:8023
 
 `parse_standard_policies()` 是一個 **best-effort、絕不拋出例外**的解析器：只要內容不是合法 JSON、不是非空陣列，或陣列中任一元素驗證失敗（缺少必填欄位、`severity`/`decision` 值不合法），就會回傳 `None` 而非拋出錯誤。呼叫端會將 `None` 視為「不是 Standard Policy Format」，進而退回成把內容當成一般文字/YAML system prompt 逐字使用 — 因此既有的純文字 policy 仍能維持原本行為不受影響，只有真正通過驗證、符合此格式的內容，才會觸發上述的逐模型轉譯。
 
-## 內容審核分類（Moderation Taxonomy，CM-1）
+## 內容審核分類（Moderation Taxonomy）
 
 v0.5 的內容審核類別，以及每種內容（modality）各自的判定方式。定義在 Standard Policy 的 `moderation` 區塊裡，與一般 policy 一樣上傳、啟用、分版本。內建預設值在 `app/services/default_moderation.py`。
 
@@ -655,7 +725,7 @@ v0.5 的內容審核類別，以及每種內容（modality）各自的判定方�
 
 - 不屬於審核類別的 S-code（S2、S5、S6、S7、S8、S13、S14）照舊交由 `/guardrail/policy/decide` 依各 S-code 的 `decision` 處理。
 - `dangerous` 同時對應 `violence` 與 `self_harm`：一張 `dangerous` 分數高的圖會兩類都被標記。
-- **已知缺口**：圖片的 `hate` 只能由 Llama Guard 3 Vision 判斷（ShieldGemma 2 判不了）；CM-2 實測 Llama Guard 3 Vision 用在入庫圖片並不可靠。判不了的類別會列在回應的 `not_covered`，不會被當成「安全」。
+- **已知缺口**：圖片的 `hate` 只能由 Llama Guard 3 Vision 判斷（ShieldGemma 2 判不了）；實測 Llama Guard 3 Vision 用在入庫圖片並不可靠。判不了的類別會列在回應的 `not_covered`，不會被當成「安全」。
 
 ### 各 modality 的判定方式
 
@@ -668,8 +738,8 @@ v0.5 的內容審核類別，以及每種內容（modality）各自的判定方�
 
 - ShieldGemma 2 每個 policy 給一個機率：某類別的分數是它對應 policy 中最高的那個，**分數 ≥ threshold** 即標記。
 - Llama Guard 3 只給 S-code、不給分數，所以 `text` / `transcript` 沒有 threshold；Llama Guard 3 Vision 也一樣，回報到對應 S-code 即標記。
-- 預設 threshold 0.5 等同 CM-1 之前圖片 guard 的判定（`unsafe_probability > safe_probability`）。這是起始值，尚未以實際資料調校。
-- `decision` 沿用 Standard Policy 的 `allow | warn | review | block`。多個類別被標記時取最嚴重者。入庫流程（CM-2 圖片、CM-3 影片）只記錄結果、不擋。
+- 預設 threshold 0.5 等同先前圖片 guard 的判定（`unsafe_probability > safe_probability`）。這是起始值，尚未以實際資料調校。
+- `decision` 沿用 Standard Policy 的 `allow | warn | review | block`。多個類別被標記時取最嚴重者。入庫流程（圖片、影片）只記錄結果、不擋。
 - 預設的 `text` decision 與預設 S1–S13 policy 一致，因此啟用內建的 moderation policy 不會改變文字判定結果（有 unit test 檢查）。
 - 圖片 guard（`/infer/*`）帶 `modality=image|video_frame` 時套用 `image` / `video_frame` 的設定；`/guardrail/policy/decide` 帶 `modality=text|transcript` 時套用 `text` / `transcript` 的設定（回應的 `moderation` 欄位）。兩者都只附加判定結果，不改變原本的回應。
 
@@ -756,7 +826,7 @@ python -m pytest tests/unit/
 - policy-aware check 的共用假物件（開關、啟用中 policy、guard model、稽核寫入）在 `tests/unit/conftest.py` 的 `policy_env` fixture。
 - CI 會對有 `tests/unit/` 目錄的模組自動執行 `python -m pytest tests/unit/`（見 `.github/workflows/ci.yml`）。
 
-**Load test**（GRD-X1：100 並發、p95 ≤ 200 ms）：`tests/load/locustfile.py`。它需要實際運行中的服務與 guard model，**不在 CI 中執行**；執行方式見 `tests/load/README.md`。
+**Load test**（目標：100 並發、p95 ≤ 200 ms）：`tests/load/locustfile.py`。它需要實際運行中的服務與 guard model，**不在 CI 中執行**；執行方式見 `tests/load/README.md`。
 
 ## 專案目錄結構
 

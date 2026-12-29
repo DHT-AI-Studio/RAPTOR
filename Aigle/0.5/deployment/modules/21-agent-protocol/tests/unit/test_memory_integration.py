@@ -270,7 +270,7 @@ def test_media_ref_regex_matches_extensions_and_asset_path():
 
 def test_prompt_includes_memory_block_when_present():
     prompt = assemble_grounded_prompt(
-        question="Q", top_chunks=[], graph_context="", doc_sources=[],
+        question="Q", top_chunks=[], graph_context="",
         memory_context="[preference] 偏好繁體中文",
     )
     assert "USER MEMORY" in prompt
@@ -281,9 +281,21 @@ def test_prompt_includes_memory_block_when_present():
 
 def test_prompt_omits_memory_block_when_empty():
     prompt = assemble_grounded_prompt(
-        question="Q", top_chunks=[], graph_context="", doc_sources=[],
+        question="Q", top_chunks=[], graph_context="",
     )
     assert "USER MEMORY" not in prompt
+
+
+def test_prompt_names_each_chunk_by_its_source_title_and_never_carries_urls():
+    chunks = [{"doc_id": "a" * 64, "score": 0.9, "content": "c1", "asset_path": "video/mp4/one",
+               "storage_uri": "https://s3.example/one?X-Amz-Signature=abc"},
+              {"doc_id": "b" * 64, "score": 0.8, "content": "c2", "asset_path": "video/mp4/two\nlines"},
+              {"doc_id": "c" * 64, "score": 0.7, "content": "c3"}]
+    prompt = assemble_grounded_prompt(question="Q", top_chunks=chunks, graph_context="")
+    assert "[Chunk 1 | source: one | score=0.900]\nc1" in prompt
+    assert "[Chunk 2 | source: two lines | score=0.800]\nc2" in prompt
+    assert f"[Chunk 3 | source: {'c' * 64} | score=0.700]\nc3" in prompt
+    assert "https://" not in prompt and "DOCUMENT SOURCES" not in prompt and "a" * 64 not in prompt
 
 
 # ── mode=tool session_id threading (smolagents_host) ───────────────────────────

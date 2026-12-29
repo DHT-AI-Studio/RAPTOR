@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from raptor_tracing import init_tracing
 
 from app.adapters.doc12_adapter import Doc12Adapter
 from app.agent.orchestrator import DocAgentOrchestrator
@@ -65,10 +66,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="DocAgent",
-    version="1.0.0",
+    version="0.5.1",
     description="DA-09a — Document AI Agent: classify, extract, summarize, compare, qa, parse_table, search",
     lifespan=lifespan,
 )
+init_tracing(app, "doc-processing-agent")
 
 app.include_router(docagent_router)
 
@@ -80,7 +82,7 @@ async def health() -> dict:
     return {
         "status": "ok",
         "service": "doc-processing-agent",
-        "version": "1.0.0",
+        "version": "0.5.1",
         "dependencies": {
             "module12_sync_api": "ok" if m12_ok else "unavailable",
         },

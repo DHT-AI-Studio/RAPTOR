@@ -3,7 +3,7 @@
 # names and addresses clients use to reach Keycloak and the gateway. For rehearsals only -- a deployment
 # that other machines use should get a certificate from a real CA (see README.md, "TLS for Keycloak and
 # the gateway"). Output: tls/certs/ (git-ignored).
-#   bash tls/make_certs.sh <name-or-ip> [<name-or-ip> ...]      e.g. bash tls/make_certs.sh 192.168.1.20 raptor.lan
+#   bash tls/make_certs.sh <name-or-ip> [<name-or-ip> ...]      e.g. bash tls/make_certs.sh 203.0.113.20 raptor.lan
 # Clients must trust certs/ca.pem: Claude Code through NODE_EXTRA_CA_CERTS, browsers through their
 # certificate store.
 set -euo pipefail

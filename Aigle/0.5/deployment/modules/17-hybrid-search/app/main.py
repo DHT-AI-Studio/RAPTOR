@@ -57,7 +57,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Hybrid Search API",
     description="OpenSearch + Qdrant Hybrid Search API",
-    version="1.0.0",
+    version="0.5.1",
     lifespan=lifespan
 )
 Instrumentator(

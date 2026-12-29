@@ -19,9 +19,12 @@ Provide m_type for a direct lookup. Omit it to auto-detect across all media type
 """
 
 
+_MEDIA_TYPES = ("document", "video", "image", "audio")
+
+
 def _extract_payload(data: dict) -> dict:
-    """The processing entry may be wrapped as {value:{...}} (cache/{m_type} path)
-    or be the payload dict itself (cache/all scan). Return the inner payload."""
+    """The processing entry is wrapped as {value:{...}} by the cache/{m_type} route; accept a
+    bare payload dict too. Return the inner payload."""
     inner = data.get("value")
     return inner if isinstance(inner, dict) else data
 
@@ -63,7 +66,7 @@ def register(mcp: FastMCP) -> None:
         m_type: Annotated[
             str | None,
             "Media type: 'document', 'video', 'image', or 'audio'. "
-            "Omit to auto-detect (slower — scans all types).",
+            "Omit to auto-detect (tries each media type in turn).",
         ] = None,
         ctx: Context = None,
     ) -> str:
@@ -80,18 +83,22 @@ def register(mcp: FastMCP) -> None:
                     tool_name="raptor_check_status",
                 )
             else:
-                # Scan all types and find the matching correlation_id
-                all_data = await client.get_json(
-                    "/processing/cache/all",
-                    tool_name="raptor_check_status",
-                )
-                cache = all_data.get("data", {})
-                matched = {k: v for k, v in cache.items() if correlation_id in k}
-                if not matched:
+                # BF05-23: GET /processing/cache/all is paginated now, so a job may not be on
+                # its first page. Probe the single-job route for each media type instead --
+                # four bounded lookups, each a 404 unless the job is that type and the caller's.
+                data = None
+                for candidate in _MEDIA_TYPES:
+                    try:
+                        data = await client.get_json(
+                            f"/processing/cache/{candidate}/{correlation_id}",
+                            tool_name="raptor_check_status",
+                        )
+                        break
+                    except MCPToolError as exc:
+                        if exc.status_code != 404:
+                            raise
+                if data is None:
                     raise MCPToolError(f"correlation_id '{correlation_id}' not found in processing cache")
-                # Return the first (and normally only) match
-                key, data = next(iter(matched.items()))
-                data = {"key": key, **data} if isinstance(data, dict) else {"key": key, "value": data}
 
         except Exception as exc:
             await ctx.error(f"raptor_check_status failed: {exc}")

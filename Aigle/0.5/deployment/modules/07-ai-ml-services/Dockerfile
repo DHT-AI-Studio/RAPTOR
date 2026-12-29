@@ -22,7 +22,7 @@ ENV PYTHONUNBUFFERED=1
 # --- 安裝 Python 依賴 ---
 # 使用 requirements.lock.txt 確保版本一致（從 uv.lock 導出）
 # 這確保了與本地開發環境完全相同的依賴版本
-COPY requirements.lock.txt ./
+COPY 07-ai-ml-services/requirements.lock.txt ./
 
 # 安裝 uv 並使用鎖定文件安裝依賴
 # --system: 安裝到系統 Python（Docker 容器中不需要虛擬環境）
@@ -31,7 +31,10 @@ RUN pip install --no-cache-dir uv && \
     uv pip install --system --no-cache -r requirements.lock.txt
 # --- 複製應用程式程式碼 ---
 # 將 src 目錄下的所有內容複製到工作目錄的 src 子目錄中
-COPY ./src ./src
+COPY 07-ai-ml-services/src ./src
+# Shared tracing helper; outside /app so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
 
 # --- 端口暴露 ---
 # 我們的 FastAPI 應用預計在 8010 端口運行

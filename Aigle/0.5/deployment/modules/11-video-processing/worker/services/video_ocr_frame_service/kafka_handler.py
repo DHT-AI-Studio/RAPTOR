@@ -18,6 +18,7 @@ from config import (
 from dotenv import load_dotenv
 from message_utils import MessageBuilder
 from ocr_frame import VideoOCRFrameProcessor
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -61,7 +62,7 @@ class OCRFrameKafkaHandler:
             logger.info(f"{SERVICE_NAME} started, listening for messages...")
             async for message in consumer:
                 try:
-                    await self.handle_message(message, producer)
+                    await consume(message, self.handle_message(message, producer))
                 except Exception as e:  # noqa: BLE001 -- last-resort guard so one malformed message doesn't kill the consumer loop
                     logger.error(f"Error handling message: {e}")
                     
@@ -121,6 +122,13 @@ class OCRFrameKafkaHandler:
             
             ocr_results = processing_result.get("ocr_results", {})
             ocr_detected_count = len([r for r in ocr_results.values() if r.get("text", "")])
+            total_frames = processing_result.get("total_frames", len(ocr_results))
+            ocr_failed_count = processing_result.get("failed_frames", 0)
+            if total_frames and ocr_failed_count == total_frames:
+                logger.error(f"OCR failed for all {total_frames} frames of request {request_id}: "
+                             "no on-screen text was read; the video continues without it")
+            elif ocr_failed_count:
+                logger.warning(f"OCR failed for {ocr_failed_count} of {total_frames} frames of request {request_id}")
             
             # 保存結果到 JSON 檔案
             result_filename = f"ocr_frame_result_{request_id}.json"
@@ -136,14 +144,15 @@ class OCRFrameKafkaHandler:
                 result_file_path=result_file_path,
                 ocr_frames_dir=ocr_frames_dir,
                 total_scenes=len(ocr_results),
-                ocr_detected_count=ocr_detected_count
+                ocr_detected_count=ocr_detected_count,
+                ocr_failed_count=ocr_failed_count,
             )
             
             await producer.send(KAFKA_TOPIC_RESPONSE, response)
             
             logger.info(f"OCR frame processing completed for request: {request_id}")
             logger.info(f"Processed {len(ocr_results)} scenes")
-            logger.info(f"OCR detected text in {ocr_detected_count} scenes")
+            logger.info(f"OCR detected text in {ocr_detected_count} scenes ({ocr_failed_count} frames failed)")
             logger.info(f"Results saved to: {result_file_path}")
             logger.info(f"OCR frames saved to: {ocr_frames_dir}")
             

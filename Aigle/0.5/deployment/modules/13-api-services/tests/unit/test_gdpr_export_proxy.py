@@ -59,10 +59,9 @@ def fake():
 client = TestClient(app)
 
 
-@pytest.mark.parametrize("method", ["GET", "POST"])
-def test_self_export_starts_a_job_for_the_jwt_sub(fake, method):
-    r = client.request(method, f"{GDPR_PREFIX}/export",
-                       headers={"Authorization": "Bearer x", "X-User-ID": "someone-else"})
+def test_self_export_starts_a_job_for_the_jwt_sub(fake):
+    r = client.post(f"{GDPR_PREFIX}/export",
+                    headers={"Authorization": "Bearer x", "X-User-ID": "someone-else"})
     assert r.status_code == 200
     assert r.json() == {"job_id": "job-1", "status": "pending"}
     [call] = fake.calls

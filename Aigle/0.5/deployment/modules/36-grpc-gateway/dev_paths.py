@@ -18,7 +18,7 @@ GENERATED_DIR = MODULE_DIR / "generated"
 
 
 def setup() -> None:
-    for p in (MODULE_DIR, GENERATED_DIR, MODULES_DIR / "13-api-services"):
+    for p in (MODULE_DIR, GENERATED_DIR, MODULES_DIR / "13-api-services", MODULES_DIR / "common"):
         if str(p) not in sys.path:
             sys.path.insert(0, str(p))
 

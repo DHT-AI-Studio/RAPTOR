@@ -1,10 +1,10 @@
 """Bearer JWT verification for POST /audio/session/token.
 
 Same approach as Module 13 (app/core/security.py): RS256 signature checked against
-the Keycloak realm's JWKS, where the realm comes from the token's ``iss`` and the
-JWKS is fetched from the internal ``KEYCLOAK_URL`` (the public iss host may not be
-reachable from inside Docker).  ``RT_JWT_PUBLIC_KEY`` (PEM) replaces the JWKS
-lookup for deployments/tests without Keycloak.
+settings.keycloak_realm's JWKS, fetched from the internal ``KEYCLOAK_URL`` (the public iss
+host may not be reachable from inside Docker) -- the realm and the expected issuer are always
+this service's own configuration, never read from the token under verification (VIE01-426).
+``RT_JWT_PUBLIC_KEY`` (PEM) replaces the JWKS lookup for deployments/tests without Keycloak.
 """
 from __future__ import annotations
 
@@ -31,14 +31,7 @@ class KeyProvider:
     async def key_for(self, token: str, refresh: bool = False) -> Any:
         if self._static:
             return self._static
-        try:
-            iss = jwt.decode(token, options={"verify_signature": False}).get("iss", "")
-        except jwt.InvalidTokenError as exc:
-            raise ServiceError(401, "invalid_token", "malformed token") from exc
-        parts = iss.split("/realms/", 1)
-        if len(parts) != 2 or not parts[1]:
-            raise ServiceError(401, "invalid_token", "cannot parse realm from iss")
-        realm = parts[1].split("/")[0]
+        realm = self._settings.keycloak_realm
         url = f"{self._settings.keycloak_url}/realms/{realm}/protocol/openid-connect/certs"
         if not refresh and url in self._jwks:
             return self._jwks[url]
@@ -57,10 +50,14 @@ class KeyProvider:
     async def verify(self, token: str) -> dict[str, Any]:
         options = {"verify_aud": bool(self._settings.jwt_audience)}
         audience: str | None = self._settings.jwt_audience or None
+        issuer = None
+        if not self._static:
+            base = self._settings.keycloak_public_url or self._settings.keycloak_url
+            issuer = f"{base}/realms/{self._settings.keycloak_realm}"
         for refresh in (False, True):
             key = await self.key_for(token, refresh=refresh)
             try:
-                return jwt.decode(token, key, algorithms=["RS256"], audience=audience, options=options)
+                return jwt.decode(token, key, algorithms=["RS256"], audience=audience, issuer=issuer, options=options)
             except jwt.ExpiredSignatureError as exc:
                 raise ServiceError(401, "token_expired", "token expired") from exc
             except jwt.InvalidTokenError as exc:

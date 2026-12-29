@@ -23,6 +23,7 @@ from config import (
 from consent_client import face_consent_denied
 from message_utils import MessageBuilder
 from personal_db_client import build_face_traces_request, write_face_traces
+from raptor_tracing import consume
 
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
 
@@ -59,7 +60,7 @@ class FaceDetectionKafkaHandler:
             logger.info(f"{SERVICE_NAME} started, listening for messages...")
             async for message in consumer:
                 try:
-                    await self.handle_request(message.value, producer)
+                    await consume(message, self.handle_request(message.value, producer))
                 except Exception as e:  # noqa: BLE001 -- last-resort guard so one malformed message doesn't kill the consumer loop
                     logger.error(f"Error handling message: {e}")
         finally:

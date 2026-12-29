@@ -43,11 +43,20 @@ services:
       # run triggers archive-pre on every labeled container reachable via
       # the shared docker.sock, not just its own target.
       - "docker-volume-backup.exec-label=24-arcadedb"
+      # archive-pre keeps only each database's newest zip (the sidecar archives the whole volume,
+      # restore reads only the newest) and drops the backups of a database whose files are gone
+      # (one the server failed to open is unlisted too); a failed listing fails the backup
       - >-
         docker-volume-backup.archive-pre=sh -c '
-        DBS=$$(wget -qO- "http://root:$$ARCADEDB_ROOT_PASSWORD@localhost:2480/api/v1/databases" | sed -n "s/.*\"result\":\[\(.*\)\].*/\1/p" | tr "," "\n" | tr -d "\"");
+        J=$$(wget -qO- "http://root:$$ARCADEDB_ROOT_PASSWORD@localhost:2480/api/v1/databases") || exit 1;
+        case "$$J" in *\"result\"*) ;; *) exit 1;; esac;
+        DBS=$$(echo "$$J" | sed -n "s/.*\"result\":\[\(.*\)\].*/\1/p" | tr "," "\n" | tr -d "\"");
+        for d in /home/arcadedb/backups/*/; do n=$$(basename "$$d");
+        case " $$(echo $$DBS) " in *" $$n "*) ;; *) [ -e "/home/arcadedb/databases/$$n" ] || rm -rf "$$d";; esac; done;
         for db in $$DBS; do
-        wget -qO- --header="Content-Type: application/json" --post-data="{\"language\":\"sql\",\"command\":\"BACKUP DATABASE\"}" "http://root:$$ARCADEDB_ROOT_PASSWORD@localhost:2480/api/v1/command/$$db" > /dev/null;
+        wget -qO- --header="Content-Type: application/json" --post-data="{\"language\":\"sql\",\"command\":\"BACKUP DATABASE\"}" "http://root:$$ARCADEDB_ROOT_PASSWORD@localhost:2480/api/v1/command/$$db" > /dev/null &&
+        { set -- $$(ls -1 /home/arcadedb/backups/$$db/*.zip 2>/dev/null | sort -r); [ $$# -gt 1 ] && shift && rm -f "$$@";
+          for f in /home/arcadedb/backups/$$db/*.zip.sha256; do [ -e "$${f%.sha256}" ] || rm -f "$$f"; done; };
         done'
     networks:
       raptor:
@@ -71,6 +80,11 @@ services:
   arcadedb-backup:
     image: offen/docker-volume-backup:v2.50.0
     container_name: raptor-arcadedb-backup-${RAPTOR_VERSION}
+    # own exec-label too: without it offen silently skips the copy-post hook on itself
+    labels:
+      - "docker-volume-backup.exec-label=24-arcadedb"
+      # a failed seal only warns (as in 01): a failing copy-post fails the run and skips pruning
+      - "docker-volume-backup.copy-post=sh -c 'sh /scripts/backup-seal.sh || echo backup-seal: checksum not recorded >&2'"
     environment:
       EXEC_LABEL: "24-arcadedb"
       BACKUP_CRON_EXPRESSION: ${ARCADEDB_BACKUP_CRON:-0 3 * * *}
@@ -98,6 +112,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - arcadedb_backups:/backup/arcadedb
       - ${BACKUP_LOCAL_ARCHIVE_PATH:-./backup-archive-default}:/archive
+      - ../common/backup/backup-seal.sh:/scripts/backup-seal.sh:ro
     depends_on:
       arcadedb:
         condition: service_healthy

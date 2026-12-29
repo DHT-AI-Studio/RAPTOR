@@ -143,19 +143,24 @@ class ExportOrchestrator:
 
     # ── Job lookup / creation (gdpr_erasure_jobs, type='export') ───────────
 
-    async def create_job(self, user_id: str, requested_by: str) -> ExportJob:
+    async def create_job(self, user_id: str, requested_by: str, status: JobStatus = JobStatus.PENDING,
+                         agent_id: str | None = None) -> ExportJob:
+        """PRIV-X2: status PENDING_CONFIRMATION for an export awaiting its emailed link;
+        agent_id is the authorized agent the request came through."""
         job_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO gdpr_erasure_jobs
-                    (job_id, user_id, requested_at, requested_by, status, store_statuses, type, completed_at, notes)
-                VALUES ($1, $2, $3, $4, $5, $6, 'export', NULL, NULL)
+                    (job_id, user_id, requested_at, requested_by, status, store_statuses, type, completed_at, notes,
+                     agent_id)
+                VALUES ($1, $2, $3, $4, $5, $6, 'export', NULL, NULL, $7)
                 """,
-                job_id, user_id, now, requested_by, JobStatus.PENDING.value, json.dumps({}),
+                job_id, user_id, now, requested_by, status.value, json.dumps({}), agent_id,
             )
-        return ExportJob(job_id=job_id, user_id=user_id, requested_at=now, requested_by=requested_by, status=JobStatus.PENDING)
+        return ExportJob(job_id=job_id, user_id=user_id, requested_at=now, requested_by=requested_by, status=status,
+                         agent_id=agent_id)
 
     async def get_job(self, job_id: str) -> ExportJob | None:
         async with self.pool.acquire() as conn:
@@ -545,4 +550,7 @@ def _row_to_export_job(row: Any) -> ExportJob:
         download_urls=download_urls,
         size_bytes=row["size_bytes"],
         expires_at=row["expires_at"],
+        confirmation_expires_at=row.get("confirmation_expires_at"),
+        confirmed_at=row.get("confirmed_at"),
+        agent_id=row.get("agent_id"),
     )

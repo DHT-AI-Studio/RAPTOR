@@ -244,7 +244,9 @@ async def test_tool_round_sends_system_first_then_the_turn_in_order(upstreams):
     result = await _chat(_service(), message="幫我查義大利麵的筆記")
     assert result["response"] == "來自 guardrail 的回答"
     assert len(upstreams.requests) == 2
-    assert _roles(upstreams.requests[1]) == ["system", "user", "assistant", "tool"]
+    assert _roles(upstreams.requests[1]) == ["system", "user", "assistant", "assistant", "tool"]
+    call, result = json.loads(upstreams.requests[1].content)["messages"][-2:]
+    assert result["tool_call_id"] == call["tool_calls"][0]["id"]
 
 
 @pytest.mark.asyncio

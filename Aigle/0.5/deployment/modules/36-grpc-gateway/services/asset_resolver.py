@@ -50,9 +50,13 @@ async def _with_retries(call):
 class ResolvedAsset:
     url: str
     filename: str
+    # The stored object's type, from the platform's metadata lookup. Empty when that lookup does not
+    # know the asset (the caller sent the full object key).
+    content_type: str = ""
 
 
-async def _primary_filename(storage_service, asset_path: str, version_id: str, user) -> str | None:
+async def _primary_file(storage_service, asset_path: str, version_id: str, user) -> tuple[str, str] | None:
+    """(file name, content type) of the asset's primary file, or None if the platform does not know it."""
     try:
         payload = await _with_retries(lambda: storage_service.download_asset(asset_path, version_id, user))
     except HTTPException as exc:
@@ -60,11 +64,16 @@ async def _primary_filename(storage_service, asset_path: str, version_id: str, u
             return None  # not a platform asset_path; the caller may have sent the full key
         raise
     metadata = payload.get("metadata", payload) if isinstance(payload, dict) else {}
-    return metadata.get("primary_filename") or None
+    filename = metadata.get("primary_filename")
+    if not filename:
+        return None
+    primary = payload.get("primary_file") if isinstance(payload, dict) else None
+    content_type = primary.get("content_type") if isinstance(primary, dict) else None
+    return filename, content_type if isinstance(content_type, str) else ""
 
 
 async def resolve_asset(storage_service, asset_path: str, version_id: str, user) -> ResolvedAsset:
-    """Presigned URL and file name for an asset, from either identifier spelling.
+    """Presigned URL, file name and content type for an asset, from either identifier spelling.
 
     The platform's `asset_path` is tried first (one metadata lookup, then the presign); a full
     object key still works as before.
@@ -73,13 +82,14 @@ async def resolve_asset(storage_service, asset_path: str, version_id: str, user)
         # The asset service answers a presign request with no version by redirecting (HTTP 307), which
         # used to reach the caller as an unexplained INVALID_ARGUMENT. Say what is missing instead.
         raise ValidationError("version_id is required together with asset_path (UploadAssetResponse.version_id).")
-    candidates: list[tuple[str, str]] = []
-    filename = await _primary_filename(storage_service, asset_path, version_id, user)
-    if filename:
-        candidates.append((f"{asset_path}/{filename}", filename))
-    candidates.append((asset_path, asset_path.rsplit("/", 1)[-1]))
+    candidates: list[tuple[str, str, str]] = []  # (object key, file name, content type)
+    primary = await _primary_file(storage_service, asset_path, version_id, user)
+    if primary:
+        filename, content_type = primary
+        candidates.append((f"{asset_path}/{filename}", filename, content_type))
+    candidates.append((asset_path, asset_path.rsplit("/", 1)[-1], ""))
 
-    for key, name in candidates:
+    for key, name, content_type in candidates:
         try:
             url = await _with_retries(lambda key=key: storage_service.get_presign_url(key, version_id, user))
         except HTTPException as exc:
@@ -87,5 +97,5 @@ async def resolve_asset(storage_service, asset_path: str, version_id: str, user)
                 continue
             raise
         if url:
-            return ResolvedAsset(url=url, filename=name)
+            return ResolvedAsset(url=url, filename=name, content_type=content_type)
     raise NotFoundError(f"Asset not found: {asset_path} (version {version_id}).")

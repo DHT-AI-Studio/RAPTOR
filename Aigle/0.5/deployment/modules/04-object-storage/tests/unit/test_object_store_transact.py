@@ -42,6 +42,7 @@ class _FakeBranch:
         self.name = name
         self.staged = {}
         self.deleted_paths = []
+        self.delete_calls = []  # one entry per delete_objects() call, for chunking assertions
         self.committed = False
         self.deleted = False
 
@@ -59,6 +60,7 @@ class _FakeBranch:
         return [_FakeListedObject(p) for p in self.repo.existing_paths if p.startswith(prefix)]
 
     def delete_objects(self, paths):
+        self.delete_calls.append(list(paths))
         self.deleted_paths.extend(paths)
 
     def commit(self, message):
@@ -266,6 +268,22 @@ async def test_delete_file_routes_through_transact_write(store):
     assert repo._branches[tx_branches[0]].deleted_paths == ["some/key.txt"]
     assert len(repo.merge_calls) == 1
     assert repo.deleted_branches == tx_branches  # only the ephemeral tx branch is cleaned up, not "user-branch" itself
+
+
+@pytest.mark.asyncio
+async def test_sync_transact_write_chunks_deletes_at_lakefs_limit(store):
+    """LakeFS's own delete_objects rejects a request outright above
+    LAKEFS_MAX_BULK_DELETE_SIZE paths ("request size exceeded, max paths is
+    set to 1000", confirmed live) -- destroy_v2()'s destroy of an asset with
+    many associated files (e.g. a video's face-detection crops) must not
+    send them all in one delete_objects() call."""
+    s, repo = store
+    keys = [f"face_{i}.jpg" for i in range(2500)]
+    merge_id, _ = s._sync_transact_write("user-branch", "Destroy 2500 files", deletes=keys)
+    tx_branch = repo._branches[repo.created_branches[0]]
+    assert sorted(len(c) for c in tx_branch.delete_calls) == [500, 1000, 1000]
+    assert sorted(tx_branch.deleted_paths) == sorted(keys)  # nothing lost across chunks
+    assert merge_id == f"merge-commit-{repo.created_branches[0]}"  # still one commit, one merge
 
 
 @pytest.mark.asyncio

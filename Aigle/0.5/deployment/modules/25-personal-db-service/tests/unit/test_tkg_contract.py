@@ -2,14 +2,20 @@
 No ArcadeDB; tests/integration/test_tkg_contract.py runs tkg_search itself."""
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
 from app.models.graph_search import TKGRequest
 from app.temporal import contract
 
 
+def _ms(day):
+    return None if day is None else int(dt.datetime.fromisoformat(day).replace(tzinfo=dt.timezone.utc).timestamp() * 1000)
+
+
 def _fact(fid, start, entity="Google", relation="announced", value="something", sentence=""):
-    return {"fact_id": fid, "time_start": start, "entity": entity, "relation": relation, "value": value,
-            "source_sentence": sentence}
+    return {"fact_id": fid, "time_start": start and start[:10], contract.START_KEY: _ms(start), "entity": entity,
+            "relation": relation, "value": value, "source_sentence": sentence}
 
 
 # ---------------------------------------------------------------- strict v2 requests
@@ -23,7 +29,8 @@ def _fact(fid, start, entity="Google", relation="announced", value="something", 
     ({"reference": "the acquisition", "reference_relations": ["after"]}, "INVALID_REFERENCE", {}),
     ({"reference": {"text": "x"}, "reference_relations": []}, "INVALID_REFERENCE_RELATIONS", {}),
     ({"reference": {"text": "x"}, "reference_relations": ["later"]}, "INVALID_REFERENCE_RELATIONS", {}),
-    ({"as_of": "2026-01-01"}, "UNSUPPORTED_FEATURES", {"features": ["as_of"]}),
+    ({"as_of": "yesterday-ish"}, "INVALID_AS_OF", {"as_of": "yesterday-ish"}),
+    ({"as_of": 1700000000}, "INVALID_AS_OF", {}),
     ({"source_filter": []}, "INVALID_SOURCE_FILTER", {}),                          # P21
     ({"source_filter": "v1"}, "INVALID_SOURCE_FILTER", {}),
     ({"source_filter": ["v1", " "]}, "INVALID_SOURCE_FILTER", {}),
@@ -44,6 +51,13 @@ def test_v2_accepts_what_it_serves():
                      reference={"text": "Google acquired Android"}, reference_relations=["after", "met-by"])
     contract.check_v2(req)
     assert contract.window_of(req) == ("2010", None)
+
+
+def test_as_of_is_read_as_utc_ms():
+    assert contract.as_of_ms(TKGRequest(query="q", version=2, as_of="2026-09-23T00:00:00Z")) == 1790121600000
+    # a date is its first instant, in the request's zone
+    assert contract.as_of_ms(TKGRequest(query="q", version=2, as_of="2026-09-23", timezone="UTC")) == 1790121600000
+    assert contract.as_of_ms(TKGRequest(query="q", version=2)) is None
 
 
 def test_v1_keeps_ignoring_unknown_fields():
@@ -95,11 +109,31 @@ def test_facts_written_between_pages_are_not_skipped_or_repeated():
     assert seen + rest == ["f1", "f2", "f3", "f6", "f5", "f4"]   # f6 picked up in place, f0 was before page 1
 
 
+def test_time_order_is_by_the_instant_not_the_day():
+    """Two facts on one day keep their clock order; time_start alone (a day) would order them by fact_id."""
+    day = [_fact("a-late", "2024-07-01T18:00:00"), _fact("b-early", "2024-07-01T09:30:00")]
+    ids, _, _ = _all_pages(day)
+    assert ids == ["b-early", "a-late"]
+
+
 def test_a_page_with_more_after_it_is_never_complete():
     shown, cursor, total = contract.page(FACTS, TKGRequest(query="q", version=2, limit=5))
     assert (len(shown), cursor, total) == (5, None, 5)
     shown, cursor, _ = contract.page(FACTS, TKGRequest(query="q", version=2, limit=4))
     assert len(shown) == 4 and cursor
+
+
+def test_a_read_cut_by_the_budget_is_never_complete():
+    """The read took f1..f3 of more candidates: the last page of what it took still gets a cursor, which
+    continues after the cut, and no total is claimed until the read is whole."""
+    req = TKGRequest(query="q", version=2, limit=5)
+    cut = contract.time_key(FACTS[2])
+    shown, cursor, total = contract.page(FACTS[:3], req, cut)
+    assert [f["fact_id"] for f in shown] == ["f1", "f2", "f3"] and cursor and total is None
+    nxt = req.model_copy(update={"cursor": cursor})
+    assert contract.scan_after(nxt) == cut
+    shown, cursor, total = contract.page(FACTS[3:], nxt)
+    assert [f["fact_id"] for f in shown] == ["f5", "f4"] and cursor is None and total == 5
 
 
 def test_cursors_belong_to_their_query():
@@ -125,7 +159,7 @@ def test_capabilities_say_what_is_served():
     from app.routers.temporal import capabilities
     caps = capabilities()
     assert caps["contract_versions"] == [1, 2]
-    assert set(caps["tkg"]["unsupported"]) == {"as_of"}
+    assert caps["tkg"]["unsupported"] == []
     assert caps["tkg"]["reference"]["forms"] == ["fact_id", "text"]                  # P16
     assert len(caps["tkg"]["relations"]) == 13 and caps["tkg"]["sort"] == ["time", "relevance"]
     assert caps["operations"]["status"] and caps["operations"]["parse"] == "/personal/temporal/parse"   # TMP-7

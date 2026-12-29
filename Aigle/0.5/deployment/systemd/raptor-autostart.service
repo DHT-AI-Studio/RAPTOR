@@ -1,0 +1,18 @@
+# Filled in and installed by install.sh in this directory.
+[Unit]
+Description=Raptor: restart its modules in dependency order after boot
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@MODULES_DIR@
+ExecStartPre=/bin/sleep 30
+ExecStart=@PYTHON@ build.py --restart @BUILD_ARGS@ -l @LOG@
+TimeoutStartSec=3600
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

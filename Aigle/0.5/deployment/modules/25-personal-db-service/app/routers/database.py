@@ -10,7 +10,9 @@ and never reachable from outside the raptor network.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
@@ -23,6 +25,17 @@ from app.services.schema_init import initialize_schema
 logger = logging.getLogger("personal_db.database")
 router = APIRouter(prefix="/internal/db", tags=["database lifecycle"])
 client = ArcadeDBClient()
+_schema_ready: set[str] = set()  # databases whose schema this process already initialized
+# db -> (event loop, lock): concurrent first calls after a restart run the init once
+_schema_locks: dict[str, tuple[Any, asyncio.Lock]] = {}
+
+
+def _schema_lock(db: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    entry = _schema_locks.get(db)
+    if entry is None or entry[0] is not loop:
+        entry = _schema_locks[db] = (loop, asyncio.Lock())
+    return entry[1]
 
 
 def _require_user(x_user_id: str | None, x_branch_id: str | None) -> str:
@@ -104,11 +117,17 @@ async def init_db(
     """
     user_id = _require_user(x_user_id, x_branch_id)
     db = db_name_for(user_id)
+    if db in _schema_ready and await client.database_exists(db):
+        return InitResponse(user_id=user_id, database=db, created=False)
     created = False
-    if not await client.database_exists(db):
-        await client.create_database(db)
-        created = True
-    await initialize_schema(client, db)   # idempotent
+    async with _schema_lock(db):
+        if not await client.database_exists(db):
+            await client.create_database(db)
+            created = True
+            _schema_ready.discard(db)
+        if db not in _schema_ready:  # a full init is hundreds of commands; callers hit this before every search
+            await initialize_schema(client, db)   # idempotent
+            _schema_ready.add(db)
     return InitResponse(user_id=user_id, database=db, created=created)
 
 
@@ -163,4 +182,5 @@ async def delete_db(
 
     if exists:
         await client.drop_database(db)
+    _schema_ready.discard(db)
     return DeleteResponse(user_id=user_id, database=db, deleted=exists)

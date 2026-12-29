@@ -8,6 +8,7 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..core.model_manager import model_manager
+from ..inference.service import inference_service
 
 logger = logging.getLogger(__name__)
 
@@ -363,6 +364,7 @@ def register_lakefs_model_endpoint(request: RegisterLakeFSRequest):
     )
     if isinstance(result, dict) and result.get("error"):
         raise HTTPException(status_code=400, detail=result["error"])
+    inference_service.forget_unregistered()
     return {"message": "模型已註冊", "result": result}
 
 @router.post("/register_local", summary="將本地模型庫（NAS）中的模型直接註冊到 MLflow")
@@ -419,6 +421,7 @@ def register_local_model_endpoint(request: RegisterLocalRequest):
     )
     if isinstance(result, dict) and result.get("error"):
         raise HTTPException(status_code=400, detail=result["error"])
+    inference_service.forget_unregistered()
     return {"message": "模型已註冊", "result": result}
 
 @router.post("/register_ollama", summary="將本地 Ollama 模型註冊到 MLflow")
@@ -466,6 +469,7 @@ def register_ollama_model_endpoint(request: RegisterOllamaRequest):
         if isinstance(result, dict) and result.get("error"):
             # model_manager 將錯誤訊息包在 {'error': msg}
             raise HTTPException(status_code=400, detail=result["error"])
+        inference_service.forget_unregistered()
         return {"message": f"Ollama 模型 '{request.local_model_name}' 註冊成功", "result": result}
     except HTTPException:
         raise

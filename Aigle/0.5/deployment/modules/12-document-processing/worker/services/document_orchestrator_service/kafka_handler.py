@@ -7,6 +7,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
+import aiohttp
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import KafkaError
 from api_client import ClaimOutcome, SeaweedFSClient
@@ -28,6 +29,8 @@ from config import (
 )
 from dotenv import load_dotenv
 from message_utils import MessageBuilder, create_final_result_message
+from moderation_flag_reporter import report_moderation_flags
+from raptor_tracing import consume
 from redis_manager import RedisStateManager
 
 # 計算上層資料夾的路徑
@@ -45,6 +48,39 @@ logger = logging.getLogger(__name__)
 def _load_json_file_sync(file_path: str) -> Any:
     with open(file_path, 'r', encoding='utf-8') as f:
         return json.load(f)
+
+
+async def _report_flagged_chunks(flagged_chunks: list[dict[str, Any]]) -> None:
+    """GB-6: report chunks moderation_scan.py flagged, now that indexing is confirmed done."""
+    if not flagged_chunks:
+        return
+    url = os.environ.get("GUARDRAIL_URL", "http://raptor-guardrail-service:8026")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        for chunk in flagged_chunks:
+            try:
+                await report_moderation_flags(
+                    session, url, branch_id=chunk["branch_id"], version_id=chunk["version_id"],
+                    asset_path=chunk["asset_path"], categories=chunk["categories"],
+                    model="llama-guard-3", chunk_id=chunk["chunk_id"],
+                )
+            except Exception as exc:  # noqa: BLE001 -- fire-and-forget, must never affect the job's own completion
+                logger.warning(f"[moderation-flag] report failed for {chunk.get('chunk_id')}: {exc}")
+
+
+async def _report_summary_flag(branch_id: str, version_id: str, asset_path: str, moderation_flag: dict[str, Any]) -> None:
+    """GB-6: whole-asset flag (moment_id/chunk_id both None) for a summary kept despite a guardrail block."""
+    categories = [c for c in (moderation_flag.get("category") or "").split(",") if c]
+    if not categories:
+        return
+    url = os.environ.get("GUARDRAIL_URL", "http://raptor-guardrail-service:8026")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        try:
+            await report_moderation_flags(
+                session, url, branch_id=branch_id, version_id=version_id, asset_path=asset_path,
+                categories=categories, model="guardrail-policy-decide",
+            )
+        except Exception as exc:  # noqa: BLE001 -- fire-and-forget
+            logger.warning(f"[moderation-flag] whole-asset report failed for {asset_path}: {exc}")
 
 
 class DocumentOrchestratorKafkaHandler:
@@ -122,7 +158,7 @@ class DocumentOrchestratorKafkaHandler:
         async for message in consumer:
             ids = self._claim_ids_from_message(message.value)
             if ids is None:
-                await self.handle_document_request(message.value, producer)
+                await consume(message, self.handle_document_request(message.value, producer))
                 await consumer.commit()
                 continue
 
@@ -138,13 +174,13 @@ class DocumentOrchestratorKafkaHandler:
                 logger.warning(f"Claim failed (transient) for {correlation_id}: leaving uncommitted for redelivery")
                 continue
 
-            await self.handle_document_request(message.value, producer)
+            await consume(message, self.handle_document_request(message.value, producer))
             await consumer.commit()
     
     async def process_results(self, consumer: AIOKafkaConsumer, producer: AIOKafkaProducer):
         """處理各服務的結果"""
         async for message in consumer:
-            await self.handle_service_result(message.value, producer, message.topic)
+            await consume(message, self.handle_service_result(message.value, producer, message.topic))
     
     async def handle_document_request(self, message: dict[str, Any], producer: AIOKafkaProducer):
         """處理文件處理請求"""
@@ -419,11 +455,12 @@ class DocumentOrchestratorKafkaHandler:
         """處理摘要結果"""
         state["summary_result"] = message["payload"]
         state["step"] = "save"
-        
+
         # 從摘要結果中提取 summary 並保存到 Redis
         summary_results = message["payload"].get("results", {})
         summary_params = summary_results.get("parameters", {})
         summary_result_path = summary_params.get("summary_result_path")
+        state["moderation_flag"] = summary_params.get("moderation_flag")  # GB-6
         
         # 嘗試從 summary_result_path 讀取 summary
         if summary_result_path and os.path.exists(summary_result_path):
@@ -497,6 +534,11 @@ class DocumentOrchestratorKafkaHandler:
             if state.get("summary"):
                 indexing_state["summary"] = state["summary"]
 
+            # GB-6: carried through for handle_index_completed() to report
+            indexing_state["moderation_flagged_chunks"] = save_result_payload.get("results", {}).get(
+                "moderation_flagged_chunks", [])
+            indexing_state["moderation_flag"] = state.get("moderation_flag")
+
             # 更新 Redis 狀態
             if not self.redis_manager.set_state(correlation_id, indexing_state):
                 logger.error(f"Failed to update indexing state in Redis for: {correlation_id}")
@@ -545,6 +587,10 @@ class DocumentOrchestratorKafkaHandler:
             if ids:
                 asset_path, version_id, _cid, user_id, branch_id = ids
                 await self.seaweedfs_client.update_asset_status(user_id, branch_id, asset_path, version_id, "active")
+                await _report_flagged_chunks(state.get("moderation_flagged_chunks") or [])
+                moderation_flag = state.get("moderation_flag")
+                if moderation_flag:
+                    await _report_summary_flag(branch_id, version_id, asset_path, moderation_flag)
 
         except Exception as e:  # noqa: BLE001 -- spans Redis state and HTTP status update; already logged + reported
             logger.error(f"Error in handle_index_completed for {correlation_id}: {e}")

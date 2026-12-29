@@ -8,13 +8,15 @@ import os
 import uuid
 from pathlib import Path
 
+import raptor_tracing
 import requests
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Audio Sync API", version="0.2")
+app = FastAPI(title="Audio Sync API", version="0.5.1")
+raptor_tracing.instrument_fastapi(app)
 
 _recognition_client = None
 _summarizer = None
@@ -130,12 +132,13 @@ def _format_text(merged_items: list[dict]) -> str:
 
 
 def _run_summary(summarizer, merged_items: list[dict], request_id: str) -> str:
-    """Write merged data to temp file, call process_summary, clean up."""
+    """Write merged data to temp file, call process_summary, clean up; drops the flag (no asset/version context to report it against)."""
     tmp = Path(f"/tmp/media_processing/audio_processing/summary_input_{request_id}.json")  # nosec B108 -- request_id is str(uuid.uuid4()) at the caller, not predictable/guessable
     tmp.parent.mkdir(parents=True, exist_ok=True)
     try:
         tmp.write_text(json.dumps(merged_items, ensure_ascii=False), encoding="utf-8")
-        return summarizer.process_summary(str(tmp))
+        text, _flag = summarizer.process_summary(str(tmp))
+        return text
     finally:
         tmp.unlink(missing_ok=True)
 

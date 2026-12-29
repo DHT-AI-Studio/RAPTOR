@@ -139,7 +139,7 @@ def _validate_request(request: raptor_pb2.StreamVideoSegmentRequest) -> None:
     else:
         raise ValidationError(
             f"Unsupported format {raptor_pb2.VideoStreamFormat.Name(request.format)} for StreamVideoSegment "
-            "(HLS/DASH are StreamVideo-only, not implemented here)."
+            "(HLS/DASH are not supported)."
         )
 
 
@@ -336,7 +336,7 @@ async def stream_video_segment(
     else:
         raise ValidationError(
             f"Unsupported format {raptor_pb2.VideoStreamFormat.Name(request.format)} for StreamVideoSegment "
-            "(HLS/DASH are StreamVideo-only, not implemented here)."
+            "(HLS/DASH are not supported)."
         )
 
     async for chunk in agen:

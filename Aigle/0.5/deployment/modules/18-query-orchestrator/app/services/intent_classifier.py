@@ -503,7 +503,8 @@ def _call_llm_rerank(query: str, bm25_scores: dict[str, float], faiss_scores: di
             faiss_scores=faiss_str,
             rule_scores=rule_str,
         )},
-        "options": {"temperature": 0, "max_length": 256, "think": get_settings().INFERENCE_THINK},
+        "options": {"temperature": 0, "max_length": 256, "num_ctx": get_settings().INFERENCE_NUM_CTX,
+                    "think": get_settings().INFERENCE_THINK},
     }
     try:
         resp = httpx.post(

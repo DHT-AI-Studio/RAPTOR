@@ -1,0 +1,2869 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "panels": [],
+      "title": "Active Alerts",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "expr": "count(ALERTS{alertstate=\"firing\"})",
+          "refId": "A"
+        }
+      ],
+      "title": "Firing Alerts",
+      "type": "stat",
+      "description": "Alerts firing right now (count of ALERTS{alertstate=\"firing\"}); 0 = healthy, red at 1+. Per-alert details and silencing live in the Prometheus/Alertmanager UI.",
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 1
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "id": 3,
+      "panels": [],
+      "title": "API & Gateway",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 4,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(http_requests_total[5m])) by (job)",
+          "refId": "A",
+          "legendFormat": "{{job}}"
+        }
+      ],
+      "title": "Request Rate by Service",
+      "type": "timeseries",
+      "description": "HTTP request throughput per service (http_requests_total, job label = the service). A line dropping to zero = that service stopped serving; a spike = traffic surge.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 5,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_highr_seconds_bucket[5m])) by (le))",
+          "refId": "A",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_highr_seconds_bucket[5m])) by (le))",
+          "refId": "B",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_highr_seconds_bucket[5m])) by (le))",
+          "refId": "C",
+          "legendFormat": "p99"
+        }
+      ],
+      "title": "API Latency p50 / p95 / p99",
+      "type": "timeseries",
+      "description": "Platform-wide HTTP request latency percentiles from http_request_duration_highr_seconds (Instrumentator's unlabelled, fine-grained histogram). The per-handler http_request_duration_seconds caps its finite buckets at 1s by design (\"SLI-only\") and silently floors slow endpoints like a2a/query (real p95 ~15-30s) to a ~1s ceiling artifact -- confirmed live 2026-12-14; this panel isn't subject to that. Residual gap: every service here still uses this metric's default 60s-capped buckets, so a service with a legitimately longer success path (07-ai-ml-services up to 1200s, 22-benchmark-service up to 600s) can hit the same ceiling artifact here too, just at 60s instead of 1s -- not fixed in this round, same class of issue as the per-handler one. p95/p99 climbing = the platform is slowing down.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 6,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(http_requests_total{status=~\"4xx|5xx\"}[5m])) by (job)",
+          "refId": "A",
+          "legendFormat": "{{job}}"
+        }
+      ],
+      "title": "Error Rate by Service (4xx/5xx)",
+      "type": "timeseries",
+      "description": "Client/server error rate per service. NOTE: the status label is a CLASS (2xx/4xx/5xx), not the exact HTTP code -- this counts the 4xx and 5xx classes together.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 17
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 7,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(grpc_server_requests_total[5m])) by (grpc_method)",
+          "refId": "A",
+          "legendFormat": "{{grpc_method}}"
+        }
+      ],
+      "title": "gRPC Rate by Method",
+      "type": "timeseries",
+      "description": "gRPC request rate per method (Module 36 gateway). Streaming RPCs (StreamVideo etc.) are deliberate UNIMPLEMENTED stubs -- they stay sparse/zero by design, not a bug.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 17
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 8,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(http_requests_inprogress) by (job)",
+          "refId": "A",
+          "legendFormat": "{{job}}"
+        }
+      ],
+      "title": "Requests In-Flight by Service",
+      "type": "timeseries",
+      "description": "Concurrent in-flight HTTP requests per service (http_requests_inprogress) -- the saturation signal. A climbing line = requests piling up (slow downstream or a traffic surge); health-check handlers are included.",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 25
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 9,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum(rate(http_requests_total{job=\"raptor-api-gateway\"}[5m])) by (handler))",
+          "refId": "A",
+          "legendFormat": "{{handler}}"
+        }
+      ],
+      "title": "Gateway Request Rate by Endpoint",
+      "type": "timeseries",
+      "description": "Top 10 gateway endpoints by request rate (handler = the route template). The gateway's health probes and metrics scrapes do not count here (BF05-10: /metrics is served outside the instrumented app), so it reads flat zero while idle and moves only with real API traffic.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 33
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 10,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{job=\"raptor-api-gateway\"}[5m])) by (le, handler)))",
+          "refId": "A",
+          "legendFormat": "{{handler}}"
+        }
+      ],
+      "title": "Gateway Endpoint Latency p95",
+      "type": "timeseries",
+      "description": "p95 latency per gateway endpoint (top 10 slowest routes) -- the companion to the rate panel; a route climbing here is what drags the API Latency percentiles up. Needs module 13's widened Instrumentator buckets (0.1 .. 300s, see main.py) deployed -- with the old 1s-ceiling buckets this silently floored every slow endpoint (a2a/query, real p95 ~15-30s) to ~1s; confirmed live 2026-12-14.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 33
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 41
+      },
+      "id": 11,
+      "panels": [],
+      "title": "Gateway Clients (Loki)",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 12,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (client_host) (count_over_time({container_name=\"raptor-api-gateway-0.5\"} |~ \"uvicorn.access\" | regexp \"(?P<client_host>\\\\d+\\\\.\\\\d+\\\\.\\\\d+\\\\.\\\\d+):\\\\d+ - \\\"(?P<method>[A-Z]+) (?P<path>\\\\S+) HTTP/[\\\\d.]+\\\" (?P<status>\\\\d+)\" [24h])))",
+          "refId": "A",
+          "legendFormat": "{{client_host}}"
+        }
+      ],
+      "title": "Gateway Clients by Request Rate",
+      "type": "timeseries",
+      "description": "Requests per 24h window per client_host (LogQL count_over_time, query-time aggregation -- client IPs are never Prometheus labels). client_host is the direct TCP peer: real external IPs for direct hits, the proxy's IP for the TLS path, docker IPs for internal callers. No data = no gateway requests from any client in the window (idle host), not a broken panel.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 42
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 13,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (client_host) (count_over_time({container_name=\"raptor-api-gateway-0.5\"} |~ \"uvicorn.access\" | regexp \"(?P<client_host>\\\\d+\\\\.\\\\d+\\\\.\\\\d+\\\\.\\\\d+):\\\\d+ - \\\"(?P<method>[A-Z]+) (?P<path>\\\\S+) HTTP/[\\\\d.]+\\\" (?P<status>\\\\d+)\" | status =~ \"4..\" [24h])))",
+          "refId": "A",
+          "legendFormat": "{{client_host}}"
+        }
+      ],
+      "title": "Gateway 4xx by Client (scan view)",
+      "type": "timeseries",
+      "description": "4xx responses per 24h window per client_host -- the scan view: a line climbing here is someone probing paths that do not exist. Same client_host caveat as the rate panel. No data = no 4xx from any client in the window -- the healthy state, nothing is scanning.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 42
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 63,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (origin, client) (count_over_time({container_name=\"raptor-api-gateway-0.5\"} |= \"gateway.request - access \" | regexp \"access client=(?P<client>\\\\S+) xff=\\\"(?P<xff>[^\\\"]*)\\\"(?: user=(?P<user>\\\\S+))? \\\"(?P<method>\\\\S+) (?P<path>\\\\S+)\\\" (?P<status>\\\\d+)\" | regexp \"xff=\\\"(?:[^\\\"]*, )?(?P<origin>[^\\\", ]+)\\\"\" | label_format origin=\"{{ if eq .origin \\\"-\\\" }}{{ .client }}{{ else }}{{ .origin }}{{ end }}\" [24h])))",
+          "legendFormat": "{{origin}} via {{client}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Gateway Clients by Origin",
+      "type": "timeseries",
+      "description": "Requests per 24h window per origin and client. origin is the last X-Forwarded-For value when the request has one -- the address the proxy in front saw -- otherwise the TCP peer (client). Unverified: anyone who reaches the gateway without the proxy can send any X-Forwarded-For, so trust origin only when client is the proxy's address; a line whose client is not the proxy but has an origin is such a caller's own claim. From the gateway's access line, which skips health probes and /metrics; empty before that line was deployed. No data = no gateway requests in the window.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 50
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 64,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (origin, client) (count_over_time({container_name=\"raptor-api-gateway-0.5\"} |= \"gateway.request - access \" | regexp \"access client=(?P<client>\\\\S+) xff=\\\"(?P<xff>[^\\\"]*)\\\"(?: user=(?P<user>\\\\S+))? \\\"(?P<method>\\\\S+) (?P<path>\\\\S+)\\\" (?P<status>\\\\d+)\" | regexp \"xff=\\\"(?:[^\\\"]*, )?(?P<origin>[^\\\", ]+)\\\"\" | label_format origin=\"{{ if eq .origin \\\"-\\\" }}{{ .client }}{{ else }}{{ .origin }}{{ end }}\" | status =~ \"4..\" [24h])))",
+          "legendFormat": "{{origin}} via {{client}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Gateway 4xx by Origin (scan view)",
+      "type": "timeseries",
+      "description": "4xx responses per 24h window per origin and client: a climbing line is someone probing paths. origin is the last X-Forwarded-For value when the request has one -- the address the proxy in front saw -- otherwise the TCP peer (client). Unverified: anyone who reaches the gateway without the proxy can send any X-Forwarded-For, so trust origin only when client is the proxy's address; a line whose client is not the proxy but has an origin is such a caller's own claim. From the gateway's access line, which skips health probes and /metrics; empty before that line was deployed. No data = no 4xx in the window -- nothing is scanning.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 50
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 65,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (user, origin) (count_over_time({container_name=\"raptor-api-gateway-0.5\"} |= \"gateway.request - access \" | regexp \"access client=(?P<client>\\\\S+) xff=\\\"(?P<xff>[^\\\"]*)\\\"(?: user=(?P<user>\\\\S+))? \\\"(?P<method>\\\\S+) (?P<path>\\\\S+)\\\" (?P<status>\\\\d+)\" | regexp \"xff=\\\"(?:[^\\\"]*, )?(?P<origin>[^\\\", ]+)\\\"\" | label_format origin=\"{{ if eq .origin \\\"-\\\" }}{{ .client }}{{ else }}{{ .origin }}{{ end }}\" | user != \"\" | user != \"-\" [24h])))",
+          "legendFormat": "{{user}} from {{origin}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Gateway Requests by User",
+      "type": "timeseries",
+      "description": "Requests per 24h window per signed-in user (the JWT sub the gateway verified) and origin (see Gateway Clients by Origin; unverified for callers that bypass the proxy). Map a sub to its account in Keycloak. Requests with no signed-in user (login, public routes) are left out. Empty before the gateway logged user=.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 58
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 66,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (ua) (count_over_time({container_name=\"raptor-api-gateway-0.5\"} |= \"gateway.request - access \" | regexp \" ua=\\\"(?P<ua>[^\\\"]*)\\\"\\\\s*$\" | ua != \"\" [24h])))",
+          "legendFormat": "{{ua}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Gateway Requests by User-Agent",
+      "type": "timeseries",
+      "description": "Requests per 24h window per User-Agent, top 10, from the gateway's access line (health probes and /metrics left out). The caller sets it, so it identifies well-behaved clients (a site's backend, curl, python-requests, a browser) but a scanner can claim anything. Truncated to 200 characters. Empty before the gateway logged ua=.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 58
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 66
+      },
+      "id": 14,
+      "panels": [],
+      "title": "Inference (Module 35)",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 15,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(inf_request_duration_seconds_count[5m])) by (task)",
+          "refId": "A",
+          "legendFormat": "{{task}}"
+        }
+      ],
+      "title": "Inference Rate by Task",
+      "type": "timeseries",
+      "description": "Inference request rate per task type (summarize / complete / translate / ...) from inf_request_duration_seconds_count. These labeled metrics only appear after the first traffic -- an empty panel here means no inference has run yet, not a broken scrape.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 67
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 16,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(inf_request_duration_seconds_bucket[5m])) by (le, task))",
+          "refId": "A",
+          "legendFormat": "{{task}}"
+        }
+      ],
+      "title": "Inference Latency p95 by Task",
+      "type": "timeseries",
+      "description": "p95 latency per inference task. A tall bar on one task = that task is the slow one (e.g. summarize on a long document).",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 67
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "id": 17,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "sum(inf_gpu_memory_used_bytes)",
+          "refId": "A"
+        }
+      ],
+      "title": "Inference GPU Memory",
+      "type": "stat",
+      "description": "GPU memory currently held by the inference models. Approaching capacity = risk of OOM / a model failing to load.",
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 16,
+        "y": 67
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "id": 18,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "inf_voice_gpu_active_tasks",
+          "refId": "A"
+        }
+      ],
+      "title": "Active Voice GPU Tasks",
+      "type": "stat",
+      "description": "Number of voice/audio GPU inference tasks running right now (inf_voice_gpu_active_tasks).",
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 20,
+        "y": 67
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 75
+      },
+      "id": 19,
+      "panels": [],
+      "title": "Data & Infrastructure",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 20,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(kafka_consumergroup_lag) by (consumergroup, topic)",
+          "refId": "A",
+          "legendFormat": "{{consumergroup}} / {{topic}}"
+        }
+      ],
+      "title": "Kafka Consumer Lag",
+      "type": "timeseries",
+      "description": "How far behind each consumer group is on each topic (kafka_consumergroup_lag). A line climbing = the pipeline is not keeping up with production -- this is the panel that would have shown the video analysis falling behind before it hit MESSAGE_EXPIRED.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 76
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 21,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "collection_update_queue_length",
+          "refId": "A",
+          "legendFormat": "update queue ({{id}})"
+        },
+        {
+          "expr": "collection_points",
+          "refId": "B",
+          "legendFormat": "points ({{id}})"
+        }
+      ],
+      "title": "Qdrant Update Queue & Points",
+      "type": "timeseries",
+      "description": "Qdrant vector DB health: indexing backlog (collection_update_queue_length) vs total stored points (collection_points). Backlog climbing = writes outpacing indexing.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 76
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 22,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "collection_running_optimizations",
+          "refId": "A",
+          "legendFormat": "running optimizations ({{id}})"
+        },
+        {
+          "expr": "collection_indexed_only_excluded_points",
+          "refId": "B",
+          "legendFormat": "indexed-only excluded ({{id}})"
+        },
+        {
+          "expr": "collection_update_queue_deferred_points",
+          "refId": "C",
+          "legendFormat": "deferred ({{id}})"
+        }
+      ],
+      "title": "Qdrant Optimizer & Excluded Points",
+      "type": "timeseries",
+      "description": "Qdrant segment-optimizer health: running optimizations (indexing load), points excluded from the indexed-only segment (awaiting re-indexing), and updates deferred in the queue. Real Qdrant metrics the live Prometheus scrapes -- they read 0 on an idle instance; a climbing line = indexing falling behind writes.",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 84
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "id": 23,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "lakefs_concurrent_requests",
+          "refId": "A"
+        }
+      ],
+      "title": "LakeFS Concurrent Requests",
+      "type": "stat",
+      "description": "In-flight requests to LakeFS right now (a gauge, not a rate).",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 92
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 24,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "pgxpool_acquired_conns",
+          "refId": "A",
+          "legendFormat": "acquired ({{db_name}})"
+        },
+        {
+          "expr": "pgxpool_idle_conns",
+          "refId": "B",
+          "legendFormat": "idle ({{db_name}})"
+        },
+        {
+          "expr": "pgxpool_max_conns",
+          "refId": "C",
+          "legendFormat": "max ({{db_name}})"
+        }
+      ],
+      "title": "Postgres Pool (LakeFS)",
+      "type": "timeseries",
+      "description": "LakeFS's Postgres connection pool (pgxpool): acquired / idle / max. Acquired pinning to max = pool exhaustion, requests will start queueing or failing.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 6,
+        "y": 92
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 25,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(kafka_topic_partition_under_replicated_partition) by (topic)",
+          "refId": "A",
+          "legendFormat": "{{topic}}"
+        }
+      ],
+      "title": "Kafka Under-Replicated Partitions",
+      "type": "timeseries",
+      "description": "Partitions without enough in-sync replicas, per topic (kafka-exporter). Nonzero = a broker is down or degraded and that topic's redundancy is compromised.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 100
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 26,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(kafka_topic_partition_current_offset) by (topic)",
+          "refId": "A",
+          "legendFormat": "{{topic}}"
+        }
+      ],
+      "title": "Kafka Topic Offsets",
+      "type": "timeseries",
+      "description": "Current offset per topic -- message volume growth; a flat line = no new messages on that topic.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 100
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 108
+      },
+      "id": 27,
+      "panels": [],
+      "title": "Redis",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 28,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "redis_memory_used_bytes",
+          "refId": "A",
+          "legendFormat": "used"
+        }
+      ],
+      "title": "Redis Memory Used",
+      "type": "timeseries",
+      "description": "Redis memory in use (redis_memory_used_bytes). A line climbing toward maxmemory = eviction pressure.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 109
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 29,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(redis_commands_processed_total[5m]))",
+          "refId": "A",
+          "legendFormat": "commands/s"
+        }
+      ],
+      "title": "Redis Command Rate",
+      "type": "timeseries",
+      "description": "Commands per second across all of Redis; spikes = workload bursts.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 109
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 30,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "redis_connected_clients",
+          "refId": "A",
+          "legendFormat": "clients"
+        }
+      ],
+      "title": "Redis Connected Clients",
+      "type": "timeseries",
+      "description": "Connected clients; a steady climb that never comes down = a leak.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 117
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 31,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(redis_keyspace_hits_total[5m])) / (sum(rate(redis_keyspace_hits_total[5m])) + sum(rate(redis_keyspace_misses_total[5m])))",
+          "refId": "A",
+          "legendFormat": "hit rate"
+        }
+      ],
+      "title": "Redis Keyspace Hit Rate",
+      "type": "timeseries",
+      "description": "Keyspace hit rate -- the cache's effectiveness; low = the working set is too small for memory, or access patterns are scan-heavy.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 117
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 125
+      },
+      "id": 32,
+      "panels": [],
+      "title": "Auth / Keycloak",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "id": 33,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "sum(vendor_statistics_approximate_entries{cache=\"sessions\"})",
+          "refId": "A"
+        }
+      ],
+      "title": "Keycloak Active Sessions",
+      "type": "stat",
+      "description": "Currently active Keycloak user sessions (an approximate cache entry count). A sudden drop = sessions being wiped / Keycloak restarting.",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 126
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 34,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "worker_pool_active",
+          "refId": "A",
+          "legendFormat": "active ({{pool_name}})"
+        },
+        {
+          "expr": "worker_pool_queue_size",
+          "refId": "B",
+          "legendFormat": "queued ({{pool_name}})"
+        }
+      ],
+      "title": "Keycloak Worker Pool",
+      "type": "timeseries",
+      "description": "Keycloak's OWN internal worker pools (by pool_name/pool_type) -- these are Keycloak's, NOT the media pipelines. Queue size climbing = Keycloak is saturated.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 6,
+        "y": 126
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 134
+      },
+      "id": 35,
+      "panels": [],
+      "title": "Logs (Loki)",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "id": 36,
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "showLabels": true
+      },
+      "targets": [
+        {
+          "expr": "{job=\"containerlogs\", container_name!=\"raptor-loki-0.5\", container_name!=\"raptor-grafana-0.5\", container_name!=\"raptor-promtail-0.5\", container_name!=\"raptor-alertmanager-0.5\"} |~ \"(?i)error|fail|exception|traceback\"",
+          "refId": "A"
+        }
+      ],
+      "title": "Error Logs (all containers)",
+      "type": "logs",
+      "description": "Error-ish lines (error/fail/exception/traceback) across EVERY container, via promtail->Loki. First place to look when something breaks. Set a time range top-right. The monitoring stack's own streams are excluded (Loki logs every query execution; Grafana/promtail/alertmanager log their own infra noise), so without the exclusions this panel would match its own execution lines.",
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 0,
+        "y": 135
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "id": 37,
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "showLabels": true
+      },
+      "targets": [
+        {
+          "expr": "{job=\"containerlogs\"}",
+          "refId": "A"
+        }
+      ],
+      "title": "Recent Logs (all containers)",
+      "type": "logs",
+      "description": "Live tail of all container logs. Narrow to one service with {container_name=\"raptor-api-gateway-0.5\"}.",
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 135
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 145
+      },
+      "id": 38,
+      "panels": [],
+      "title": "Processing Pipeline Logs",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "id": 39,
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "showLabels": true
+      },
+      "targets": [
+        {
+          "expr": "{container_name=~\"raptor-audio-.*\"}",
+          "refId": "A"
+        }
+      ],
+      "title": "Audio Pipeline Logs (09)",
+      "type": "logs",
+      "description": "Module 09 audio-processing pipeline logs -- orchestrator / analysis / summary / recognizer / diarization / classifier. Logs-only (this module has no Prometheus metrics). Idle pipeline = empty at a narrow range; widen to 24h to see past runs.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 146
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "id": 40,
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "showLabels": true
+      },
+      "targets": [
+        {
+          "expr": "{container_name=~\"raptor-image-.*\"}",
+          "refId": "A"
+        }
+      ],
+      "title": "Image Pipeline Logs (10)",
+      "type": "logs",
+      "description": "Module 10 image-processing pipeline logs -- orchestrator / processing / indexer. Logs-only. Image has been idle recently -- widen to 7d to see past activity.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 146
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "id": 41,
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "showLabels": true
+      },
+      "targets": [
+        {
+          "expr": "{container_name=~\"raptor-video-.*\"}",
+          "refId": "A"
+        }
+      ],
+      "title": "Video Pipeline Logs (11)",
+      "type": "logs",
+      "description": "Module 11 video-processing pipeline logs -- orchestrator / chunking / analysis / ocr-frame / face-detection / frame-description / summary. Logs-only. This is where the MESSAGE_EXPIRED video-analysis failure showed up; widen to 24h if idle.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 155
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "id": 42,
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "showLabels": true
+      },
+      "targets": [
+        {
+          "expr": "{container_name=~\"raptor-document-.*\"}",
+          "refId": "A"
+        }
+      ],
+      "title": "Document Pipeline Logs (12)",
+      "type": "logs",
+      "description": "Module 12 document-processing pipeline logs -- orchestrator / analysis / summary / indexer. Logs-only (no Prometheus metrics). Widen the range if the pipeline is idle.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 155
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 164
+      },
+      "id": 43,
+      "panels": [],
+      "title": "Container & Process Resources",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 44,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum(rate(container_cpu_usage_seconds_total{container_label_com_docker_compose_project=\"raptor_0_5\"}[5m])) by (name))",
+          "refId": "A",
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "title": "Container CPU (top 10)",
+      "type": "timeseries",
+      "description": "Per-container CPU usage (cAdvisor), top 10 by cores-used (1.0 = one full core). Filtered to the raptor_0_5 compose project -- other workloads on the host and the host-level aggregate are excluded. Empty where the cadvisor scrape job is not deployed yet, or the project name differs.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 165
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 45,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum(container_memory_working_set_bytes{container_label_com_docker_compose_project=\"raptor_0_5\"}) by (name))",
+          "refId": "A",
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "title": "Container Memory (top 10)",
+      "type": "timeseries",
+      "description": "Per-container working-set memory (cAdvisor), top 10; same raptor_0_5 project filter as the CPU panel -- other workloads and the host aggregate are excluded. Empty where the cadvisor scrape job is not deployed yet, or the project name differs.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 165
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 46,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(process_resident_memory_bytes) by (job)",
+          "refId": "A",
+          "legendFormat": "{{job}}"
+        }
+      ],
+      "title": "Module Process Memory",
+      "type": "timeseries",
+      "description": "Resident memory (RSS) per module process (process_resident_memory_bytes, by job). Collected already -- works with no deploy.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 173
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 47,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(process_cpu_seconds_total[5m])) by (job)",
+          "refId": "A",
+          "legendFormat": "{{job}}"
+        }
+      ],
+      "title": "Module Process CPU",
+      "type": "timeseries",
+      "description": "CPU-seconds per second per module process (process_cpu_seconds_total, by job). Collected already -- works with no deploy.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 173
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "goroutines"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "id": 48,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "go_goroutines{job=\"lakefs\"}",
+          "refId": "A",
+          "legendFormat": "goroutines"
+        },
+        {
+          "expr": "go_memstats_heap_inuse_bytes{job=\"lakefs\"}",
+          "refId": "B",
+          "legendFormat": "heap in use"
+        }
+      ],
+      "title": "LakeFS Go Runtime",
+      "type": "timeseries",
+      "description": "LakeFS's Go runtime (the only Go service): live goroutines + heap in use. A steadily climbing goroutine line = leak / rising concurrency. Niche -- LakeFS-specific.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 181
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 189
+      },
+      "id": 49,
+      "panels": [],
+      "title": "Host Resources",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 50,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "100 - (avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m])) * 100)",
+          "refId": "A",
+          "legendFormat": "busy"
+        }
+      ],
+      "title": "Host CPU Busy %",
+      "type": "timeseries",
+      "description": "Host CPU busy % (all cores averaged, node-exporter). 100 = fully busy.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 190
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 51,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes",
+          "refId": "A",
+          "legendFormat": "used"
+        }
+      ],
+      "title": "Host Memory Used",
+      "type": "timeseries",
+      "description": "Host memory used (total - available); available is what new allocations can actually get.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 190
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 52,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "100 * (1 - node_filesystem_avail_bytes{mountpoint=\"/\"} / node_filesystem_size_bytes{mountpoint=\"/\"})",
+          "refId": "A",
+          "legendFormat": "/ used"
+        }
+      ],
+      "title": "Host Disk Used %",
+      "type": "timeseries",
+      "description": "Root filesystem used % (the host's main disk; other mounts excluded by the exporter's config).",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 190
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 53,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "node_load1",
+          "refId": "A",
+          "legendFormat": "load1"
+        },
+        {
+          "expr": "node_load5",
+          "refId": "B",
+          "legendFormat": "load5"
+        },
+        {
+          "expr": "node_load15",
+          "refId": "C",
+          "legendFormat": "load15"
+        }
+      ],
+      "title": "Host Load",
+      "type": "timeseries",
+      "description": "Load averages 1/5/15 minutes; compare against the core count -- sustained above it = saturated.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 198
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes permit(1s)",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 54,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "rate(node_network_receive_bytes_total{device!~\"lo|veth.*|br.*|docker.*\"}[5m])",
+          "refId": "A",
+          "legendFormat": "rx {{device}}"
+        },
+        {
+          "expr": "rate(node_network_transmit_bytes_total{device!~\"lo|veth.*|br.*|docker.*\"}[5m])",
+          "refId": "B",
+          "legendFormat": "tx {{device}}"
+        }
+      ],
+      "title": "Host Network I/O",
+      "type": "timeseries",
+      "description": "Host NIC throughput, rx and tx (loopback, veth, bridges and docker devices excluded -- they double-count the physical NICs).",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 8,
+        "y": 198
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 206
+      },
+      "id": 55,
+      "panels": [],
+      "title": "GPU",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "id": 56,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "showZeroBreaks": false,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "expr": "avg(DCGM_FI_DEV_GPU_UTIL_RATIO) by (gpu) * 100",
+          "refId": "A",
+          "legendFormat": "GPU {{gpu}}"
+        }
+      ],
+      "title": "GPU Utilisation per card",
+      "type": "bargauge",
+      "description": "Per-card GPU utilization (one bar per card, gpu label) -- the current dcgm-exporter reports DCGM_FI_DEV_GPU_UTIL_RATIO as a 0-1 ratio, hence the x100. Shows which cards are busy and which are idle. Empty where ENABLE_GPU_MONITORING is off.",
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 0,
+        "y": 207
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "id": 57,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "showZeroBreaks": false,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "expr": "avg(DCGM_FI_DEV_FB_USED_BYTES / (DCGM_FI_DEV_FB_USED_BYTES + DCGM_FI_DEV_FB_FREE_BYTES)) by (gpu) * 100",
+          "refId": "A",
+          "legendFormat": "GPU {{gpu}}"
+        }
+      ],
+      "title": "GPU Memory Used per card",
+      "type": "bargauge",
+      "description": "Per-card VRAM occupancy (FB_USED/(FB_USED+FB_FREE), one bar per card). Discrete-VRAM GPUs only -- unified-memory platforms (e.g., GB10) do not expose the FB fields, so this is empty there. Empty where ENABLE_GPU_MONITORING is off.",
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 6,
+        "y": 207
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 58,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "DCGM_FI_DEV_FB_USED_BYTES",
+          "refId": "A",
+          "legendFormat": "GPU {{gpu}}"
+        }
+      ],
+      "title": "GPU Memory Used per card (bytes)",
+      "type": "timeseries",
+      "description": "Per-card VRAM used (bytes; Grafana scales to GiB), one line per GPU (gpu label) -- shows which cards hold models resident even at 0% compute. Discrete-VRAM GPUs only; empty on unified-memory platforms or where ENABLE_GPU_MONITORING is off.",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 207
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 59,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(container_gpu_memory_bytes) by (container, gpu)",
+          "refId": "A",
+          "legendFormat": "{{container}} (GPU {{gpu}})"
+        }
+      ],
+      "title": "GPU Memory per container",
+      "type": "timeseries",
+      "description": "VRAM held per Raptor docker container on each GPU (one line per container+card, gpu label), from the nvidia-smi-based gpu-exporter -- filtered to this deployment's compose project, so other workloads on the host are excluded, and host processes too (Ollama runners have their own panels below). DCGM-independent, so it also has data on unified-memory platforms (GB10) where the DCGM FB panels are empty. Empty where ENABLE_GPU_MONITORING is off.",
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 214
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "id": 67,
+      "type": "stat",
+      "title": "Ollama",
+      "description": "Whether gpu-exporter reached OLLAMA_HOST's /api/ps on its last scrape. No data when OLLAMA_HOST is empty or ENABLE_GPU_MONITORING is off.",
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "DOWN",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "UP",
+                  "color": "green"
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "expr": "max(ollama_up)",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 4,
+        "x": 0,
+        "y": 221
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "id": 68,
+      "type": "table",
+      "title": "Ollama loaded models",
+      "description": "Models Ollama has loaded (/api/ps): the context length each was loaded with, and VRAM as Ollama reports it, which leaves out most of the KV cache -- the per-GPU panel is the real figure.",
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Context"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Reported VRAM"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "expr": "max by (model, runner) (ollama_model_context_length)",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        },
+        {
+          "expr": "max by (model, runner) (ollama_model_reported_vram_bytes)",
+          "format": "table",
+          "instant": true,
+          "refId": "B"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "model": "Model",
+              "runner": "Runner",
+              "Value #A": "Context",
+              "Value #B": "Reported VRAM"
+            }
+          }
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 4,
+        "y": 221
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "id": 69,
+      "type": "timeseries",
+      "title": "Ollama VRAM per GPU",
+      "description": "VRAM held by host Ollama runner processes on each GPU (nvidia-smi). Shows which card the models landed on and whether a load spread across several.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (gpu) (ollama_runner_gpu_memory_bytes)",
+          "legendFormat": "GPU {{gpu}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 221
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 228
+      },
+      "id": 60,
+      "panels": [],
+      "title": "Legacy / Gated (from 0.3)",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 61,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(neo4j_bolt_accumulated_processing_time_bucket[5m])) * 1000",
+          "refId": "A",
+          "legendFormat": "p95"
+        }
+      ],
+      "title": "Neo4j Query Time (ms)",
+      "type": "timeseries",
+      "description": "CONDITIONAL -- only has data where Neo4j runs. The 0.5 host runs ArcadeDB instead (no Neo4j), so it is empty there. Carried over from 0.3.",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 229
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "id": 62,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(opensearch_indices_search_query_total[5m])) by (cluster)",
+          "refId": "A",
+          "legendFormat": "{{cluster}}"
+        }
+      ],
+      "title": "OpenSearch Query Rate",
+      "type": "timeseries",
+      "description": "DEPRECATED -- Module 17 (OpenSearch / hybrid-search) is retired; no OpenSearch is running. Kept for 0.3 parity.",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 236
+      }
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "style": "dark",
+  "tags": [
+    "raptor",
+    "0.5",
+    "overview"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Raptor 0.5 Overview",
+  "uid": "raptor-05-overview",
+  "version": 1,
+  "weekStart": ""
+}

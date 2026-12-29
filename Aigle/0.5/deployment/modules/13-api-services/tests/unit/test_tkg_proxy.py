@@ -47,6 +47,14 @@ class FakeSearch:
         pass
 
 
+@pytest.fixture(autouse=True)
+def _no_guardrail(monkeypatch):
+    """These tests are about what reaches module 25, not screening: with the guardrail on they
+    used to pass only because an unreachable Guardrail Service failed open (BF05-14 now fails
+    closed). Screening of /search/tkg is covered in test_guardrail_fail_closed.py."""
+    monkeypatch.setattr(get_settings(), "gr_enabled", False)
+
+
 @pytest.fixture
 def db():
     fake = FakePersonalDB()
@@ -123,7 +131,7 @@ def test_v2_fields_and_unknown_fields_reach_module_25(db):
     assert r.status_code == 200
     _, body = db.bodies[0]
     assert (body["version"], body["sort"], body["cursor"], body["window"]) == (2, "relevance", "abc", {"start": "2010"})
-    assert body["as_of"] == "2026-01-01"               # not dropped here: Module 25 refuses it by name
+    assert body["as_of"] == "2026-01-01"               # TMP-10: Module 25 validates it and returns it
     assert (body["reference"], body["reference_relations"]) == ({"text": "x"}, ["after"])      # P16
 
 
@@ -148,4 +156,6 @@ def test_a_refused_v2_request_is_a_structured_400_not_a_500():
     finally:
         for k, v in previous.items():
             app.dependency_overrides.pop(k, None) if v is None else app.dependency_overrides.__setitem__(k, v)
-    assert r.status_code == 400 and r.json()["detail"] == refusal
+    body = r.json()
+    assert r.status_code == 400 and body["type"] == "urn:raptor:error:UNSUPPORTED_FEATURES"
+    assert body["features"] == ["as_of"] and body["see"] == "/personal/temporal/capabilities"

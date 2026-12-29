@@ -12,6 +12,7 @@ def main() -> None:
     logging.basicConfig(
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
         handlers=[logging.FileHandler(settings.stdio_log_path)],  # avoid polluting stdout
+        force=True,  # FastMCP already set up a stderr handler on import
     )
 
     # mcp's own lifespan (app/mcp_server.py::_lifespan) obtains the server

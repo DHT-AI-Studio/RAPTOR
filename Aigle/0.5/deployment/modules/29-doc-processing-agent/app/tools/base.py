@@ -58,6 +58,7 @@ class BaseLLMTool:
             "options": {
                 "max_tokens": self._cfg.llm_max_tokens,
                 "temperature": 0.2,
+                "num_ctx": self._cfg.llm_num_ctx,
             },
         }
         own_client = self._client is None

@@ -5,7 +5,6 @@ import os
 SERVICE_NAME = "video_orchestrator_service"
 
 # Kafka配置
-#KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
 KAFKA_GROUP_ID = 'video-orchestrator-service-group'
 
 # Topic配置 - listen to
@@ -44,7 +43,6 @@ KAFKA_TOPIC_INDEX_COMPLETED = "personal-index-completed"
 KAFKA_TOPIC_DLQ = "video-processing-dlq"
 
 # SeaweedFS配置
-#SEAWEEDFS_BASE_URL = "http://192.168.57.156:8086"
 SEAWEEDFS_TIMEOUT = 30
 SEAWEEDFS_RETRY_COUNT = 3
 
@@ -62,6 +60,20 @@ ASSET_MANAGEMENT_URL = os.environ.get("ASSET_MANAGEMENT_URL", "http://raptor-ass
 TEMP_FILE_DIR = "/tmp/media_processing/video_processing"  # nosec B108 -- fixed base directory constant, matches the docker-compose volume layout, not a per-request predictable filename
 TEMP_FILE_CLEANUP_DELAY = 300
 
+# Per-moment lists scale with video length and can exceed Kafka's
+# max_request_size when embedded inline in a message (VIE01: a 113-minute
+# video's chunking_moments alone serialized past 800KB) -- written here and
+# passed as a path instead, same pattern as summary_result_path/
+# video_analysis_path/audio_analysis_path.
+MOMENTS_DIR = os.path.join(TEMP_FILE_DIR, "moments")
+
+# Defense-in-depth alongside the above: the broker's own message.max.bytes/
+# replica.fetch.max.bytes (05-kafka-cluster/docker-compose.yml) are raised to
+# match, so a message that's still bigger than the 1MB aiokafka/Kafka default
+# for some other reason gets a real chance to send instead of a guaranteed
+# MessageSizeTooLargeError.
+KAFKA_MAX_REQUEST_SIZE = 10 * 1024 * 1024
+
 # 狀態管理配置
 STATE_TIMEOUT = 1800  # 30分鐘超時
 MAX_RETRY_COUNT = 3
@@ -71,7 +83,6 @@ LOG_LEVEL = "INFO"
 LOG_FILE = "video_orchestrator_service.log"
 
 # Redis 配置
-#REDIS_HOST = "192.168.57.156"
 #REDIS_PORT = 6391
 REDIS_DB = 0
 REDIS_KEY_PREFIX = "video_orchestrator:"

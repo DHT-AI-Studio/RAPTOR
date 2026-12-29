@@ -153,16 +153,16 @@ pip install --upgrade raptor-ai
 
 ## Security Features
 
-### Current Release (Aigle 0.5)
+### Current Release (Aigle 0.5.1)
 
 - Input validation and sanitization
-- Secrets supplied through environment configuration (`deploy.sh --init-env`), not hardcoded
+- Secrets supplied through environment configuration (`deploy.sh --init-env`), not hardcoded; required secrets have no default and startup fails without them
 - LLM input/output content moderation via the Guardrail Service (Module 23)
 - Cross-service GDPR/CCPA erasure, export, DSAR, consent, retention and legal hold via the Privacy Compliance Service (Module 33)
 - Ticket-based authentication for real-time audio sessions (Module 34)
 - Dependencies from trusted sources
 
-Known gaps (for example, guardrail coverage that is not yet enforced at every entry point) are listed in [`Aigle/0.5/docs/CHANGELOG.md`](../Aigle/0.5/docs/CHANGELOG.md).
+Known gaps are listed in [`Aigle/0.5/docs/CHANGELOG.md`](../Aigle/0.5/docs/CHANGELOG.md).
 
 ### Planned Features
 

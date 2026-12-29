@@ -87,3 +87,11 @@ _INDEXER_DIR = os.path.join(
 )
 if _INDEXER_DIR not in sys.path:
     sys.path.append(_INDEXER_DIR)
+
+# GB-6: expose document_summary_service to test_document_summary_guardrail.
+_SUMMARY_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "worker", "services", "document_summary_service",
+)
+if _SUMMARY_DIR not in sys.path:
+    sys.path.append(_SUMMARY_DIR)

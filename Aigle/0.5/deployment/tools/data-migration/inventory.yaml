@@ -1,0 +1,459 @@
+# V05-12 -- every v0.4 state store, and what happens to it in v0.5.
+#
+# Built on docs/_internal/gdpr-data-inventory.yaml (VIE01-355), which lists every store that can hold personal
+# data; each of its ids is classified here (gdpr_inventory_id), plus the configuration stores it does
+# not cover. Checked by tests/unit/test_inventory.py: required fields, allowed values, every GDPR
+# inventory id accounted for.
+#
+# decision:
+#   migrate           copied to v0.5 by this tool (tooling: the command) or by a follow-up (tooling
+#                     names it); the v0.4 copy stays read-only until the migration is accepted
+#   rebuild           v0.5 regenerates it from migrated data or from the repo; nothing is copied
+#   retain_read_only  stays on the v0.4 host, read-only, until its own retention ends; not copied
+#   exclude           not copied and not kept beyond the v0.4 host's decommissioning
+# sensitivity: none | internal | personal | special_category (GDPR Art. 9) | credentials
+# volume: "measure" means `python -m app measure` reports it; figures given are from the GDPR inventory
+#   checks (2026-10-12..20), not a measurement for this migration.
+# downtime: what the store needs from the cutover window.
+
+version: "1.0"
+ticket: V05-12
+based_on: docs/_internal/gdpr-data-inventory.yaml (verified_against_commit 5a5807d)
+
+stores:
+  # ── Migrated by this tool (phase 1) ───────────────────────────────────────
+  - id: arcadedb_personal
+    gdpr_inventory_id: [arcadedb_personal_index, arcadedb_faces]
+    store: ArcadeDB, one database per user (user_<sub>) -- Chunk, Source, Entity, TemporalFact, Temporal* job documents, SourceExpiry; Face, FaceTrace, FaceGroup, Identity, IdentityHistory and their edges
+    module: "25"
+    decision: migrate
+    owner: Module 25 (personal DB) maintainer
+    schema: deployment/modules/25-personal-db-service/app/services/schema_init.py and source_expiry.py; the target schema is created by the v0.5 Module 25 (POST /internal/db/init)
+    volume: 10 databases, 193,807 records (largest 169,270; 2 empty) -- measured on the v0.4 host 2026-10-29
+    sensitivity: special_category
+    retention: until the user deletes a source or the account is erased; sources with a SourceExpiry stop at expires_at
+    downtime: write freeze for the user's final pass (Module 25 consumer and identity API); earlier passes run live and are re-run idempotently
+    rationale: Identities, names and face groupings are curated by users and cannot be regenerated; re-indexing every asset would re-run GPU/LLM extraction and lose manual edits. Expired sources are left out. The face layer migrates for every user, whatever their face_detection consent. v0.4 detected faces without asking (GD-11's consent gate is v0.5), so most users have faces but never granted face_detection. Those faces are already in use (names, merges, People Search), and dropping them would lose that work. In v0.5, GD-11 still applies from the first day -- new videos are only face-detected with consent, People Search needs it, and a later withdrawal deletes the migrated face layer too.
+    tooling: python -m app run --stores personal_db
+
+  - id: pg_gdpr_records
+    gdpr_inventory_id: [pg_gdpr_records]
+    store: PostgreSQL privacy_compliance -- gdpr_consent_history, gdpr_erasure_jobs, gdpr_access_log, gdpr_restriction_log, gdpr_objection_log, gdpr_legal_holds (PRIV-X4)
+    module: "33"
+    decision: migrate
+    owner: Module 33 (privacy compliance) maintainer / DPO
+    schema: deployment/modules/03-database/init/postgresql/002_gdpr.sql .. 008_gdpr_rights.sql
+    volume: gdpr_erasure_jobs 0 rows, gdpr_access_log 0; gdpr_consent_history, gdpr_restriction_log, gdpr_objection_log absent on the v0.4 host (006/008 never applied); database 8 MB -- measured 2026-10-29
+    sensitivity: personal
+    retention: legal holds -- consent history 7 years, erasure jobs 3 years, restriction/objection logs and legal holds kept; access log 365 days (rows older than the policy are not migrated)
+    downtime: Module 33 write freeze for the final pass (consent changes, erasure requests)
+    rationale: Proof of consent, erasure and access must survive the move (GDPR Art. 7(1), 17, 30). A legal hold (open or released) moves with its user, so an open hold keeps blocking erasure on v0.5. Rows about erased subjects keep their original id; export download links are not copied. Not migrated -- gdpr_retention_log (v0.4's own retention runs), gdpr_retention_policies (v0.5 seeds its own), and audit_events (CF-4, hash-only events v0.5 modules write themselves).
+    tooling: python -m app run --stores postgres
+
+  - id: pg_personal_db_events
+    gdpr_inventory_id: [pg_personal_db_events]
+    store: PostgreSQL personal_db -- personal_db_audit (deletion audit), personal_index_events (consumer dedup)
+    module: "25"
+    decision: migrate
+    owner: Module 25 (personal DB) maintainer
+    schema: deployment/modules/03-database/init/postgresql/001_init.sql (personal_db section)
+    volume: personal_db_audit 6 rows, personal_index_events 411; database 8 MB -- measured 2026-10-29
+    sensitivity: personal
+    retention: indefinite (no policy)
+    downtime: same freeze as arcadedb_personal
+    rationale: The deletion audit is the only record of what dropped databases held. Dedup rows are re-keyed to the v0.5 user (event_id includes the user id) so already-indexed versions are not indexed twice.
+    tooling: python -m app run --stores postgres
+
+  # ── Migrated by follow-ups (phase 2) ──────────────────────────────────────
+  - id: keycloak_users
+    gdpr_inventory_id: [keycloak]
+    store: Keycloak realm users (raptor-keycloak-db) -- user_entity, credential, user_attribute (GD-5 consent attributes), role and group mappings
+    module: "06"
+    decision: migrate
+    owner: Platform / identity (Module 06)
+    schema: Keycloak 26.x database; realm dhtsolution
+    volume: measure in Keycloak admin (users per realm)
+    sensitivity: credentials
+    retention: until the account is deleted
+    downtime: login freeze from the export to the end of the import; sessions are not migrated (users sign in again)
+    rationale: Keeping each user's sub makes the mapping an identity and keeps every owner column valid. A kc.sh export carries the password hashes (the Admin API cannot read them); partialImport keeps ids, hashes, attributes (GD-5 consent) and timestamps. Roles, groups and clients the v0.5 realm does not define are dropped and reported, never created. Erased users are not migrated; disabled accounts stay disabled. The realm itself is rebuilt (keycloak_realm_config).
+    tooling: python -m app run --stores keycloak --keycloak-export <dir>; python -m app keycloak-mapping <dir> drafts the mapping
+
+  - id: object_storage_assets
+    gdpr_inventory_id: [seaweedfs_lakefs_bucket, lakefs_metadata, pg_asset_commit_history, pg_asset_audit_log]
+    store: SeaweedFS bucket lakefs (the LakeFS repository asset-management, one shared branch main) and PostgreSQL asset_management (LakeFS kv, filemeta, commit_history, audit_log)
+    module: "04"
+    decision: migrate
+    owner: Platform / storage (Module 04)
+    schema: LakeFS + deployment/modules/04-object-storage (asset_management)
+    volume: 31,558 data objects, 31.4 GB, plus 2,370 lakeFS metadata objects, 1.35 GB; commit_history 424 rows (369 active, 21 archived, 19 uploaded, 12 failed, 3 unregistered), audit_log 5,953; asset_management database 44 MB -- measured 2026-10-29. The bulk of the migration -- copy it while v0.4 runs
+    sensitivity: personal
+    retention: until the user deletes the asset or its archive/destroy date passes
+    downtime: objects copy while v0.4 runs (they never change once written); the upload freeze covers only a last object pass and the history restore
+    rationale: Original files are what everything else is derived from. Every version_id is a LakeFS commit id, held by Module 25, the face pipeline and the asset tables, so the history is restored with the same commit ids (lakeFS refs dump/restore) instead of re-uploading. Only the files of migrated users' live assets and their identity photos are copied; erased users' (unattributed after GD-1), destroyed, expired, restricted and unmapped ones are not, and read as 410 on v0.5. The restored history keeps those files' paths and names (lakefs_metadata; a known limitation). LakeFS's own kv tables are recreated by the restore, and filemeta is SeaweedFS's filer store, rebuilt by v0.5's SeaweedFS; neither is copied as a table.
+    tooling: python -m app run --stores objects postgres [--restore-refs in the freeze]
+
+  - id: memvid
+    gdpr_inventory_id: [memvid]
+    store: MemVID files ${MEM_STORAGE_ROOT}/user_<id>/ (volume 26-memory-service_memvid_storage)
+    module: "26"
+    decision: migrate
+    owner: Module 26 (memory) maintainer
+    schema: session_<id>_<n>.mv2, long_term_<n>.mv2, media/<type>_<hash>.mv2, each with a .meta.json sidecar (Module 26 app/core/paths.py, session_shards.py)
+    volume: 4 user directories, 57 MB in 63 files (36 session, 9 long-term, 18 empty files of an unclassified kind -- to be identified), 18 sessions -- measured 2026-10-29
+    sensitivity: personal
+    retention: sessions 365 days (GD-3 memvid_sessions, by the newest shard's mtime); long-term and media until deleted
+    downtime: Module 26 write freeze for the final copy
+    rationale: Conversation memory cannot be regenerated. Files are copied byte for byte with sha256 checks and their mtime kept (the retention clock); sessions past retention are not copied; the directory is renamed for the v0.5 user. Must be written as Module 26's uid (10026).
+    tooling: python -m app run --stores memvid
+
+  - id: redis_memory_index
+    gdpr_inventory_id: [redis_memory_and_chat]
+    store: Redis memory:sessions:{user_id} / memory:session:* (session index) and chat_memory:{user_id}
+    module: "26, 15"
+    decision: migrate
+    owner: Module 26 (memory) maintainer
+    schema: key patterns in the GDPR inventory
+    volume: 4 users indexed -- measured 2026-10-29
+    sensitivity: personal
+    retention: chat_memory per MEMORY_TTL; session index until the session is deleted
+    downtime: none beyond memvid's
+    rationale: Module 26 lists sessions from this index, not from the directory, and has no rebuild from files -- copying the files alone would hide every migrated session. The index entries of each migrated session are copied under the target user; a session the source index lost gets an entry scored by its newest shard's mtime. chat_memory is a TTL cache and is not copied.
+    tooling: python -m app run --stores memvid (with the files)
+
+  - id: pg_benchmark_owned
+    gdpr_inventory_id: [pg_benchmark_runs, pg_benchmark_schemas]
+    store: PostgreSQL benchmark.benchmark_runs (branch_id) and benchmark_schemas (owner_id)
+    module: "22"
+    decision: migrate
+    owner: Module 22 (benchmark) maintainer
+    schema: deployment/modules/03-database/init/postgresql/001_init.sql (benchmark), 006_gdpr_consent.sql
+    volume: 7 schemas, 8 runs; database 8 MB -- measured 2026-10-29
+    sensitivity: personal
+    retention: runs 90 days (GD-3 benchmark_runs); schemas indefinite
+    downtime: none (Module 22 is a placeholder; quiesce it)
+    rationale: User-owned rows with an owner column. Schemas move before runs. Unowned schemas (pre-GD-5, autotune) move as they are, because other users' runs point at them; a run whose schema was not migrated (its owner erased or unmapped) is left out as parent_not_migrated. Runs past the 90-day policy are not migrated.
+    tooling: python -m app run --stores postgres
+
+  - id: pg_moderation_flags
+    gdpr_inventory_id: [pg_moderation_flags]
+    store: PostgreSQL guardrails.moderation_flags (CM-5)
+    module: "23"
+    decision: migrate
+    owner: Module 23 (guardrails) maintainer / content moderation admins
+    schema: deployment/modules/23-guardrail-service/app/db/schema.py (Module 23 startup DDL)
+    volume: not measured -- CM-5 may not be deployed on the v0.4 host; the tool reports the table as absent then
+    sensitivity: personal
+    retention: GD-3 by status -- cleared 90 days, flagged/removed 1095 days ("Legal record"); expired rows are not migrated
+    downtime: none -- moderation keeps running; a final pass picks up later flags idempotently
+    rationale: Pending reviews and confirmed violations must survive the move, or v0.5 would show flagged content as unreviewed and lose the record of removals. branch_id is rewritten to the v0.5 user; event_id is cleared, since it points at the v0.4 host's audit_events, which are not migrated. Flags of erased users are not migrated.
+    tooling: python -m app run --stores postgres
+
+  - id: pg_guardrail_policies
+    gdpr_inventory_id: [pg_guardrail_policies]
+    store: PostgreSQL guardrails.guardrail_policies
+    module: "23"
+    decision: migrate
+    owner: Module 23 (guardrails) maintainer
+    schema: Module 23 startup DDL
+    volume: 1 row (2026-10-14)
+    sensitivity: internal
+    retention: n/a
+    downtime: none
+    rationale: Admin-authored configuration; reviewed against v0.5's seeded policies, then applied through Module 23's API so the change is audited.
+    tooling: follow-up -- reviewed by hand (config review)
+
+  # ── Rebuilt in v0.5 ───────────────────────────────────────────────────────
+  - id: configuration_env
+    store: deployment/modules/.env and per-module .env files (endpoints, feature flags, ports, model choices, secrets)
+    module: all
+    decision: rebuild
+    owner: Platform (deployment)
+    schema: deployment/modules/*/.env.example
+    volume: one file per module
+    sensitivity: credentials
+    retention: n/a
+    downtime: none (prepared before cutover)
+    rationale: v0.5 has its own .env.example; settings are carried over by review, not copied. Secrets are regenerated, never reused.
+    tooling: python -m app config-diff v04.env v05.env (key names only; flags secrets equal on both sides)
+
+  - id: keycloak_realm_config
+    store: Keycloak realm settings, clients (raptor-gateway, raptor-mcp...), roles, mappers
+    module: "06"
+    decision: rebuild
+    owner: Platform / identity (Module 06)
+    schema: deployment/modules/06-authentication/realm-import/dhtsolution-realm.json
+    volume: one realm
+    sensitivity: credentials
+    retention: n/a
+    downtime: none (imported before users)
+    rationale: The realm is defined in the repo; v0.5 imports its own version. Changes made by hand in the v0.4 admin console are found by comparing a realm export with the repo file and folded into the repo.
+    tooling: Keycloak realm import (Module 06 startup); manual diff of a v0.4 realm export
+
+  - id: kafka_topics
+    gdpr_inventory_id: [kafka_media_pipelines, kafka_personal_index, kafka_grpc_gateway]
+    store: Kafka topics (requests/results/dlq, personal-index-*, gdpr-erasure-requests, asset-upload-finalized, media-analysis-requests) and their messages
+    module: "05, 09-12, 25, 33, 36"
+    decision: rebuild
+    owner: Platform / messaging (Module 05)
+    schema: topics created by the module init scripts
+    volume: 7-day retention (20 live topics on 2026-10-12)
+    sensitivity: special_category
+    retention: 7 days (DLQ 30 days)
+    downtime: drain before cutover -- stop producers, let consumers empty every requests topic, inspect DLQs
+    rationale: In-flight messages belong to the v0.4 pipeline. Topics are recreated empty; nothing is replayed into v0.5. Unprocessed DLQ items are re-submitted from the source asset after cutover.
+    tooling: Module 05 topic init
+
+  - id: monitoring
+    gdpr_inventory_id: [prometheus]
+    store: Prometheus TSDB, Grafana dashboards and alert rules (14-monitoring)
+    module: "14"
+    decision: rebuild
+    owner: Platform / monitoring (Module 14)
+    schema: deployment/modules/14-monitoring config
+    volume: 15-day TSDB
+    sensitivity: none
+    retention: 15 days
+    downtime: none
+    rationale: Dashboards and rules are in the repo; metric history is not carried over.
+    tooling: Module 14 provisioning
+
+  - id: redis_gdpr_flags
+    gdpr_inventory_id: [redis_gdpr_flags]
+    store: Redis gdpr:erased_users, gdpr:voice_recording_disabled:{user_id}
+    module: "33, 25"
+    decision: exclude
+    owner: Module 33 (privacy compliance) maintainer
+    schema: key patterns in the GDPR inventory
+    volume: small (30/90-day TTL)
+    sensitivity: personal
+    retention: 30 / 90 days
+    downtime: none
+    rationale: gdpr:erased_users stops Module 25 indexing late Kafka messages for erased users; v0.5 receives no v0.4 messages and erased subjects are not migrated, so it has nothing to stop. The voice flag is set by Module 33 on withdrawal and read by no 0.4 service (Module 34 does not check it yet); the withdrawal itself is in the migrated gdpr_consent_history.
+    tooling: none
+
+  # ── Kept on v0.4, read-only ───────────────────────────────────────────────
+  - id: pg_guardrail_violations
+    gdpr_inventory_id: [pg_guardrail_violations]
+    store: PostgreSQL guardrails.guardrail_violations
+    module: "23"
+    decision: retain_read_only
+    owner: Module 23 (guardrails) maintainer
+    schema: Module 23 startup DDL
+    volume: measure
+    sensitivity: personal
+    retention: 90 days (GD-3 guardrail_violations)
+    downtime: none
+    rationale: Holds flagged message text with no owner column, so it cannot be re-keyed or limited per user. It ages out on v0.4 within 90 days of cutover.
+    tooling: none
+
+  - id: logs
+    gdpr_inventory_id: [loki_logs, docker_container_logs]
+    store: Loki (14-monitoring) and Docker json-file logs on the v0.4 host
+    module: "14, all"
+    decision: retain_read_only
+    owner: Platform / monitoring (Module 14)
+    schema: n/a
+    volume: host disk
+    sensitivity: personal
+    retention: Loki has no retention configured (GD-3 documents enabling it); Docker logs rotate
+    downtime: none
+    rationale: Log lines carry user ids and some content with no owner field; copying them would spread personal data. Kept on v0.4 for incident investigation until the host is retired.
+    tooling: none
+
+  - id: nfs_aiml_and_training
+    gdpr_inventory_id: [nfs_aiml_and_training]
+    store: Volumes tmp/data of modules 07, 16, 22 -- training datasets, checkpoints
+    module: "07, 16, 22"
+    decision: retain_read_only
+    owner: ML / training (Module 16)
+    schema: n/a
+    volume: measure (du)
+    sensitivity: personal
+    retention: until deleted through the training job API
+    downtime: none
+    rationale: Datasets have no recorded owner and may hold personal data; each one is copied only when its owner asks for it and confirms its contents.
+    tooling: none
+
+  - id: pg_raptor_legacy_asset_tables
+    gdpr_inventory_id: [pg_raptor_legacy_asset_tables]
+    store: PostgreSQL raptor -- audit_log, commit_history, filemeta (older copy of asset_management)
+    module: "04"
+    decision: retain_read_only
+    owner: Platform / storage (Module 04)
+    schema: legacy
+    volume: measure
+    sensitivity: personal
+    retention: indefinite
+    downtime: none
+    rationale: Superseded by asset_management; kept until the GDPR inventory's open item (does anything still write it) is closed, then dropped with the host.
+    tooling: none
+
+  # ── Not migrated ──────────────────────────────────────────────────────────
+  - id: seaweedfs_gdpr_exports
+    gdpr_inventory_id: [seaweedfs_gdpr_exports]
+    store: SeaweedFS bucket raptor-gdpr-exports
+    module: "33"
+    decision: exclude
+    owner: Module 33 (privacy compliance) maintainer
+    schema: n/a
+    volume: test exports only (2026-10-20)
+    sensitivity: personal
+    retention: 72 hours
+    downtime: none
+    rationale: Temporary export ZIPs; a user who needs one asks again on v0.5.
+    tooling: none
+
+  - id: seaweedfs_gdpr_agent_authorizations
+    gdpr_inventory_id: [seaweedfs_gdpr_agent_authorizations]
+    store: SeaweedFS bucket raptor-gdpr-agent-authorizations
+    module: "33"
+    decision: exclude
+    owner: Module 33 (privacy compliance) maintainer / DPO
+    schema: n/a
+    volume: none -- new in v0.5
+    sensitivity: personal
+    retention: 3 years
+    downtime: none
+    rationale: New in v0.5 (PRIV-X2, CCPA authorized agents); nothing on v0.4 to move.
+    tooling: none
+
+  - id: seaweedfs_backup_volume
+    gdpr_inventory_id: [seaweedfs_backup_volume]
+    store: SeaweedFS filer.backup volume
+    module: "04"
+    decision: exclude
+    owner: Platform / storage (Module 04)
+    schema: n/a
+    volume: same as the buckets
+    sensitivity: personal
+    retention: indefinite (deletions never propagate -- PRIV-X5)
+    downtime: none
+    rationale: v0.5 sets up its own backup. Copying this one would bring back erased users' files.
+    tooling: none
+
+  - id: pg_benchmark_experiments
+    gdpr_inventory_id: [pg_benchmark_experiments]
+    store: PostgreSQL benchmark.experiments
+    module: "22"
+    decision: exclude
+    owner: Module 22 (benchmark) maintainer
+    schema: 001_init.sql (benchmark)
+    volume: 0 rows (2026-10-14)
+    sensitivity: personal
+    retention: indefinite
+    downtime: none
+    rationale: Empty, and free-text goals with no owner could not be attributed.
+    tooling: none
+
+  - id: mlflow
+    gdpr_inventory_id: [pg_mlflow, mlflow_artifacts]
+    store: PostgreSQL mlflow and the MLflow artifact store
+    module: "07"
+    decision: exclude
+    owner: ML / training (Module 07)
+    schema: MLflow 3.15
+    volume: no runs recorded (2026-10-19/20)
+    sensitivity: internal
+    retention: indefinite
+    downtime: none
+    rationale: Empty apart from the default workspace; v0.5 starts its own MLflow.
+    tooling: none
+
+  - id: pg_structural_only
+    gdpr_inventory_id: [pg_gateway_tables, pg_tkg_temporal_facts]
+    store: PostgreSQL gateway (api_keys, query_audit, registered_agents) and tkg.temporal_facts
+    module: "13, 25"
+    decision: exclude
+    owner: Module 13 (gateway) / Module 25 maintainers
+    schema: 001_init.sql
+    volume: 0 rows
+    sensitivity: credentials
+    retention: n/a
+    downtime: none
+    rationale: Defined but never written in 0.4.
+    tooling: none
+
+  - id: redis_transient
+    gdpr_inventory_id: [redis_pipeline_state, redis_asset_caches, redis_gateway_rate_limit, redis_realtime_audio_sessions, redis_grpc_gateway]
+    store: Redis pipeline state, thumbnail/presign caches, rate limits, realtime audio sessions, gRPC job state
+    module: "04, 09-13, 16, 22, 25, 34, 36"
+    decision: exclude
+    owner: Platform / cache (Module 02)
+    schema: key patterns in the GDPR inventory
+    volume: TTL-bound
+    sensitivity: personal
+    retention: seconds to 7 days
+    downtime: drain with Kafka (no job in flight at cutover)
+    rationale: Caches and in-flight state, all with TTLs; v0.5 regenerates what it needs.
+    tooling: none
+
+  - id: redis_mcp_records
+    gdpr_inventory_id: [redis_mcp_records]
+    store: Redis db 1 -- mcp:creds:{token}, mcp:agent-owner:{client_id}, mcp:token:server
+    module: "27"
+    decision: exclude
+    owner: Module 27 (MCP) maintainer
+    schema: key patterns in the GDPR inventory
+    volume: a few keys
+    sensitivity: credentials
+    retention: token TTL; owner mapping has none
+    downtime: none
+    rationale: Credentials are never migrated; agents register again against v0.5 (and get v0.5 tokens).
+    tooling: none
+
+  - id: voice_biometrics
+    gdpr_inventory_id: [module35_speaker_embeddings, module34_voice_recordings]
+    store: Redis inf:speaker:* (Module 35 speaker embeddings); Module 34 recordings (SeaweedFS WAVs + realtime_audio.rt_audio_recordings)
+    module: "34, 35"
+    decision: exclude
+    owner: Module 35 (inference) maintainer
+    schema: key patterns in the GDPR inventory
+    volume: not deployed on the 0.4 host
+    sensitivity: special_category
+    retention: 24 hours
+    downtime: none
+    rationale: Neither is deployed on 0.4, so there is nothing to move. Speaker embeddings are 24-hour caches, recreated on use (with voice_clone consent, GD-11). Recordings start on v0.5 (voice_recording consent).
+    tooling: none
+
+  - id: nfs_media_tmp
+    gdpr_inventory_id: [nfs_media_tmp]
+    store: Volume media-tmp (/tmp/media_processing)
+    module: "09-13"
+    decision: exclude
+    owner: Platform (media workers)
+    schema: n/a
+    volume: 24-hour working files
+    sensitivity: personal
+    retention: 24 hours
+    downtime: drain with Kafka
+    rationale: Working copies, deleted hourly.
+    tooling: none
+
+  - id: retired_global_indexes
+    gdpr_inventory_id: [retired_global_indexes]
+    store: Qdrant collection raptor, OpenSearch (Modules 17/20, retired)
+    module: "17, 20"
+    decision: exclude
+    owner: Module 25 maintainer (replacement)
+    schema: pre-0.4
+    volume: Qdrant 2 points (2026-10-12)
+    sensitivity: personal
+    retention: indefinite
+    downtime: none
+    rationale: Replaced by Module 25's per-user index; nothing reads them.
+    tooling: none
+
+  - id: migration_bookkeeping
+    gdpr_inventory_id: [migration_arcadedb_bookkeeping, migration_pg_ledger, migration_reports, migration_keycloak_export]
+    store: What this tool itself writes or reads on the side -- MigrationLedger/MigrationEdge in each target user database, raptor_migration.ledger in each target PostgreSQL database, the operator's reports, and the Keycloak export
+    module: tools/data-migration
+    decision: exclude
+    owner: Migration operator
+    schema: app/personal_db.py, app/postgres.py
+    volume: one claim per user, one row per migrated edge or PostgreSQL row
+    sensitivity: personal
+    retention: until the migration is accepted (README, Bookkeeping)
+    downtime: none
+    rationale: Created on v0.5 by the migration; nothing of it exists on v0.4. Listed so every store in the GDPR inventory is accounted for here.
+    tooling: none

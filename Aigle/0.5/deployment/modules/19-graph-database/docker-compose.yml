@@ -8,7 +8,7 @@ services:
     container_name: raptor-neo4j-${RAPTOR_VERSION}
     hostname: raptor-neo4j
     environment:
-      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-raptor0.3}
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?set NEO4J_PASSWORD in deployment/modules/.env}
       NEO4J_PLUGINS: '["apoc", "graph-data-science"]'
       NEO4J_dbms_memory_heap_max__size: 4G
       NEO4J_dbms_memory_pagecache_size: 2G
@@ -54,7 +54,7 @@ services:
     volumes:
       - ./init:/init:ro
     environment:
-      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-raptor0.3}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?set NEO4J_PASSWORD in deployment/modules/.env}
       NEO4J_USER: ${NEO4J_USER:-neo4j}
     command: >
       bash -c "

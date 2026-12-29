@@ -11,13 +11,27 @@ aiokafka==0.12.0
 aiohttp==3.12.15
 python-dotenv==1.1.1
 redis
+opencc-python-reimplemented==0.1.7
 
 # video_face_detection_service (non-GPU parts: sampling, shot boundaries, tracking,
 # clustering, Kafka handler, /embed-face)
 aiofiles==24.1.0
+Pillow==11.3.0
+Requests==2.32.5
+tenacity==9.1.4
+transformers==4.51.3
 scipy==1.15.3
 numpy==1.26.4
 opencv-python-headless
 fastapi>=0.100.0
 python-multipart>=0.0.9
 httpx
+
+# Previously masked by packages left over in the self-hosted runner's shared Python;
+# CI now installs each module into its own clean venv (CI #1318 / #556),
+# so every import the unit tests reach must be listed here. Pin matches
+# 08-media-worker/requirements.txt.
+# video moderation code imports PIL.
+Pillow==11.3.0
+# video_indexer_service/kafka_handler.py imports opencc.
+opencc-python-reimplemented==0.1.7

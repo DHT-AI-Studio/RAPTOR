@@ -78,7 +78,7 @@ app = FastAPI(
     title="RAPTOR Training Service",
     description="AI Model Training and Fine-tuning Service for Aigle Platform. "
                 "Provides API endpoints for submitting, tracking, and managing model training jobs.",
-    version="0.2.0",
+    version="0.5.1",
     lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc",
@@ -95,7 +95,7 @@ def read_root():
     """Root endpoint returning service information."""
     return {
         "service": "RAPTOR Training Service",
-        "version": "0.2.0",
+        "version": "0.5.1",
         "status": "running",
         "description": "AI Model Training and Fine-tuning Service for Aigle Platform",
         "api_endpoints": {

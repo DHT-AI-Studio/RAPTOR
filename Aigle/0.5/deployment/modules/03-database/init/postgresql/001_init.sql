@@ -1,16 +1,23 @@
 -- Raptor PostgreSQL initialization
--- Runs automatically on first container startup via docker-entrypoint-initdb.d
+-- Runs on a fresh volume via docker-entrypoint-initdb.d, and again on every deploy via the
+-- postgres-migrate service, so every statement in init/postgresql/ must be safe to re-run.
 
 -- ==================== Create per-service databases ====================
-CREATE DATABASE mlflow;           -- 07-ai-ml-services
-CREATE DATABASE asset_management; -- 04-object-storage
-CREATE DATABASE gateway;          -- 09-api-services
+-- 07-ai-ml-services
+SELECT 'CREATE DATABASE mlflow' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'mlflow')\gexec
+-- 04-object-storage
+SELECT 'CREATE DATABASE asset_management' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'asset_management')\gexec
+-- 09-api-services
+SELECT 'CREATE DATABASE gateway' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'gateway')\gexec
 -- tkg: owned by module 19 (graph-database/Neo4j), one of the three deprecated modules (17/19/20,
 -- replaced by Module 25's ArcadeDB) -- confirmed empty on a live deployment.
 -- CREATE DATABASE tkg;
-CREATE DATABASE benchmark;        -- 22-benchmark-service
-CREATE DATABASE personal_db;      -- 25-personal-db-service
-CREATE DATABASE guardrails;       -- 23-guardrail-service
+-- 22-benchmark-service
+SELECT 'CREATE DATABASE benchmark' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'benchmark')\gexec
+-- 25-personal-db-service
+SELECT 'CREATE DATABASE personal_db' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'personal_db')\gexec
+-- 23-guardrail-service
+SELECT 'CREATE DATABASE guardrails' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'guardrails')\gexec
 
 -- ==================== asset_management ====================
 \connect asset_management
@@ -97,6 +104,8 @@ CREATE TABLE IF NOT EXISTS benchmark_schemas (
     -- (or, when other users' runs depend on it, detach) the user's schemas.
     owner_id   VARCHAR(255)
 );
+-- A table created before the column was added keeps its old shape, so add it explicitly too.
+ALTER TABLE benchmark_schemas ADD COLUMN IF NOT EXISTS owner_id VARCHAR(255);
 CREATE INDEX IF NOT EXISTS idx_bs_created ON benchmark_schemas (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bs_owner   ON benchmark_schemas (owner_id);
 
@@ -118,6 +127,7 @@ CREATE TABLE IF NOT EXISTS benchmark_runs (
     -- that don't set their own input.branch_id/input.user_id.
     branch_id            VARCHAR(255)
 );
+ALTER TABLE benchmark_runs ADD COLUMN IF NOT EXISTS branch_id VARCHAR(255);
 CREATE INDEX IF NOT EXISTS idx_br_schema  ON benchmark_runs (schema_id);
 CREATE INDEX IF NOT EXISTS idx_br_created ON benchmark_runs (created_at DESC);
 
@@ -182,5 +192,7 @@ CREATE TABLE IF NOT EXISTS personal_index_events (
     error        TEXT,                   -- set when the message was routed to the DLQ
     processed_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
+ALTER TABLE personal_index_events ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'processed';
+ALTER TABLE personal_index_events ADD COLUMN IF NOT EXISTS error TEXT;
 CREATE INDEX IF NOT EXISTS idx_pie_user ON personal_index_events (user_id);
 CREATE INDEX IF NOT EXISTS idx_pie_processed ON personal_index_events (processed_at DESC);

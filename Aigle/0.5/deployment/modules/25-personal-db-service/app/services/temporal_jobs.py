@@ -33,6 +33,7 @@ Not here yet: ingestion-time reasoning (P15). `complete` currently means extract
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -50,10 +51,11 @@ from app.core.config import settings
 from app.models.graph_index import EntityIndexRequest, TemporalFactIndexRequest
 from app.services import graph_indexer
 from app.services.arcadedb_client import ArcadeDBClient, db_name_for
+from app.services.graph_indexer import fact_dates
 from app.services.indexer import _ensure_ready, version_exists
 from app.services.schema_init import initialize_job_schema
-from app.services.temporal_normalize import NORMALIZER_VERSION, normalize_fact_dates
-from app.temporal import reasoning
+from app.services.temporal_normalize import NORMALIZER_VERSION
+from app.temporal import reasoning, reference
 from app.temporal.anchor import anchor_day
 from app.temporal.extract import (
     CANDIDATE_SCHEMA,
@@ -100,6 +102,30 @@ class Anchor:
     time: str | None = None
     source: str | None = None
     reason: str | None = None
+
+
+# Module 12's contextual chunking (document_analysis.py) wraps each chunk as
+# "[FILENAME] name [/FILENAME]\n[CONTEXT] an LLM's sentence [/CONTEXT]\n[CHUNK] the text [/CHUNK]".
+DOC_CHUNK = re.compile(r"\[CHUNK\] (.*) \[/CHUNK\]\s*\Z", re.DOTALL)
+
+
+def evidence_text(ep: dict[str, Any], text: str) -> tuple[str, int]:
+    """(the part of a Chunk's text that is evidence, where it starts). What a model or the pipeline wrote
+    around the source's own words is not evidence, so temporal extraction never reads it:
+    - a document chunk from Module 12 is wrapped in [FILENAME] / [CONTEXT] (an LLM's summary sentence) /
+      [CHUNK] tags -- only the [CHUNK] text counts (a year in the file name or the context is not a date
+      the document states);
+    - a video moment's synthesized text opens with `contextual:{...} / `, Module 11's LLM-written context --
+      only what follows (ASR / OCR / visual description) counts.
+    Offsets into the returned text plus the start are offsets into Chunk.text."""
+    if text.startswith("[FILENAME]") and (m := DOC_CHUNK.search(text)):
+        return m.group(1), m.start(1)
+    prefix = ep.get("contextual_prefix") or ep.get("contextual_text")
+    if ep.get("type") == "videos" and not ep.get("text") and prefix:
+        head = f"contextual:{{{prefix}}} / "
+        if text.startswith(head):
+            return text[len(head):], len(head)
+    return text, 0
 
 
 _HAN = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
@@ -175,7 +201,8 @@ async def call_model(messages: list[dict[str, str]]) -> dict[str, Any]:
     `parsed`), is read the old way, through parse_reply."""
     delay = settings.temporal_llm_retry_delay
     last: Exception | None = None
-    options: dict[str, Any] = {"temperature": 0.0, "think": settings.inference_think, "format": CANDIDATE_SCHEMA}
+    options: dict[str, Any] = {"temperature": 0.0, "num_ctx": settings.inference_num_ctx,
+                               "think": settings.inference_think, "format": CANDIDATE_SCHEMA}
     for attempt in range(settings.temporal_llm_retries + 1):
         if attempt:
             await asyncio.sleep(delay)
@@ -343,20 +370,24 @@ def entity_requests(accepted: list[Candidate]) -> list[EntityIndexRequest]:
 
 
 def fact_requests(version_id: str, accepted: list[Candidate], media: dict[str, tuple[int | None, int | None]],
-                  text_offsets: dict[str, int] | None = None) -> list[TemporalFactIndexRequest]:
+                  text_offsets: dict[str, int] | None = None,
+                  published: str | None = None) -> list[TemporalFactIndexRequest]:
     """*text_offsets*: where each chunk's segment text starts in Chunk.text, so the stored evidence offsets
-    point into Chunk.text."""
+    point into Chunk.text. *published*: the source's publish / capture day -- a "since X" fact is still true
+    then, so its end is ongoing, confirmed at that day (§5.1, F1)."""
     out = []
     for c in accepted:
         shift = (text_offsets or {}).get(c.chunk_id, 0)
         offsets = {k: [v[0] + shift, v[1] + shift] for k, v in (("date", c.date_offsets), ("entity", c.entity_offsets),
                                                                 ("value", c.value_offsets)) if v}
-        dates = normalize_fact_dates(c.time_start, c.time_end, settings.temporal_default_timezone)
+        ongoing = "ongoing" if c.kind == "since" and c.time_start and c.time_end is None else None
+        dates = fact_dates(c.time_start, c.time_end, ongoing, published, settings.temporal_default_timezone)
         eid = entity_id_for(c.entity)
         start_ms, end_ms = media.get(c.chunk_id, (None, None))
         out.append(TemporalFactIndexRequest(
             fact_id=fact_id(version_id, c, offsets, eid, dates), entity=c.entity, relation=c.relation,
-            value=c.value, entity_id=eid if is_named(c) else None, time_start=c.time_start, time_end=c.time_end, confidence=c.confidence,
+            value=c.value, entity_id=eid if is_named(c) else None, time_start=c.time_start, time_end=c.time_end,
+            end_state=ongoing, confirmed_active_at=published if ongoing else None, confidence=c.confidence,
             chunk_id=c.chunk_id, source_version_id=version_id, date_text=c.date_text, source_sentence=c.sentence,
             evidence_offsets=json.dumps(offsets, separators=(",", ":")), extent=c.extent, anchor=c.kind,
             extractor_version=EXTRACTOR_VERSION, media_start_ms=start_ms, media_end_ms=end_ms,
@@ -497,7 +528,7 @@ async def run_job(client: ArcadeDBClient, branch_id: str, key: str) -> str | Non
     media = {r["chunk_id"]: (r.get("media_start_ms"), r.get("media_end_ms")) for r in rows}
     text_offsets = {r["chunk_id"]: r.get("text_offset") or 0 for r in rows}
     written = await _write_facts(client, branch_id, db, version_id, entity_requests(accepted),
-                                 fact_requests(version_id, accepted, media, text_offsets))
+                                 fact_requests(version_id, accepted, media, text_offsets, published))
     kept = await _write_candidates(client, db, version_id, candidate_rows(version_id, unresolved, text_offsets))
 
     # P15 (§5.5): reasoning is the last step of the job -- `complete` means extraction *and* reasoning
@@ -631,6 +662,7 @@ async def reason_source(client: ArcadeDBClient, branch_id: str, db: str, version
             "normalizer_version": NORMALIZER_VERSION, "migration_version": NORMALIZER_VERSION,
             "requires_reextraction": False,
         }
+        row["ref_terms"] = reference.fact_keys(row)                     # P16
         sets = ", ".join(f"{k} = :{k}" for k in row)
         await client.command(db, f"UPDATE TemporalFact SET {sets} UPSERT WHERE fact_id = :fact_id", params=row)  # nosec B608 -- keys are this function's own literals
         if c.get("chunk_id"):
@@ -771,9 +803,11 @@ class TemporalJobRunner:
         self.queued: set[tuple[str, str]] = set()
         self.running: set[tuple[str, str]] = set()
         self.again: set[tuple[str, str]] = set()
+        self.contexts: dict[tuple[str, str], contextvars.Context] = {}
         self.tasks: list[asyncio.Task] = []
 
     def submit(self, branch_id: str, key: str) -> None:
+        self.contexts.setdefault((branch_id, key), contextvars.copy_context())   # the submitter's trace, for the job's logs
         if (branch_id, key) not in self.queued:
             self.queued.add((branch_id, key))
             self.queue.put_nowait((branch_id, key))
@@ -803,8 +837,9 @@ class TemporalJobRunner:
                 continue
             self.running.add(item)
             branch_id, key = item
+            context = self.contexts.pop(item, None) or contextvars.Context()
             try:
-                await run_job(self.client, branch_id, key)
+                await context.run(asyncio.create_task, run_job(self.client, branch_id, key))  # the task copies this context
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 -- ArcadeDB down etc.; the job stays pending/running and is resumed at the next start

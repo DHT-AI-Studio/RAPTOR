@@ -227,7 +227,7 @@ async def test_temporal_only_limit_applies_after_the_exact_filter(monkeypatch):
     resp = await searcher.tkg_search(client, "demo", TKGRequest(
         query="q", time_start="2010", time_end="2010", match="overlaps", limit=1))
     assert [f["fact_id"] for f in resp.temporal_facts] == ["in"] and resp.complete is True
-    read = next(s for s, _ in client.calls if "s_state = 'known'" in s and "LIMIT 1" not in s)
+    read = next(s for s, _ in client.calls if "s_state = 'known'" in s and not s.endswith(" LIMIT 1"))
     assert "(e_state <> 'known' OR e_hi > :ts_after_ms)" in read and "s_lo <= :te_ms" in read
 
 
@@ -239,5 +239,67 @@ async def test_strict_after_reads_without_a_window_predicate(monkeypatch):
     resp = await searcher.tkg_search(client, "demo", TKGRequest(
         query="q", time_start="2011", time_end="2011", relations=["after"]))
     assert [f["fact_id"] for f in resp.temporal_facts] == ["y2012"]
-    read = next(s for s, _ in client.calls if "s_state = 'known'" in s and "LIMIT 1" not in s)
+    read = next(s for s, _ in client.calls if "s_state = 'known'" in s and not s.endswith(" LIMIT 1"))
     assert ":te_ms" not in read and ":ts_after_ms" not in read
+
+
+# ----------------------------------------------------------- v2: Allen by default, invalid facts reported
+
+def _contradictory(fact_id):
+    """Ends before it starts: no Allen relation to anything."""
+    f = _fact(fact_id, "2010-06-01", "2010-06-01")
+    return {**f, "e_lo": f["s_lo"] - 86_400_000, "e_hi": f["s_lo"] - 86_400_000}
+
+
+async def _v2(monkeypatch, rows, **kw):
+    await _stub_entity_search(monkeypatch, [{"entity_id": "e1", "name": "Samsung", "type": "ORG"}])
+    client = FakeClient([("entity_id IN :eids", rows)])
+    resp = await searcher.tkg_search(client, "demo", TKGRequest(
+        query="Samsung", entity="Samsung", version=2, window={"start": "2010", "end": "2010"}, **kw))
+    return client, resp
+
+
+@pytest.mark.asyncio
+async def test_v2_without_match_selects_inside_by_allen(monkeypatch):
+    rows = [_fact("in", "2010-06-01", "2010-06-01"), _fact("open", "2010-03-01", None),
+            _fact("before", "2008", "2009")]
+    client, resp = await _v2(monkeypatch, rows)
+    sql, _ = next((s, p) for s, p in client.calls if "entity_id IN :eids" in s)
+    assert "s_lo <= :te_ms" in sql and "time_start >=" not in sql                  # intersection, not containment
+    got = {f["fact_id"]: f["allen"]["certainty"] for f in resp.temporal_facts}
+    assert got == {"in": "certain", "open": "possible"}                               # an unknown end may leave 2010
+
+
+@pytest.mark.asyncio
+async def test_v2_certain_applies_without_match(monkeypatch):
+    rows = [_fact("in", "2010-06-01", "2010-06-01"), _fact("open", "2010-03-01", None)]
+    _, resp = await _v2(monkeypatch, rows, certainty="certain")
+    assert [f["fact_id"] for f in resp.temporal_facts] == ["in"]
+
+
+@pytest.mark.asyncio
+async def test_v2_reports_facts_it_cannot_classify(monkeypatch):
+    legacy = {"fact_id": "legacy", "entity": "X", "relation": "r", "value": "v", "time_start": "sometime"}
+    rows = [_fact("in", "2010-06-01", "2010-06-01"), _contradictory("bad"), legacy]
+    _, resp = await _v2(monkeypatch, rows)
+    assert [f["fact_id"] for f in resp.temporal_facts] == ["in"]
+    assert resp.invalid_facts == [{"fact_id": "bad", "reason": "contradictory_dates"},
+                                  {"fact_id": "legacy", "reason": "unreadable_dates"}]
+    assert "_start_ms" not in resp.temporal_facts[0]
+
+
+@pytest.mark.asyncio
+async def test_v2_match_any_keeps_unclassifiable_facts_but_still_reports_them(monkeypatch):
+    _, resp = await _v2(monkeypatch, [_fact("in", "2010-06-01", "2010-06-01"), _contradictory("bad")], match="any")
+    assert {f["fact_id"]: f["allen"] for f in resp.temporal_facts} == \
+        {"in": {"vs_window": ["during"], "certainty": "certain"}, "bad": None}
+    assert resp.invalid_facts == [{"fact_id": "bad", "reason": "contradictory_dates"}]
+
+
+@pytest.mark.asyncio
+async def test_v1_reports_no_invalid_facts(monkeypatch):
+    await _stub_entity_search(monkeypatch, [{"entity_id": "e1", "name": "Samsung", "type": "ORG"}])
+    client = FakeClient([("entity_id IN :eids", [_contradictory("bad")])])
+    resp = await searcher.tkg_search(client, "demo", TKGRequest(
+        query="Samsung", entity="Samsung", time_start="2010", time_end="2010", match="any"))
+    assert resp.invalid_facts is None and "_start_ms" not in resp.temporal_facts[0]

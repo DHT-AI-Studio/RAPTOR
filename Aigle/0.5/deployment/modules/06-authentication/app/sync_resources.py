@@ -1,5 +1,7 @@
-"""Sync Keycloak authorization resource URIs, and the realm's unmanaged
-user-attribute policy (GD-5's gdpr_consent_* attributes), via Admin REST API.
+"""Sync Keycloak authorization resource URIs, the realm's unmanaged
+user-attribute policy (GD-5's gdpr_consent_* attributes), the realm roles that must
+exist (DESIRED_REALM_ROLES), and the realm roles built-in accounts must hold
+(DESIRED_REALM_ROLE_GRANTS), via Admin REST API.
 
 Usage:
     python sync_resources.py                     # dry-run, shows current vs desired
@@ -70,6 +72,7 @@ DESIRED_RESOURCES: dict[str, list[str]] = {
             f"/api/{_API_VERSION}/compliance/*",
             "/API/inference/*",  # test_auth_e2e.py's own generic smoke-test path -- not Module 35's real route
             f"/api/{_API_VERSION}/inference/*",  # Module 35, proxied by 13-api-services/app/routers/inference.py
+            f"/api/{_API_VERSION}/audio/*",  # Module 34, proxied by 13-api-services/app/routers/audio.py
             "/raptor.v1.RaptorService/*",
         ],
     ),
@@ -206,6 +209,158 @@ def sync_unmanaged_attribute_policy(token: str, apply: bool) -> bool:
     return True
 
 
+# Realm roles that must exist. The realm-import JSON only applies when the realm is first created,
+# so an existing realm gets a role added after that here. Create-only: an existing role is left
+# as it is, and a role is never deleted.
+DESIRED_REALM_ROLES: dict[str, str] = {
+    # BF05-8: Module 13 requires a2a-admin to register, update, delete or heartbeat a peer agent
+    # (/a2a/agents/register, /a2a/agents/{id}, /a2a/agents/{id}/heartbeat).
+    "a2a-admin": "Register and manage A2A peer agents, /a2a/agents/* writes "
+                 "(Module 13 agent_protocol.py's require_a2a_admin)",
+    # VIE01-430: training-admin lets Module 13's training proxy act on another branch_id's job
+    # via target_branch_id (e.g. clearing a stuck job for an unreachable teammate).
+    "training-admin": "VIE01-430 admin override: act on another branch_id's training job via "
+                       "target_branch_id (Module 13 training.py's _is_training_admin)",
+    # BF05-7 / VIE01-432: Module 13 requires model-admin to set the default model and to download
+    # models/datasets (app/api/dependencies.py's require_model_admin).
+    "model-admin": "Set the platform-wide default model and download models/datasets "
+                   "(Module 13 app/api/dependencies.py's require_model_admin, BF05-7 / VIE01-432)",
+    # Defined by the realm import since their tickets, but a realm created before then lacks them.
+    "guardrail-admin": "Guardrail policy CRUD and system enable/disable, /guardrail/* (Module 13 "
+                       "guardrail.py's _is_guardrail_admin; re-checked by Module 23 app/core/user_auth.py "
+                       "from X-User-Authorization)",
+    "gdpr-admin": "GD-1/GD-2/GD-4 admin: erasure-on-behalf-of, GDPR job retry (Module 13 gdpr.py's "
+                  "_is_gdpr_admin)",
+    "moderation-admin": "CM-5 / VIE01-408 admin review API: list/get/transition moderation flags "
+                        "(Module 13 moderation.py's _is_moderation_admin)",
+}
+
+
+# Realm roles that specific built-in accounts must hold. The realm-import JSON only applies when
+# the realm is first created, so an existing realm (e.g. one created before guardrail-admin was
+# granted to dht_developer) gets them here, on every keycloak-api startup. Additive only: roles
+# are never removed, so a manual grant elsewhere is never undone.
+DESIRED_REALM_ROLE_GRANTS: dict[str, list[str]] = {
+    # CF-3 / GRD-X2: Module 13 and Module 23 both require guardrail-admin for /guardrail/* admin
+    # routes (policy CRUD, global enable/disable); the developer account needs it to use them.
+    # BF05-8: a2a-admin for the A2A peer-registry write routes.
+    # VIE01-430: training-admin lets Module 13's training proxy act on another branch_id's job
+    # via target_branch_id (e.g. clearing a stuck job for an unreachable teammate).
+    # BF05-7 / VIE01-432: model-admin for setting the default model and model/dataset downloads.
+    # The developer account holds every admin role. It has no password until someone sets one
+    # in Keycloak, so a host where nobody does cannot use it at all.
+    "dht_developer": ["guardrail-admin", "a2a-admin", "training-admin", "model-admin", "gdpr-admin",
+                      "moderation-admin"],
+}
+
+
+def _admin_get(token: str, path: str, params: dict[str, Any] | None = None) -> requests.Response:
+    return requests.get(
+        f"{KC_URL}/admin/realms/{KC_REALM}{path}",
+        headers={"Authorization": f"Bearer {token}"},
+        params=params,
+        timeout=10,
+    )
+
+
+def find_user_id(token: str, username: str) -> str | None:
+    resp = _admin_get(token, "/users", {"username": username, "exact": "true"})
+    resp.raise_for_status()
+    matches = [u for u in resp.json() if u.get("username") == username]
+    return matches[0]["id"] if matches else None
+
+
+def get_realm_role(token: str, role_name: str) -> dict[str, Any] | None:
+    resp = _admin_get(token, f"/roles/{role_name}")
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
+def create_realm_role(token: str, name: str, description: str) -> None:
+    resp = requests.post(
+        f"{KC_URL}/admin/realms/{KC_REALM}/roles",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        json={"name": name, "description": description},
+        timeout=10,
+    )
+    if resp.status_code == 409:  # created meanwhile (e.g. by a second keycloak-api replica)
+        return
+    resp.raise_for_status()
+
+
+def sync_realm_roles(token: str, apply: bool) -> bool:
+    """Create every role in DESIRED_REALM_ROLES that the realm lacks.
+    Returns True if a change was needed (applied or not, per `apply`)."""
+    changed = False
+    for name, description in DESIRED_REALM_ROLES.items():
+        if get_realm_role(token, name) is not None:
+            print(f"  OK    roles/{name}")
+            continue
+        changed = True
+        print(f"  DIFF  roles/{name}: missing, create it")
+        if apply:
+            create_realm_role(token, name, description)
+            print("          → applied")
+    return changed
+
+
+def get_user_realm_roles(token: str, user_id: str) -> set[str]:
+    resp = _admin_get(token, f"/users/{user_id}/role-mappings/realm")
+    resp.raise_for_status()
+    return {r.get("name") for r in resp.json()}
+
+
+def add_user_realm_roles(token: str, user_id: str, roles: list[dict[str, Any]]) -> None:
+    resp = requests.post(
+        f"{KC_URL}/admin/realms/{KC_REALM}/users/{user_id}/role-mappings/realm",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        json=roles,
+        timeout=10,
+    )
+    resp.raise_for_status()
+
+
+def sync_realm_role_grants(token: str, apply: bool) -> bool:
+    """Ensure every user in DESIRED_REALM_ROLE_GRANTS holds its realm roles.
+    Returns True if a change was needed (applied or not, per `apply`)."""
+    changed = False
+    for username, wanted in DESIRED_REALM_ROLE_GRANTS.items():
+        user_id = find_user_id(token, username)
+        if user_id is None:
+            print(f"  SKIP  users/{username} realm roles — user not found in Keycloak")
+            continue
+        current = get_user_realm_roles(token, user_id)
+        missing = [name for name in wanted if name not in current]
+        if not missing:
+            print(f"  OK    users/{username} realm roles ({', '.join(wanted)})")
+            continue
+
+        roles = []
+        for name in missing:
+            role = get_realm_role(token, name)
+            if role is None:
+                print(f"  SKIP  users/{username} realm role {name} — role not found in Keycloak")
+                continue
+            roles.append(role)
+        if not roles:
+            continue
+
+        changed = True
+        print(f"  DIFF  users/{username} realm roles: + {', '.join(r['name'] for r in roles)}")
+        if apply:
+            add_user_realm_roles(token, user_id, roles)
+            print("          → applied")
+    return changed
+
+
 def sync(apply: bool, verbose: bool, retries: int, retry_delay: int) -> None:
     if not KC_PASS:
         print("ERROR: KEYCLOAK_ADMIN_PASSWORD is not set", file=sys.stderr)
@@ -216,6 +371,9 @@ def sync(apply: bool, verbose: bool, retries: int, retry_delay: int) -> None:
     token = get_admin_token()
 
     changes_needed = sync_unmanaged_attribute_policy(token, apply)
+    # roles first, so a grant of a role created in this run finds it
+    changes_needed = sync_realm_roles(token, apply) or changes_needed
+    changes_needed = sync_realm_role_grants(token, apply) or changes_needed
 
     client_uuid = get_client_uuid(token)
     resources = list_resources(token, client_uuid)

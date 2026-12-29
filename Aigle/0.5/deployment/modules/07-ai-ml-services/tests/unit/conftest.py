@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parent / "common"))  # raptor_tracing, copied into the image
 
 # model_manager's module-level singleton constructs a real MlflowClient at
 # import time even with a file:// tracking_uri (see below); current mlflow

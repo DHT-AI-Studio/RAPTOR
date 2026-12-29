@@ -157,6 +157,7 @@ def module07(monkeypatch):
                         lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     monkeypatch.setattr(temporal_jobs.settings, "temporal_llm_retry_delay", 0)
     monkeypatch.setattr(temporal_jobs.settings, "temporal_llm_retries", 3)
+    monkeypatch.setattr(temporal_jobs.settings, "inference_num_ctx", 4096)
     return replies, seen
 
 
@@ -166,7 +167,7 @@ async def test_call_model_retries_transient_failures(module07):
     replies += [httpx.Response(503), httpx.ConnectError("refused"), _ok("not json"), _ok('{"facts": [1]}')]
     assert await temporal_jobs.call_model([{"role": "user", "content": "x"}]) == {"facts": [1]}
     assert len(seen) == 4
-    assert seen[0]["options"] == {"temperature": 0.0, "think": False, "format": CANDIDATE_SCHEMA}
+    assert seen[0]["options"] == {"temperature": 0.0, "num_ctx": 4096, "think": False, "format": CANDIDATE_SCHEMA}
     assert seen[0]["task"] == "text-generation"
 
 

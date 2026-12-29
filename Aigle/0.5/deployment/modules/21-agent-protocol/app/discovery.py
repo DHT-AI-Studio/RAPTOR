@@ -24,9 +24,28 @@ REDIS_URL = f"redis://{_auth}{_host}:{_port}/{_db}"
 AGENT_TTL  = int(os.getenv("AGENT_TTL", "300"))   # Redis key TTL (seconds)
 _HEARTBEAT = int(AGENT_TTL * 0.8)                  # re-register at 80% of TTL
 
+# BF05-8: the platform's own card and caller-registered peers live under separate prefixes, so a
+# peer can never overwrite or delete a platform card. Peer values are {"owner_sub", "card"}: the
+# Keycloak sub that registered the card is stored with it and must match on update/delete/heartbeat.
+PLATFORM_PREFIX = "a2a:platform:"
+PEER_PREFIX     = "a2a:peers:"
+
+
+class PeerRegistryError(Exception):
+    """A peer registry request that is refused (mapped to an HTTP status by app/main.py)."""
+
+
+class PeerIdReserved(PeerRegistryError):
+    """The id belongs to a platform agent."""
+
+
+class PeerNotOwned(PeerRegistryError):
+    """The peer card was registered by another caller."""
+
 
 class DiscoveryService:
-    """Peer-agent discovery backed by Redis (a2a:agents:{agent_id})."""
+    """Agent discovery backed by Redis: platform cards under a2a:platform:{id}, peers under
+    a2a:peers:{id}."""
 
     AGENT_TTL = AGENT_TTL
 
@@ -53,7 +72,7 @@ class DiscoveryService:
     async def register_self(self, agent_card: dict) -> None:
         self._agent_card = agent_card
         agent_id = agent_card.get("id", "unknown")
-        key = f"a2a:agents:{agent_id}"
+        key = f"{PLATFORM_PREFIX}{agent_id}"
         await self._redis.setex(key, AGENT_TTL, json.dumps(agent_card))
         logger.info(f"Registered self as agent: {agent_id}")
         if self._heartbeat_task is None or self._heartbeat_task.done():
@@ -71,35 +90,71 @@ class DiscoveryService:
 
     # ── External agent registration ──────────────────────────────────────────
 
-    async def register_peer(self, agent_card: dict) -> None:
+    async def _owned_peer(self, agent_id: str, owner_sub: str) -> dict | None:
+        """The stored peer record, or None when there is none; PeerNotOwned when another caller
+        registered it."""
+        raw = await self._redis.get(f"{PEER_PREFIX}{agent_id}")
+        if raw is None:
+            return None
+        record = json.loads(raw)
+        if record.get("owner_sub") != owner_sub:
+            raise PeerNotOwned(agent_id)
+        return record
+
+    async def register_peer(self, agent_card: dict, owner_sub: str) -> None:
+        """Register or update a peer card on behalf of `owner_sub`.
+
+        A new id is claimed with SET NX, so two callers racing for a free id cannot both win; an
+        existing id is updated only by the caller that registered it."""
         agent_id = agent_card.get("id")
         if not agent_id:
             raise ValueError("agent_card must have an 'id' field")
-        key = f"a2a:agents:{agent_id}"
-        await self._redis.setex(key, AGENT_TTL, json.dumps(agent_card))
+        if not owner_sub:
+            raise ValueError("owner_sub is required")
+        if await self._redis.exists(f"{PLATFORM_PREFIX}{agent_id}"):
+            raise PeerIdReserved(agent_id)
+
+        key = f"{PEER_PREFIX}{agent_id}"
+        value = json.dumps({"owner_sub": owner_sub, "card": agent_card})
+        if not await self._redis.set(key, value, ex=AGENT_TTL, nx=True):
+            # taken: only its owner may update it (PeerNotOwned otherwise)
+            updated = (await self._owned_peer(agent_id, owner_sub) is not None
+                       and await self._redis.set(key, value, ex=AGENT_TTL, xx=True))
+            # it expired meanwhile: claim it as a new registration, unless someone else just did
+            if not updated and not await self._redis.set(key, value, ex=AGENT_TTL, nx=True):
+                raise PeerNotOwned(agent_id)
         logger.info(f"Registered peer agent: {agent_id}")
 
-    async def deregister_peer(self, agent_id: str) -> bool:
-        key = f"a2a:agents:{agent_id}"
-        deleted = await self._redis.delete(key)
+    async def deregister_peer(self, agent_id: str, owner_sub: str) -> bool:
+        if await self._owned_peer(agent_id, owner_sub) is None:
+            return False
+        deleted = await self._redis.delete(f"{PEER_PREFIX}{agent_id}")
         logger.info(f"Deregistered peer agent: {agent_id} (found={bool(deleted)})")
         return bool(deleted)
 
-    async def heartbeat_peer(self, agent_id: str) -> bool:
-        key = f"a2a:agents:{agent_id}"
-        refreshed = await self._redis.expire(key, AGENT_TTL)
+    async def heartbeat_peer(self, agent_id: str, owner_sub: str) -> bool:
+        if await self._owned_peer(agent_id, owner_sub) is None:
+            return False
+        refreshed = await self._redis.expire(f"{PEER_PREFIX}{agent_id}", AGENT_TTL)
         logger.debug(f"Heartbeat peer agent: {agent_id} (found={bool(refreshed)})")
         return bool(refreshed)
 
     # ── Listing ─────────────────────────────────────────────────────────────
 
     async def list_agents(self) -> list:
-        keys = await self._redis.keys("a2a:agents:*")
+        """Platform cards, then peer cards (without their owner_sub). SCAN, not KEYS: KEYS blocks
+        Redis for the whole keyspace walk."""
         agents = []
-        for key in keys:
+        async for key in self._redis.scan_iter(match=f"{PLATFORM_PREFIX}*", count=100):
             raw = await self._redis.get(key)
             if raw:
                 agents.append(json.loads(raw))
+        async for key in self._redis.scan_iter(match=f"{PEER_PREFIX}*", count=100):
+            raw = await self._redis.get(key)
+            if raw:
+                card = json.loads(raw).get("card")
+                if isinstance(card, dict):
+                    agents.append(card)
         return agents
 
     # ── Delegation ───────────────────────────────────────────────────────────

@@ -11,3 +11,12 @@ rapidfuzz>=3.0.0
 # zoneinfo data for temporal date normalisation (TMP-3): slim base images may not ship
 # /usr/share/zoneinfo; zoneinfo falls back to this package
 tzdata>=2024.1
+
+# Tracing (TRACING_ENABLED); same versions as modules 13 and 23
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-aiokafka==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1
+opentelemetry-instrumentation-threading==0.67b1

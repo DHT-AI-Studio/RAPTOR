@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pytest
+from app.services import schema_init
 from app.services.arcadedb_client import db_name_for
 from app.services.schema_init import initialize_schema
 
@@ -39,6 +40,52 @@ async def test_init_is_idempotent(arcade):
         await initialize_schema(arcade, db)
         await initialize_schema(arcade, db)          # re-run must not raise
         assert await arcade.database_exists(db)
+    finally:
+        await arcade.drop_database(db)
+
+
+class _CountingClient:
+    def __init__(self, inner):
+        self.inner, self.commands = inner, 0
+
+    async def command(self, *a, **kw):
+        self.commands += 1
+        return await self.inner.command(*a, **kw)
+
+    async def query(self, *a, **kw):
+        return await self.inner.query(*a, **kw)
+
+
+async def test_reinit_after_restart_skips_ddl_when_digest_matches(arcade):
+    db = db_name_for("ittest_life_digest")
+    if await arcade.database_exists(db):
+        await arcade.drop_database(db)
+    try:
+        await arcade.create_database(db)
+        await initialize_schema(arcade, db)
+        counting = _CountingClient(arcade)
+        await initialize_schema(counting, db)
+        assert counting.commands == 0
+        rows = await arcade.query(db, "SELECT name, custom FROM schema:types WHERE name IN ['Chunk', 'Face', 'TemporalJob']")
+        assert all(r["custom"].get(schema_init.SCHEMA_MARK) for r in rows) and len(rows) == 3
+    finally:
+        await arcade.drop_database(db)
+
+
+async def test_changed_ddl_is_reapplied(arcade, monkeypatch):
+    db = db_name_for("ittest_life_digest_change")
+    if await arcade.database_exists(db):
+        await arcade.drop_database(db)
+    try:
+        await arcade.create_database(db)
+        await initialize_schema(arcade, db)
+        original = schema_init._job_ddl
+        monkeypatch.setattr(schema_init, "_job_ddl", lambda: original() + ["CREATE PROPERTY TemporalJob.it_probe IF NOT EXISTS STRING"])
+        counting = _CountingClient(arcade)
+        await initialize_schema(counting, db)
+        assert counting.commands == len(original()) + 2
+        props = await arcade.query(db, "SELECT properties FROM schema:types WHERE name = 'TemporalJob'")
+        assert "it_probe" in {p["name"] for p in props[0]["properties"]}
     finally:
         await arcade.drop_database(db)
 

@@ -1,16 +1,18 @@
 """Authenticated proxy to the Personal DB Service (module 25) — VIE01-191.
 
 Module 25 is internal-only and trusts whatever `X-User-ID` it is given, so this
-layer is where the identity is actually established: the header is always taken
-from the verified JWT's `sub`, never from anything the client supplied. A caller
-cannot reach another user's database by putting someone else's id in a body or
-path — the router rejects that with 403 before this service is reached, and even
-if it did not, the header sent downstream would still be the caller's own.
+layer is where the identity is actually established: the routers that use it
+(`search.py`, `video_search.py`, `identity.py`, `temporal.py`) pass the verified
+JWT's `sub` as `user_id`, and that is the only id sent downstream. None of their
+routes accepts a user id from the client, so there is nothing a caller could put
+in a body or path to reach another user's database.
 
-Every user's database is created on demand: `ensure_database()` fires
+Every user's database is created on demand: the search, video search, identity
+and temporal ingest routes call `ensure_database()` first, which fires
 `POST /internal/db/init` once per user per gateway process, so a first-time user
 searching before they have uploaded anything gets an empty result rather than a
-404 about a database they were never told about.
+404 about a database they were never told about. The other temporal routes do not
+call it.
 """
 from __future__ import annotations
 
@@ -19,9 +21,9 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from fastapi import HTTPException, status
 
 from app.core.config import Settings
+from app.core.problem import unreachable_http_exception, upstream_http_exception
 
 _logger = logging.getLogger(__name__)
 
@@ -41,7 +43,7 @@ class PersonalDBService:
 
     def _headers(self, user_id: str) -> dict[str, str]:
         """Identity for module 25. `X-Branch-ID` repeats `sub` because the
-        per-user database *is* the branch in the 0.4 personal-DB model."""
+        per-user database *is* the branch in the personal-DB model."""
         return {"X-User-ID": user_id, "X-Branch-ID": user_id}
 
     async def _request(
@@ -60,30 +62,13 @@ class PersonalDBService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            _logger.error(
-                "personal-db %s %s failed: %s %s",
-                method, path, exc.response.status_code, exc.response.text,
-            )
-            # Pass the downstream status through rather than flattening to 500 —
-            # a 503 from the deletion-audit guard means "retry later", which the
-            # client can only act on if it survives the proxy.
-            # A structured error (P09: {"error": "UNSUPPORTED_FEATURES", ...}) reaches the caller as such;
-            # anything else keeps the prefixed text it always had.
-            try:
-                structured = exc.response.json().get("detail")
-            except (ValueError, AttributeError):
-                structured = None
-            raise HTTPException(
-                status_code=exc.response.status_code,
-                detail=structured if isinstance(structured, dict)
-                else f"Personal DB service error: {exc.response.text}",
-            )
+            # The downstream status survives (a 503 from the deletion-audit guard means "retry
+            # later"); its body is logged, not returned -- except a structured refusal of the
+            # caller's own request (P09: {"error": "UNSUPPORTED_FEATURES", ...}), kept as is.
+            raise upstream_http_exception(exc.response, keep_structured=True) from exc
         except httpx.RequestError as exc:
             _logger.error("personal-db %s %s unreachable: %s", method, path, exc)
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Personal DB service unreachable",
-            )
+            raise unreachable_http_exception(exc) from exc
 
     async def ensure_database(self, user_id: str) -> None:
         """Provision the caller's database on their first personal-db request.

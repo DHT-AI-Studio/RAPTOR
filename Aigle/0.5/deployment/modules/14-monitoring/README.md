@@ -32,7 +32,7 @@ OpenSearch 的 security plugin 對所有 REST 路徑（含 `/_prometheus/metrics
 |---|-----------|--------|----------------|
 | 1 | `prometheus` | `localhost:9090` | `/metrics`（預設） |
 | 2 | `raptor-agent-protocol` | `raptor-agent-protocol:8030` | `/metrics` |
-| 3 | `raptor-api-gateway` | `raptor-api-gateway:8012` | `/metrics` |
+| 3 | `raptor-api-gateway` | `raptor-api-gateway:9012` | `/metrics`（內部埠 `GATEWAY_METRICS_PORT`，不對外發布；公開的 8012 已不提供 `/metrics`） |
 | 4 | `raptor-hybridsearch` | `raptor-hybridsearch-api:8000` | `/metrics` |
 | 5 | `raptor-ai-lifecycle` | `raptor-ai-lifecycle-api:8010` | `/metrics` |
 | 6 | `raptor-inference-service` | `raptor-inference-service:8035` | `/metrics`（Module 35） |
@@ -54,11 +54,11 @@ OpenSearch 的 security plugin 對所有 REST 路徑（含 `/_prometheus/metrics
   `docker-compose.yml`（`raptor-node-exporter:9100`、`raptor-cadvisor:8080`），但
   `prometheus.yml` 裡**沒有**對應的 scrape job，所以 host 層和 container 層的指標
   目前完全沒有進 Prometheus。要收的話各補一個 job 即可。
-- **`dcgm-exporter` 掛在 `profiles: [gpu]` 底下**，預設不會啟動。在 `.env` 設
-  `ENABLE_GPU_MONITORING=true` 之後用 `build.py -m 14` 部署，才會自動幫你加上
-  `--profile gpu`（不用自己記得手動加這個 flag）。在沒有 GPU 的機器上（或這個
-  變數還是 false）這個 target 顯示 DOWN、`ServiceDown` alert 對它 firing 都是
-  預期行為，不代表有東西壞掉。
+- **`dcgm-exporter` 掛在 `profiles: [gpu]` 底下**，單純 `docker compose up -d` 不會啟動。
+  `.env.example` 預設 `ENABLE_GPU_MONITORING=true`，用 `build.py -m 14` 部署時會自動加上
+  `--profile gpu`（不用自己記得手動加這個 flag）。沒有 GPU / DCGM 的機器請改成 false；
+  那種機器上這個 target 顯示 DOWN、`ServiceDown` alert 對它 firing 都是預期行為，
+  不代表有東西壞掉。
 
 ## Exporters
 
@@ -184,6 +184,35 @@ RESULT: PASS — GPUMemoryPressure and KafkaConsumerLag both fired and reached t
 
 失敗時 log 會自動附上 prometheus / alertmanager / fixture 三個 container 的最後 40 行
 和 sink 收到的原始 payload。
+
+## Loki 查詢
+
+Promtail 用 `docker_sd_configs`（問 docker socket 要 container 清單）而不是單純 glob 檔案路徑，
+所以每行 log 都帶著真正的 `container_name` label，不用再靠 container ID 的 hash 去猜是哪個服務：
+
+```logql
+{container_name="raptor-api-gateway"} |= "a2a/query"
+```
+
+只會收這個部署自己 `DOCKER_NETWORK`（預設 `raptor`）底下的 container，同一台主機上其他專案
+或別的 Raptor 版本的 log 不會混進來。scope 主要做在 Docker API 層（`docker_sd_configs` 的
+`filters: network`）——不符合的 container 根本不會被發現；`relabel_configs` 裡那條
+`__meta_docker_network_name` keep 是 redundant 的第二層。
+
+`DOCKER_ROOT_DIR`（根目錄 `.env`）留空的話 `--init-env` 或 `build.py` 本身都會自動用
+`docker info` 偵測；只有在這台主機的 docker data-root 不是預設的 `/var/lib/docker` 時才需要知道
+這個變數存在。
+
+## promtail inotify 額度
+
+promtail 用 inotify tail `/var/log/syslog`，核心對每個 UID 的 inotify instance 額度
+`fs.inotify.max_user_instances` 預設只有 128。在跑上百個 root container 的共享主機上，這個額度
+很容易被子進程吃光，promtail 連一個 instance 都拿不到——啟動時噴 `too many open files` 並反覆
+crash loop。這跟 Docker 的 ulimits/nofile 無關（inotify instance 是獨立的核心資源，調高 nofile
+並不能解決）。
+
+`build.py -m 14` 現在會在啟動前自動把它拉到 1024 並持久化寫進
+`/etc/sysctl.d/99-raptor-inotify.conf`；目前值已經 ≥ 1024 時就只印 OK 跳過（不會跳 sudo 填密碼）。
 
 ## Loki 日誌保留
 

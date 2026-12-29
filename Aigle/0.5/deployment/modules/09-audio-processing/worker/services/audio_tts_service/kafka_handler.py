@@ -15,6 +15,7 @@ from config import (
     SERVICE_NAME,
 )
 from dotenv import load_dotenv
+from raptor_tracing import consume
 from tts_client import TTSClient
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,7 +50,7 @@ class AudioTTSKafkaHandler:
 
         try:
             async for message in consumer:
-                await self.process_message(message.value, producer)
+                await consume(message, self.process_message(message.value, producer))
         finally:
             await consumer.stop()
             await producer.stop()

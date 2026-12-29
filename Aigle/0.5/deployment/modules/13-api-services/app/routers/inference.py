@@ -1,4 +1,4 @@
-"""Authenticated proxy for Module 35 (inference-service). Mounted at /api/0.5/inference
+"""Authenticated proxy for Module 35 (inference-service). Mounted at /api/{api_version}/inference
 (app/main.py), so every route path below is relative to that prefix.
 
 One declared route per Module 35 endpoint (17; `/internal/gdpr/*` is Module 33's own direct,
@@ -38,11 +38,13 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import get_current_user, require_model_admin
 from app.core.config import get_settings
+from app.core.openapi_bodies import json_request_body
+from app.core.problem import upstream_problem, upstream_unreachable
 
 router = APIRouter(tags=["Inference"], dependencies=[Depends(get_current_user)])
 _HOP_HEADERS = {
@@ -57,8 +59,9 @@ def forwarding_headers(headers) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in drop}
 
 
-async def forward(request: Request, current_user: dict, upstream_path: str) -> StreamingResponse:
-    """Preserve bytes/query/status/stream; derive user identity from the verified JWT.
+async def forward(request: Request, current_user: dict, upstream_path: str) -> Response:
+    """Preserve bytes/query/status/stream on success (a failure is a problem document, its body
+    logged); derive user identity from the verified JWT.
     ``upstream_path`` is this call's fixed, already-quoted Module 35 path."""
     sub = current_user["sub"]
     if request.headers.get("x-user-id", sub) != sub:
@@ -75,10 +78,18 @@ async def forward(request: Request, current_user: dict, upstream_path: str) -> S
         response = await client.send(outbound, stream=True)
     except httpx.RequestError as exc:
         await client.aclose()
-        raise HTTPException(502, "Inference service unavailable") from exc
+        return upstream_unreachable(request, exc)
     except BaseException:
         await client.aclose()
         raise
+
+    if response.status_code >= 400:                # body logged against the request ID, not returned
+        try:
+            body = await response.aread()
+        finally:
+            await response.aclose()
+            await client.aclose()
+        return upstream_problem(request, response.status_code, body, url=outbound.url, headers=response.headers)
 
     async def chunks():
         try:
@@ -103,6 +114,67 @@ _TEXT_BODY_EXAMPLES = {
 }
 
 
+# Request schemas for Swagger and generated clients only: the gateway forwards the body untouched
+# and Module 35 stays the single source of truth for what is valid (see the module docstring).
+# They mirror Module 35's app/schemas.py.
+_BCP47 = r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$"
+
+_TEXT_OPTIONS_SCHEMAS = {
+    "translate": {
+        "type": "object", "required": ["target_language"], "additionalProperties": False,
+        "properties": {
+            "target_language": {"type": "string", "pattern": _BCP47, "description": "BCP-47, e.g. zh-TW"},
+            "source_language": {"type": "string", "pattern": _BCP47, "description": "Omit to auto-detect"},
+            "formality": {"type": "string", "enum": ["formal", "casual"]},
+        },
+    },
+    "summarize": {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "style": {"type": "string", "enum": ["bullet", "paragraph", "headline"], "default": "bullet"},
+            "max_sentences": {"type": "integer", "minimum": 1,
+                              "description": "Max bullets (bullet) or sentences (paragraph)"},
+            "language": {"type": "string", "pattern": _BCP47, "description": "Omit to keep the source language"},
+        },
+    },
+    "complete": {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "system_prompt": {"type": "string"},
+            "max_tokens": {"type": "integer", "minimum": 1, "default": 1024},
+            "temperature": {"type": "number", "minimum": 0, "maximum": 2, "default": 0.7},
+            "stop_sequences": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        },
+    },
+    "transform": {
+        "type": "object", "required": ["instruction"], "additionalProperties": False,
+        "properties": {
+            "instruction": {"type": "string", "minLength": 1, "description": "Free-text rewrite instruction"},
+            "preserve_structure": {"type": "boolean", "default": False},
+        },
+    },
+}
+
+
+def _text_body_schema(task: str | None = None) -> dict:
+    """Request schema of one text task, or of the dispatcher (``task=None``), whose body carries
+    ``task`` plus that task's own fields."""
+    properties: dict = {
+        "model": {"type": ["string", "null"], "description": "Overrides the task default for this request only"},
+        "input": {"type": "string", "minLength": 1},
+    }
+    required = ["input"]
+    if task is None:
+        properties["task"] = {"type": "string", "enum": list(_TEXT_OPTIONS_SCHEMAS)}
+        properties["options"] = {"type": "object", "description": "The options of the chosen task"}
+        required.insert(0, "task")
+    else:
+        properties["options"] = _TEXT_OPTIONS_SCHEMAS[task]
+        if _TEXT_OPTIONS_SCHEMAS[task].get("required"):
+            required.append("options")
+    return {"type": "object", "required": required, "additionalProperties": False, "properties": properties}
+
+
 class TextTaskResponse(BaseModel):
     """Mirrors Module 35's actual response shape -- for Swagger typing only, see module docstring."""
     task: str
@@ -119,9 +191,7 @@ def _text_route(task: str, route_path: str, summary: str):
 
     @router.post(
         route_path, summary=summary, response_model=TextTaskResponse, name=f"text_{task}",
-        openapi_extra={"requestBody": {"required": True, "content": {
-            "application/json": {"example": {"model": None, **example}},
-        }}},
+        openapi_extra=json_request_body(_text_body_schema(task), example={"model": None, **example}),
     )
     async def _proxy(request: Request, current_user: Annotated[dict, Depends(get_current_user)]):
         return await forward(request, current_user, upstream_path)
@@ -139,9 +209,8 @@ transform_proxy = _text_route("transform", "/text/transform", "Rewrite / transfo
     "/text/complete/stream",
     summary="SSE streaming text completion (INF-18)",
     responses={200: {"content": {"text/event-stream": {}}, "description": "SSE token stream"}},
-    openapi_extra={"requestBody": {"required": True, "content": {
-        "application/json": {"example": {"model": None, **_TEXT_BODY_EXAMPLES["complete"]}},
-    }}},
+    openapi_extra=json_request_body(
+        _text_body_schema("complete"), example={"model": None, **_TEXT_BODY_EXAMPLES["complete"]}),
 )
 async def complete_stream_proxy(request: Request, current_user: Annotated[dict, Depends(get_current_user)]):
     """``data: {"token": "...", "finish_reason": null}`` per token, final frame carries
@@ -154,9 +223,8 @@ async def complete_stream_proxy(request: Request, current_user: Annotated[dict, 
     "/text",
     summary="Generic text dispatcher: routes on the `task` field",
     response_model=TextTaskResponse,
-    openapi_extra={"requestBody": {"required": True, "content": {
-        "application/json": {"example": {"task": "translate", **_TEXT_BODY_EXAMPLES["translate"]}},
-    }}},
+    openapi_extra=json_request_body(
+        _text_body_schema(), example={"task": "translate", **_TEXT_BODY_EXAMPLES["translate"]}),
 )
 async def text_dispatch_proxy(request: Request, current_user: Annotated[dict, Depends(get_current_user)]):
     """Body = ``{"task": "translate|summarize|complete|transform", ...}`` plus that task's own
@@ -292,11 +360,27 @@ async def get_defaults_proxy(request: Request, current_user: Annotated[dict, Dep
     return await forward(request, current_user, "/models/default")
 
 
+# BF05-25 / VIE01-450: with an example but no schema, a generated client left this route out.
+# Mirrors Module 35's SetDefaultRequest (app/schemas.py) and DEFAULT_TASKS (app/config.py);
+# tests/unit/test_openapi_completeness.py compares them.
+_DEFAULT_TASKS = ("text", "stt", "tts", "clone", "diarize")
+_SET_DEFAULT_BODY_SCHEMA = {
+    "type": "object", "required": ["task", "model"], "additionalProperties": False,
+    "properties": {
+        "task": {"type": "string", "enum": list(_DEFAULT_TASKS),
+                 "description": "text sets the default of translate, summarize, complete and transform"},
+        "model": {"type": "string", "minLength": 1,
+                  "description": "A model GET /models lists, of the type the task needs"},
+    },
+}
+
+
 @router.post("/models/default", status_code=204, summary="Set the default model for a task (persisted in Redis)",
-             openapi_extra={"requestBody": {"required": True, "content": {
-                 "application/json": {"example": {"task": "text", "model": "gemma-prod"}},
-             }}})
-async def set_default_proxy(request: Request, current_user: Annotated[dict, Depends(get_current_user)]):
+             openapi_extra=json_request_body(_SET_DEFAULT_BODY_SCHEMA,
+                                             example={"task": "text", "model": "gemma-prod"}))
+async def set_default_proxy(request: Request, current_user: Annotated[dict, Depends(require_model_admin)]):
+    # BF05-7 / VIE01-432: the default is one global Redis key in Module 35 that every user's
+    # calls fall back to, so only model-admin may change it.
     return await forward(request, current_user, "/models/default")
 
 

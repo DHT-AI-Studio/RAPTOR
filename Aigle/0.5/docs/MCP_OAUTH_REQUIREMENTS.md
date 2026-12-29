@@ -35,7 +35,7 @@ Deployment requirements:
 - **HTTPS for clients on other machines.** The token endpoint must be reachable over HTTPS unless client and Keycloak share the same host (loopback is exempt): most OAuth clients refuse to send credentials to a plaintext, non-loopback token endpoint (GitHub #163). `06-authentication/docker-compose.yml`'s opt-in `tls` Compose profile (`COMPOSE_PROFILES=tls`) puts nginx in front of Keycloak (`:8443`) and the gateway (`:8013`) to terminate TLS. Its README section "TLS for Keycloak and the gateway" covers turning it on and the certificates. With it:
   - `KEYCLOAK_PUBLIC_URL` and `GATEWAY_PUBLIC_URL` are the https addresses (`GATEWAY_KEYCLOAK_PUBLIC_URL` just copies `KEYCLOAK_PUBLIC_URL`, nothing to set there separately). When a root `deployment/modules/.env` exists, set them there: the gateway reads it after its own `.env`, so its values win.
   - `GATEWAY_PUBLIC_URL` is needed because the gateway sees plain http from the proxy. Without it, the discovery metadata would name the internal http address and clients would reject it.
-  - This was rehearsed from a second machine on 2026-10-29 and reached "Got new credentials".
+  - From a second machine, `/mcp` → Authenticate then reaches "Got new credentials".
 - On an already-running realm, the `raptor-mcp` client must also be created via the Keycloak Admin API — `--import-realm` only seeds a realm on first creation, it does not update a live one.
 
 ### Autonomous agent via `agent_token`

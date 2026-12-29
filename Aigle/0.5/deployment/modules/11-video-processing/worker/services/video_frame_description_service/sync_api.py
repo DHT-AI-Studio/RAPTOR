@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import opencc
+import raptor_tracing
 import requests
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
@@ -20,7 +21,8 @@ from video_reader_compat import VideoReader, cpu
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Video Frame Sync API", version="0.3")
+app = FastAPI(title="Video Frame Sync API", version="0.5.1")
+raptor_tracing.instrument_fastapi(app)
 
 _processor = None       # FrameDescriptionProcessor
 _summarizer = None      # VideoSummary
@@ -31,6 +33,7 @@ AUDIO_SYNC_URL = os.getenv("AUDIO_SYNC_URL", "http://raptor-audio-recognizer:801
 INFERENCE_URL = os.getenv("INFERENCE_URL", "http://raptor-ai-lifecycle-api:8010")
 INFERENCE_MODEL = os.getenv("INFERENCE_MODEL", "gemma4:12b")
 INFERENCE_THINK = os.getenv("INFERENCE_THINK", "false").lower() == "true"
+INFERENCE_NUM_CTX = int(os.getenv("INFERENCE_NUM_CTX", "262144"))
 CROSS_SERVICE_TIMEOUT = int(os.getenv("CROSS_SERVICE_TIMEOUT", "600"))
 MOMENT_DURATION_SEC = 10.0
 KEYFRAMES_PER_MOMENT = 2
@@ -181,7 +184,7 @@ def _call_contextual_batch(global_summary: str, batch: list[dict]) -> list[str]:
         "engine": "ollama",
         "model_name": model,
         "data": {"inputs": prompt},
-        "options": {"max_length": 600, "temperature": 0.2, "think": INFERENCE_THINK},
+        "options": {"max_length": 600, "temperature": 0.2, "num_ctx": INFERENCE_NUM_CTX, "think": INFERENCE_THINK},
     }
     try:
         resp = requests.post(
@@ -311,9 +314,9 @@ async def analyze_video(file: UploadFile = File(...)):
         va_path.write_text(json.dumps(video_analysis_data, ensure_ascii=False), encoding="utf-8")
         aa_path.write_text(json.dumps(audio_segments, ensure_ascii=False), encoding="utf-8")
 
-        global_summary = await loop.run_in_executor(
+        global_summary, _guardrail_flag = await loop.run_in_executor(
             _thread_pool, _summarizer.process_summary, str(va_path), str(aa_path)
-        )
+        )  # sync mode has no asset/version context to report the flag against
 
         # 6. Contextual prefixes (parallel batches, each batch is a blocking HTTP call in executor)
         CONTEXTUALIZE_BATCH_SIZE = 8

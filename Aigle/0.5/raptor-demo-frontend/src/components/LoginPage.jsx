@@ -34,72 +34,41 @@ export default function LoginPage({ sessionExpired = false }) {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-4"
-      style={{ background: 'var(--bg-base)' }}>
-
+    <div className="min-h-screen flex items-center justify-center p-4" style={{ background: 'var(--bg-sidebar)' }}>
       <div className="w-full max-w-sm">
-
-        {/* Logo area */}
-        <div className="text-center mb-10">
-          <div className="inline-block mb-4">
-            <img src="/raptor-logo.png" alt="Raptor" className="w-20 h-20 object-contain mx-auto"
-              style={themeKey === 'light'
-                ? { mixBlendMode: 'multiply' }
-                : { filter: 'brightness(0) invert(1)', opacity: 0.9 }
-              } />
-          </div>
-          <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
-            Raptor
-          </h1>
-          <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
-            AI-Powered Knowledge Platform
-          </p>
+        <div className="text-center mb-8">
+          <img src="/raptor-logo.png" alt="Raptor" className="w-14 h-14 object-contain mx-auto mb-4"
+            style={themeKey === 'light' ? { mixBlendMode: 'multiply' } : { filter: 'invert(1) brightness(1.15)', mixBlendMode: 'screen' }} />
+          <h1 className="text-xl font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>Raptor</h1>
+          <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>AI-Powered Knowledge Platform</p>
         </div>
 
-        {/* Session expired */}
         {sessionExpired && (
-          <div className="rounded-xl px-4 py-3 text-sm mb-5 text-center"
-            style={themeKey === 'light'
-              ? { background: 'rgba(180,83,9,0.07)', border: '1px solid rgba(180,83,9,0.25)', color: '#92400e' }
-              : { background: 'rgba(234,179,8,0.08)', border: '1px solid rgba(234,179,8,0.22)', color: '#fde047' }}>
-            登入逾期，請重新登入。
+          <div className="rounded-lg px-4 py-3 text-sm mb-5 text-center"
+            style={{ background: 'var(--warning-dim)', border: `1px solid var(--warning-border)`, color: 'var(--warning-text)' }}>
+            Your session has expired. Please log in again.
           </div>
         )}
 
-        {/* Card */}
         <div className="card p-7">
-          {/* Card top accent line */}
-          <div className="absolute top-0 left-1/2 -translate-x-1/2 w-24 h-px"
-            style={{ background: 'linear-gradient(to right, transparent, var(--accent), transparent)' }} />
-
-          <h2 className="text-base font-semibold mb-6 tracking-tight" style={{ color: 'var(--text-primary)' }}>
-            Sign In
-          </h2>
+          <h2 className="text-base font-semibold mb-6" style={{ color: 'var(--text-primary)' }}>Sign in</h2>
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>
-                Username
-              </label>
+              <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>Username</label>
               <input className="input-field" type="text" placeholder="Enter username"
                 value={form.username} onChange={e => setForm(f => ({ ...f, username: e.target.value }))}
-                required autoFocus />
+                required autoFocus autoComplete="username" />
             </div>
             <div>
-              <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>
-                Password
-              </label>
+              <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>Password</label>
               <input className="input-field" type="password" placeholder="Enter password"
                 value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))}
-                required />
+                required autoComplete="current-password" />
             </div>
 
-            <button type="button"
-              className="flex items-center gap-1.5 text-xs transition-colors focus-visible:outline focus-visible:outline-2"
-              style={{ color: 'var(--text-muted)', outlineColor: 'var(--accent)' }}
-              onMouseEnter={e => e.currentTarget.style.color = 'var(--text-secondary)'}
-              onMouseLeave={e => e.currentTarget.style.color = 'var(--text-muted)'}
-              onClick={() => setShowAdvanced(v => !v)}>
+            <button type="button" className="flex items-center gap-1.5 text-xs transition-colors"
+              style={{ color: 'var(--text-muted)' }} onClick={() => setShowAdvanced(v => !v)}>
               <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"
                 className={`w-3 h-3 transition-transform duration-150 ${showAdvanced ? 'rotate-90' : ''}`}>
                 <path strokeLinecap="round" d="M4 2l4 4-4 4" />
@@ -116,8 +85,7 @@ export default function LoginPage({ sessionExpired = false }) {
                 </div>
                 <div>
                   <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>
-                    API Base URL
-                    <span className="ml-1.5 font-normal text-[11px]" style={{ color: 'var(--text-muted)' }}>(empty = same origin)</span>
+                    API Base URL <span className="font-normal" style={{ color: 'var(--text-muted)' }}>(empty = same origin)</span>
                   </label>
                   <input className="input-field" placeholder="http://192.168.x.x:8012"
                     value={apiBase} onChange={e => setApiBase(e.target.value)} />
@@ -128,23 +96,14 @@ export default function LoginPage({ sessionExpired = false }) {
             {error && <div className="error-box">{error}</div>}
 
             <button type="submit" disabled={loading} className="btn-primary w-full py-2.5 mt-2">
-              {loading ? (
-                <span className="flex items-center gap-2">
-                  <Spinner /> Signing in…
-                </span>
-              ) : 'Sign In'}
+              {loading ? <span className="flex items-center gap-2"><Spinner /> Signing in…</span> : 'Sign In'}
             </button>
           </form>
         </div>
 
-        <div className="text-center mt-6 space-y-1">
-          <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>© 2026 DHT Solution. All rights reserved.</p>
-          <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            <a href="#" className="hover:underline transition-colors focus-visible:outline focus-visible:outline-2" style={{ color: 'var(--text-muted)', outlineColor: 'var(--accent)' }}>Privacy Policy</a>
-            <span className="mx-1.5">|</span>
-            <a href="#" className="hover:underline transition-colors focus-visible:outline focus-visible:outline-2" style={{ color: 'var(--text-muted)', outlineColor: 'var(--accent)' }}>Terms of Service</a>
-          </p>
-        </div>
+        <p className="text-center text-[12px] mt-6" style={{ color: 'var(--text-muted)' }}>
+          © 2026 DHT Solution. All rights reserved.
+        </p>
       </div>
     </div>
   )

@@ -39,7 +39,8 @@ class _FakeClient:
         self._response = httpx.Response(200, json=_RECORD, request=httpx.Request("GET", "http://x"))
 
     async def request(self, method, url, headers=None, timeout=None, params=None, **kwargs):
-        self.calls.append({"method": method, "url": url, "params": dict(params or {}), **kwargs})
+        self.calls.append({"method": method, "url": url, "params": dict(params or {}),
+                           "headers": dict(headers or {}), **kwargs})
         return self._response
 
 
@@ -190,3 +191,16 @@ def test_list_flags_resolves_asset_url_for_every_item(fake):
     assert r.status_code == 200
     assert all(item["asset_url"] == "https://signed.example/preview" for item in r.json()["items"])
     assert len(fake.storage.calls) == 2
+
+
+def test_module_23_calls_carry_the_gateway_service_token(fake, monkeypatch):
+    """CF-3 / GRD-X2: the moderation proxy calls module 23 as svc-13-api-gateway."""
+    from app.services import service_identity
+
+    async def headers(settings=None, *, force=False):
+        return {"Authorization": "Bearer svc-13-token"}
+
+    monkeypatch.setattr(service_identity, "authorization_headers", headers)
+    _user["realm_access"] = {"roles": ["moderation-admin"]}
+    client.patch(f"{MODERATION}/flags/{FLAG_ID}", json={"status": "cleared"}, headers=AUTH)
+    assert fake.calls[0]["headers"] == {"Authorization": "Bearer svc-13-token"}

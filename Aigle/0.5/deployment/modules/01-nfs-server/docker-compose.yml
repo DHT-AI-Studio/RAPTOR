@@ -34,6 +34,8 @@ services:
       - /lib/modules:/lib/modules:ro
     environment:
       - TZ=${TIMEZONE:-Asia/Taipei}
+      # see .env.example
+      - NFS_SERVER_THREAD_COUNT=${NFS_SERVER_THREAD_COUNT:-16}
     networks:
       raptor:
         aliases:
@@ -93,6 +95,7 @@ services:
       - ./backup/nfs-backup-common.sh:/scripts/nfs-backup-common.sh:ro
       - ./backup/nfs-sync-live.sh:/scripts/nfs-sync-live.sh:ro
       - ./backup/nfs-freeze-archive.sh:/scripts/nfs-freeze-archive.sh:ro
+      - ../common/backup/backup-seal.sh:/scripts/backup-seal.sh:ro
     environment:
       # Fixed in-container mount points, not the host paths root .env's
       # own NFS_BASE_PATH/BACKUP_LOCAL_ARCHIVE_PATH resolve to below

@@ -66,7 +66,8 @@ services:
       # v3.5+ 內建 Host / CORS 檢查：容器名（aiml-test-m07-mlflow 等）不在預設允許清單，
       # 07 API 以服務名連線會被擋；隔離的測試網路放行全部 Host，UI 放行本機與 host IP
       MLFLOW_SERVER_ALLOWED_HOSTS: "*"
-      MLFLOW_SERVER_CORS_ALLOWED_ORIGINS: "http://localhost:${PORT_M07_MLFLOW:-5560},http://${HOST_IP:-192.168.157.165}:${PORT_M07_MLFLOW:-5560}"
+      # Set HOST_IP for a browser on another machine; it can't be guessed, so unset it only adds 127.0.0.1.
+      MLFLOW_SERVER_CORS_ALLOWED_ORIGINS: "http://localhost:${PORT_M07_MLFLOW:-5560},http://${HOST_IP:-127.0.0.1}:${PORT_M07_MLFLOW:-5560}"
     command:
       - mlflow
       - server
@@ -100,7 +101,9 @@ services:
         condition: service_healthy
     environment:
       MLFLOW_TRACKING_URI: http://m07-mlflow:5000
-      OLLAMA_API_BASE: ${OLLAMA_API_BASE:-http://192.168.157.135:11434}
+      # The dev Ollama on this host; raptor-ollama lives on the raptor overlay network,
+      # which this isolated stack doesn't join.
+      OLLAMA_API_BASE: ${OLLAMA_API_BASE:-http://host.docker.internal:11434}
       MODELS_TMP_ROOT: /models
       # lakeFS 未接；ModelManager 初始化只需要有值
       MLFLOW_S3_ENDPOINT_URL: http://lakefs-not-configured:8000
@@ -115,6 +118,8 @@ services:
       - m07-data:/app/data
     ports:
       - "${PORT_M07_API:-18710}:8010"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command: uvicorn src.main:app --host 0.0.0.0 --port 8010 --reload
     networks:
       m07:

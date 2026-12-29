@@ -5,12 +5,14 @@
 services:
   personal-db-service:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 25-personal-db-service/Dockerfile
     image: raptor/personal-db-service:${RAPTOR_VERSION}
     container_name: raptor-personal-db-service-${RAPTOR_VERSION}
     hostname: raptor-personal-db-service
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       PD_ARCADEDB_URL: ${PD_ARCADEDB_URL:-http://raptor-arcadedb:2480}
       PD_ARCADEDB_USER: ${ARCADE_USER:-root}
       # No default: a wrong password only surfaces as connection failures at
@@ -58,6 +60,7 @@ services:
       # PD_LLM_BASE_URL directly -- see graph_extractor.py's _call_llm().
       PD_INFERENCE_URL: ${PD_INFERENCE_URL:-http://raptor-ai-lifecycle-api:8010}
       PD_INFERENCE_THINK: ${PD_INFERENCE_THINK:-false}
+      PD_INFERENCE_NUM_CTX: ${PD_INFERENCE_NUM_CTX:-262144}
       PD_GRAPH_EXTRACTION_ENABLED: ${PD_GRAPH_EXTRACTION_ENABLED:-1}
       # P12: durable temporal jobs (every medium) -- see app/services/temporal_jobs.py
       PD_TEMPORAL_JOBS_ENABLED: ${PD_TEMPORAL_JOBS_ENABLED:-1}
@@ -66,6 +69,8 @@ services:
       PD_TEMPORAL_JOB_WORKERS: ${PD_TEMPORAL_JOB_WORKERS:-2}
       PD_GRAPH_EXTRACTION_MAX_CONCURRENCY: ${PD_GRAPH_EXTRACTION_MAX_CONCURRENCY:-1}
       PD_GRAPH_EXTRACTION_BATCH_CONCURRENCY: ${PD_GRAPH_EXTRACTION_BATCH_CONCURRENCY:-2}
+      PD_GRAPH_EXTRACTION_BATCH_TIMEOUT: ${PD_GRAPH_EXTRACTION_BATCH_TIMEOUT:-300}
+      PD_GRAPH_EXTRACTION_BATCH_RETRIES: ${PD_GRAPH_EXTRACTION_BATCH_RETRIES:-1}
       # GD-1 / VIE01-246: shared secret Module 33 presents as X-Internal-Token
       # on DELETE /internal/gdpr/user/{user_id}. Same value as GD_INTERNAL_TOKEN
       # everywhere else -- this service has no env_file: passthrough (see note
@@ -75,6 +80,8 @@ services:
       PD_TEMPORAL_DEFAULT_TIMEZONE: ${PD_TEMPORAL_DEFAULT_TIMEZONE:-Asia/Taipei}
       # TMP-8: TemporalFact v2 flag; the schema and the backfill apply with it off too
       PD_TEMPORAL_V2: ${PD_TEMPORAL_V2:-false}
+      # TMP-9: most TemporalFact rows one v2 TKG read takes (past it: complete=false and a cursor)
+      PD_TKG_CANDIDATE_BUDGET: ${PD_TKG_CANDIDATE_BUDGET:-2000}
       CUDA_VISIBLE_DEVICES: "0"
       HF_HOME: /hf_cache
     volumes:

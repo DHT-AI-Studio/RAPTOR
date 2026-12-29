@@ -113,7 +113,9 @@ async def lifespan(app: FastAPI):
         await query_client.connect()
         state["query_client"] = query_client
         logger.info("Neo4j connected")
-    except (Neo4jError, DriverError, ValueError) as e:
+    # RuntimeError: NEO4J_PASSWORD unset (config.neo4j_password). Stay up with Neo4j
+    # disconnected, as before, instead of exiting the whole service.
+    except (Neo4jError, DriverError, ValueError, RuntimeError) as e:
         logger.warning(f"Neo4j connect failed: {e}")
         state["query_client"] = None
     cleanup_task = asyncio.create_task(_job_cleanup_loop())
@@ -126,7 +128,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Raptor 0.3 — Graph Service",
-    version="0.3.0",
+    version="0.5.1",
     description="GraphRAG + TKG 寫入與查詢服務（合併）。",
     lifespan=lifespan,
 )

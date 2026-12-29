@@ -84,6 +84,8 @@ class Settings(BaseSettings):
     judge_model: str = Field("gemma4:12b", description="Default LLM-as-judge model")
     judge_engine: str = Field("ollama", description="Inference engine for the judge model")
     judge_think: bool = Field(False, description="Ollama 'thinking' mode for judge/complete() calls")
+    judge_num_ctx: int = Field(262144, description="Ollama num_ctx for judge/complete() calls; match the "
+                                                   "judge model's other callers")
     inference_timeout: int = Field(
         30,
         validation_alias=AliasChoices("BM_JUDGE_TIMEOUT_S", "BM_INFERENCE_TIMEOUT"),
@@ -141,7 +143,15 @@ class Settings(BaseSettings):
     search_url: str = Field("http://raptor-personal-db-service:8000")
     rag_url: str = Field("http://raptor-agent-protocol:8030")
     classify_url: str = Field("http://raptor-query-orchestrator:8000")
-    # Module 16 training service — serves local/fine-tuned checkpoints.
+    # Module 16 training service — serves local/fine-tuned checkpoints. Module 16
+    # has no JWT/session verification of its own; it trusts X-Branch-ID only when
+    # paired with this shared secret (same value Module 13 presents, unprefixed --
+    # matches Module 16's own TRAINING_INTERNAL_TOKEN, not a BM_-specific one).
+    training_internal_token: str = Field(
+        "", validation_alias=AliasChoices("BM_TRAINING_INTERNAL_TOKEN", "TRAINING_INTERNAL_TOKEN"),
+        description="Shared secret presented to Module 16 as X-Internal-Token. Empty means "
+                    "local_infer/infer_batch_local/unload calls fail closed rather than "
+                    "silently unauthenticated.")
     local_infer_url: str = Field("http://raptor-training-service:8009")
     local_infer_timeout: int = Field(180, description="Timeout for local inference (first call loads the model)")
     local_infer_batch: bool = Field(

@@ -126,11 +126,12 @@ class VerifyRequest(BaseModel):
 
 @router.post("/verify", summary="Verify an answer's temporal claims against the facts (P17)")
 async def temporal_verify(req: VerifyRequest, x_branch_id: str = Header(None, alias="X-Branch-ID")) -> dict[str, Any]:
-    """Each claim -- `date` {fact, date, endpoint}, `ordering` {subject, object, relations, wording} or
-    `absence` -- is checked deterministically (app.temporal.claims): its cited facts are in `evidence` and
-    active; a date is entailed by the fact's dates at the claimed precision; an ordering's claimed relations
-    cover every relation the dates allow (`certain`) or at least one (`possible`); absence needs a complete
-    retrieval. Returns `verdicts` (verified, reason, what was found), `all_verified`, and the cited `facts`."""
+    """Each claim -- `date` {fact, date, endpoint}, `ordering` {subject, object, relations, wording},
+    `absence` or `ongoing` {fact} -- is checked deterministically (app.temporal.claims): its cited facts are
+    in `evidence` and active; a date is entailed by the fact's dates at the claimed precision; an ordering's
+    claimed relations cover every relation the dates allow (`certain`) or at least one (`possible`); absence
+    needs a complete retrieval; ongoing needs the fact's end to be ongoing, and returns when it was last
+    confirmed. Returns `verdicts` (verified, reason, what was found), `all_verified`, and the cited `facts`."""
     branch_id = _require_branch(x_branch_id)
     if req.timezone:
         try:

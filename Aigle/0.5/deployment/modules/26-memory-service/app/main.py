@@ -9,6 +9,7 @@ from core.config import settings
 from core.maintenance_mode import MaintenanceModeMiddleware
 from fastapi import FastAPI
 from prometheus_fastapi_instrumentator import Instrumentator
+from raptor_tracing import init_tracing
 from redis.asyncio import Redis
 from routers.compact import router as compact_router
 from routers.gdpr import router as gdpr_router
@@ -44,7 +45,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("Memory Service shutdown — Redis closed")
 
 
-app = FastAPI(title="Memory Service", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="Memory Service", version="0.5.1", lifespan=lifespan)
 
 app.include_router(sessions_router)
 app.include_router(users_router)
@@ -57,6 +58,7 @@ app.include_router(gdpr_router)  # GD-1 — cross-store erasure, called only by 
 app.add_middleware(MaintenanceModeMiddleware)
 
 Instrumentator().instrument(app).expose(app)
+init_tracing(app, "memory-service")
 
 
 @app.get("/health")

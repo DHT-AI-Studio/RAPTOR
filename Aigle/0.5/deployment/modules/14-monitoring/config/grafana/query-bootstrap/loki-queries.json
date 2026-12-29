@@ -1,0 +1,26 @@
+[
+  {
+    "name": "Gateway error sweep",
+    "expr": "{container_name=\"raptor-api-gateway-0.5\"} |~ \"(?i)error|exception|traceback\""
+  },
+  {
+    "name": "Gateway 4xx raw lines",
+    "expr": "{container_name=\"raptor-api-gateway-0.5\"} |~ \"uvicorn.access\" |~ \"\\\" 4..\""
+  },
+  {
+    "name": "Gateway auth failures (401/403)",
+    "expr": "{container_name=\"raptor-api-gateway-0.5\"} |~ \"uvicorn.access\" |~ \"\\\" 40[13]\""
+  },
+  {
+    "name": "Follow a job (sample id)",
+    "expr": "{container_name=~\"raptor-.*\", container_name!=\"raptor-loki-0.5\", container_name!=\"raptor-grafana-0.5\", container_name!=\"raptor-promtail-0.5\", container_name!=\"raptor-alertmanager-0.5\"} |~ \"raptor-tier0-test\""
+  },
+  {
+    "name": "Pipeline logs (any module)",
+    "expr": "{container_name=~\"raptor-(audio|image|video|document)-.*\"}"
+  },
+  {
+    "name": "All-container error sweep",
+    "expr": "{job=\"containerlogs\", container_name!=\"raptor-loki-0.5\", container_name!=\"raptor-grafana-0.5\", container_name!=\"raptor-promtail-0.5\", container_name!=\"raptor-alertmanager-0.5\"} |~ \"(?i)error|fail|exception|traceback\""
+  }
+]

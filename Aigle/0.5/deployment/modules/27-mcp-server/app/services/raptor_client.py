@@ -23,7 +23,15 @@ class MCPAuthError(Exception):
 
 
 class MCPToolError(Exception):
-    """Raised when Module 13 returns 5xx after all retries are exhausted."""
+    """Raised when Module 13 returns a non-2xx (5xx after all retries are exhausted).
+
+    `status_code` is Module 13's HTTP status when there was one (None for network errors), so a
+    tool can tell "not found" (404) apart from a real failure.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class RaptorClient:
@@ -85,7 +93,8 @@ class RaptorClient:
                         continue
                     logger.error("[%s] %s %s → %d after %d attempts: %s",
                                  tool_name, method, path, r.status_code, _MAX_ATTEMPTS, r.text[:500])
-                    raise MCPToolError(f"Downstream service error ({r.status_code}) after {_MAX_ATTEMPTS} attempts")
+                    raise MCPToolError(f"Downstream service error ({r.status_code}) after {_MAX_ATTEMPTS} attempts",
+                                       status_code=r.status_code)
 
                 if r.status_code >= 400:
                     # Any other non-2xx (400/403/404/422/...). Not using
@@ -93,7 +102,7 @@ class RaptorClient:
                     # message embeds the full request URL, which would leak
                     # the internal gateway hostname to the client.
                     logger.warning("[%s] %s %s → %d: %s", tool_name, method, path, r.status_code, r.text[:500])
-                    raise MCPToolError(f"Downstream service error ({r.status_code})")
+                    raise MCPToolError(f"Downstream service error ({r.status_code})", status_code=r.status_code)
 
                 return r
 

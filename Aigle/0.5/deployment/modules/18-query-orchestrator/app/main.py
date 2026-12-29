@@ -2,16 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import httpx
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from prometheus_fastapi_instrumentator import Instrumentator
+from raptor_tracing import init_tracing
 
 from app.core.config import get_settings
 from app.routers.query import router as classify_router
@@ -203,28 +202,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     _logger.info("Initializing Intent Classifier (QIC Hybrid: BM25 + FAISS bge-m3)…")
     app.state.intent_classifier = IntentClassifierService()
     _logger.info("Intent Classifier ready (Tier1=QIC, Tier2=rule-based, Tier3=LightGBM-Ranker, Tier4=LLM)")
-    _guardrail_url = os.getenv("QO_GUARDRAIL_URL", os.getenv("GUARDRAIL_URL", "")).strip()
-    if _guardrail_url:
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as _client:
-                resp = await _client.post(
-                    f"{_guardrail_url.rstrip('/')}/api/0.4/guardrail/integration/register",
-                    json={"entry_point": "mcp_tool_calls", "module": "18-query-orchestrator"},
-                )
-                resp.raise_for_status()
-        except Exception as exc:  # noqa: BLE001 — fail-open
-            _logger.warning(
-                "[GB-22] guardrail startup registration failed (screened=false): %s", exc
-            )
+    # BF05-14: no guardrail registration here. This module classifies query intent and runs no
+    # MCP tool calls, so registering "mcp_tool_calls" as screened (as it used to) was a false
+    # claim. MCP tool calls (module 27) go through module 13's guarded routes, which register it.
     yield
     _logger.info("Query Orchestrator shutdown complete")
 
 
-app = FastAPI(title="Raptor Query Orchestrator", version="0.3", lifespan=lifespan)
+app = FastAPI(title="Raptor Query Orchestrator", version="0.5.1", lifespan=lifespan)
 Instrumentator(
     should_instrument_requests_inprogress=True,
     inprogress_labels=True,
 ).instrument(app).expose(app)
+init_tracing(app, "query-orchestrator")
 app.include_router(classify_router)
 
 

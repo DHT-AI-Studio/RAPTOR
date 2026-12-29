@@ -19,7 +19,9 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from dotenv import load_dotenv
 from message_utils import create_response_message
 from moderation_fields import with_moment_moderation, with_summary_moderation
+from moment_text_scan import scan_moments
 from personal_index_publisher import publish_personal_index
+from raptor_tracing import consume
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(parent_dir, ".env"))
@@ -49,11 +51,13 @@ class VideoIndexerKafkaHandler:
             value_deserializer=lambda m: json.loads(m.decode("utf-8")),
             auto_offset_reset="latest",
             enable_auto_commit=True,
+            max_partition_fetch_bytes=config.KAFKA_MAX_REQUEST_SIZE,
         )
 
         self.producer = AIOKafkaProducer(
             bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
             value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+            max_request_size=config.KAFKA_MAX_REQUEST_SIZE,
         )
 
         await self.consumer.start()
@@ -62,10 +66,21 @@ class VideoIndexerKafkaHandler:
 
         try:
             async for message in self.consumer:
-                await self.process_message(message.value)
+                await consume(message, self.process_message(message.value))
         finally:
             await self.consumer.stop()
             await self.producer.stop()
+
+    @staticmethod
+    async def _load_moments(path: str | None) -> list[dict[str, Any]]:
+        if not path:
+            return []
+        try:
+            data = await asyncio.to_thread(_load_json_file_sync, path)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning(f"Failed to load moments from {path}: {exc}")
+            return []
+        return data if isinstance(data, list) else []
 
     async def process_message(self, message: dict[str, Any]):
         payload = message.get("payload", {})
@@ -73,17 +88,25 @@ class VideoIndexerKafkaHandler:
         summary_result_path = parameters.get("summary_result_path")
         video_analysis_path: str | None = None
         audio_analysis_path: str | None = None
+        chunking_moments_path: str | None = None
+        contextualized_moments_path: str | None = None
         try:
             logger.info(f"Received message: {message.get('message_id')}")
 
             if not summary_result_path:
                 raise ValueError("Missing summary_result_path in parameters")
 
-            chunking_moments: list[dict[str, Any]] = parameters.get("chunking_moments", [])
+            # VIE01: both moment lists scale with video length and are passed as a
+            # file path, not embedded inline -- see MOMENTS_DIR's comment in
+            # video_orchestrator_service/config.py. A missing/unreadable path
+            # degrades to an empty list, same as the old inline default.
+            chunking_moments_path = parameters.get("chunking_moments_path")
+            chunking_moments: list[dict[str, Any]] = await self._load_moments(chunking_moments_path)
             video_analysis_path = parameters.get("video_analysis_path")
             audio_analysis_path = parameters.get("audio_analysis_path")
             logger.info(f"[DEBUG] video_analysis_path={video_analysis_path}, exists={video_analysis_path and os.path.exists(video_analysis_path)}")
-            contextualized_moments: list[dict[str, Any]] = parameters.get("contextualized_moments", [])
+            contextualized_moments_path = parameters.get("contextualized_moments_path")
+            contextualized_moments: list[dict[str, Any]] = await self._load_moments(contextualized_moments_path)
             filename: str = parameters.get("filename", "")
             asset_path: str = parameters.get("asset_path", "")
             version_id: str = parameters.get("version_id", "")
@@ -97,6 +120,18 @@ class VideoIndexerKafkaHandler:
                 contextualized_moments=contextualized_moments,
                 branch_id=branch_id,
             )
+
+            published_moments = with_moment_moderation(contextualized_moments or chunking_moments, chunking_moments)
+            # CM-4 parity: scan each moment's synthesized text; reported from video_orchestrator_service once indexing is done.
+            if config.VIDEO_MOMENT_TEXT_SCAN_ENABLED and config.GUARDRAIL_URL and published_moments:
+                _unsafe_count, flagged_moment_texts = await scan_moments(
+                    published_moments,
+                    config.GUARDRAIL_URL,
+                    config.VIDEO_MOMENT_TEXT_SCAN_TIMEOUT_MS,
+                    fail_mode=config.VIDEO_MOMENT_TEXT_SCAN_FAIL_MODE,
+                )
+                if flagged_moment_texts:
+                    results["moderation_flagged_moment_texts"] = flagged_moment_texts
 
             # Personal DB side-output (VIE01-190). Unlike 09/10 this module
             # holds the whole-asset fields directly, so they are passed rather
@@ -130,7 +165,7 @@ class VideoIndexerKafkaHandler:
                 # each moment's own flags on its moment.
                 entries=with_summary_moderation(results.get("summary_entries", []),
                                                 parameters.get("moderation_flags")),
-                moments=with_moment_moderation(contextualized_moments or chunking_moments, chunking_moments),
+                moments=published_moments,
                 branch_id=branch_id,
                 asset_path=asset_path,
                 version_id=version_id,
@@ -146,7 +181,8 @@ class VideoIndexerKafkaHandler:
             response = create_response_message(message, status="error", error=str(e))
             await self.send_response(response)
         finally:
-            for cleanup_path in [summary_result_path, video_analysis_path, audio_analysis_path]:
+            for cleanup_path in [summary_result_path, video_analysis_path, audio_analysis_path,
+                                  chunking_moments_path, contextualized_moments_path]:
                 if cleanup_path:
                     try:
                         if os.path.exists(cleanup_path):

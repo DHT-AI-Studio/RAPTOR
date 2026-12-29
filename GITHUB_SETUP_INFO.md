@@ -209,7 +209,9 @@ Enable:
 
 5. **Aigle 0.5** — ✅ Released (November 2026, tag `v0.5`): gRPC gateway, real-time audio, GDPR/CCPA privacy compliance, inference service, ARM64/GB10 support
 
-6. **v1.0** (Q4 2026) — Production ready: Kubernetes, ELK Stack, 99.9% SLA
+6. **Aigle 0.5.1** — ✅ Released (December 2026, tag `v0.5.1`): backup/restore/rollback tools, full guardrail entry-point coverage, faster speech recognition, tracing
+
+7. **v1.0** (Q4 2026) — Production ready: Kubernetes, ELK Stack, 99.9% SLA
 
 ### GitHub Actions Secrets
 
@@ -222,7 +224,7 @@ Add these secrets for CI/CD (if needed):
 
 ### Release Template
 
-Latest published release: **[v0.5 — RAPTOR Aigle 0.5 (Community Beta)](https://github.com/DHT-AI-Studio/RAPTOR/releases/tag/v0.5)**. Earlier releases: [v0.4](https://github.com/DHT-AI-Studio/RAPTOR/releases/tag/v0.4), [v0.3](https://github.com/DHT-AI-Studio/RAPTOR/releases/tag/v0.3).
+Latest published release: **[v0.5.1 — RAPTOR Aigle 0.5.1 (Community Beta)](https://github.com/DHT-AI-Studio/RAPTOR/releases/tag/v0.5.1)**. Earlier releases: [v0.5](https://github.com/DHT-AI-Studio/RAPTOR/releases/tag/v0.5), [v0.4](https://github.com/DHT-AI-Studio/RAPTOR/releases/tag/v0.4), [v0.3](https://github.com/DHT-AI-Studio/RAPTOR/releases/tag/v0.3).
 
 When creating releases, use this template:
 

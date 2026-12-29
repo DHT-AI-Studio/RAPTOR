@@ -7,11 +7,13 @@ import logging
 
 import cv2
 import numpy as np
+import raptor_tracing
 from fastapi import FastAPI, File, HTTPException, UploadFile
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Video Face Detection Sync API", version="0.1")
+app = FastAPI(title="Video Face Detection Sync API", version="0.5.1")
+raptor_tracing.instrument_fastapi(app)
 
 _detector = None
 _semaphore = None   # serializes concurrent calls to protect GPU

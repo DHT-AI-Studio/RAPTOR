@@ -9,6 +9,11 @@ sys.path.insert(0, _SERVICE_DIR)
 # shared media-worker image's root, see 08-media-worker/Dockerfile) in production.
 sys.path.append(os.path.join(os.path.dirname(_MODULE_ROOT), "common"))
 
+# CM-4 parity: expose video_indexer_service to test_moment_text_scan.
+_INDEXER_DIR = os.path.join(_MODULE_ROOT, "worker", "services", "video_indexer_service")
+if _INDEXER_DIR not in sys.path:
+    sys.path.append(_INDEXER_DIR)
+
 # redis_manager.py does REDIS_PORT = int(os.getenv("REDIS_PORT")) at import
 # time -- crashes on None without this.
 os.environ.setdefault("REDIS_PORT", "6379")
@@ -45,6 +50,7 @@ class FakeSeaweedFSClient:
         self.status_calls = []
         self.status_raises = False
         self.moderation_calls = []
+        self.moderation_raises = False
 
     async def claim_processing(self, asset_path, version_id, correlation_id, user_id, branch_id):
         self.claim_calls.append((asset_path, version_id, correlation_id, user_id, branch_id))
@@ -57,6 +63,8 @@ class FakeSeaweedFSClient:
 
     async def update_moderation(self, user_id, branch_id, asset_path, version_id, flags):
         self.moderation_calls.append((user_id, branch_id, asset_path, version_id, flags))
+        if self.moderation_raises:
+            raise RuntimeError("Module 04 unreachable")
 
     def cleanup_temp_file(self, file_path):
         pass

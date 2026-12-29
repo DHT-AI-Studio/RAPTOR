@@ -77,6 +77,11 @@ async def process_document(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="options must be a valid JSON string",
             )
+        if not isinstance(options, dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="options must be a JSON object",
+            )
 
     # Read upload
     file_bytes = await file.read()

@@ -1,0 +1,18 @@
+# Build context is deployment/modules/ (for common/raptor_tracing), so patterns match at any depth
+**/.env
+**/.env.*
+**/.git*
+**/__pycache__/
+**/*.pyc
+**/*.log
+**/.vscode/
+**/.idea/
+**/*.swp
+**/*.swo
+**/.DS_Store
+**/*.pem
+**/*.key
+**/tmp/
+**/node_modules/
+**/dist/
+**/build/

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 # Add module root to path
 MODULE_29 = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE_29))
+sys.path.insert(0, str(MODULE_29.parent / "common"))  # raptor_tracing
 
 FIXTURES_DIR = pathlib.Path(__file__).parent / "fixtures"
 

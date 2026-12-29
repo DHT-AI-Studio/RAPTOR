@@ -125,6 +125,7 @@ async def _classify_intent_llm(question: str, inference_url: str) -> dict | None
     """
     model = os.environ.get("OLLAMA_MODEL", "gemma4:12b")
     think = os.environ.get("LLM_THINK", "false").lower() == "true"
+    num_ctx = int(os.environ.get("LLM_NUM_CTX", "262144"))
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
@@ -138,6 +139,7 @@ async def _classify_intent_llm(question: str, inference_url: str) -> dict | None
                     ],
                     "temperature": 0.0,
                     "max_tokens": 256,
+                    "num_ctx": num_ctx,
                     "think": think,
                 },
             )
@@ -349,6 +351,7 @@ async def _build_plan_from_module18(question: str) -> QueryPlan | None:
             people_intent=people_intent,
             temporal_status=data.get("temporal_status"),
             temporal_reason=data.get("temporal_reason"),
+            tkg=data.get("tkg") if isinstance(data.get("tkg"), dict) else None,
         )
     except Exception as exc:  # noqa: BLE001 -- spans httpx, type coercion and QueryPlan (pydantic) validation; already logged, falls back to LLM/regex
         logger.warning("[Pipeline] Module 18 classify failed: {} — falling back to LLM/regex", exc)
@@ -472,15 +475,14 @@ def _postprocess(hits: list[SearchHit], plan: QueryPlan, top_k: int) -> list[Sea
 # ── Prompt assembly ───────────────────────────────────────────────────────────
 
 def assemble_grounded_prompt(question: str, top_chunks: list[dict],
-                              graph_context: str, doc_sources: list[dict],
-                              memory_context: str = "") -> str:
+                              graph_context: str, memory_context: str = "") -> str:
+    # the source's name, not its presigned URL: those cost ~800 tokens each and the answer never needs them
+    def source(c: dict) -> str:
+        name = str(c.get("asset_path") or c.get("doc_id") or "?").rsplit("/", 1)[-1]
+        return " ".join(name.split())[:120]
     chunk_text = "\n\n".join(
-        f"[Chunk {i+1} | doc={c.get('doc_id','?')} score={c.get('score',0):.3f}]\n{c.get('content','')}"
+        f"[Chunk {i+1} | source: {source(c)} | score={c.get('score',0):.3f}]\n{c.get('content','')}"
         for i, c in enumerate(top_chunks)
-    )
-    sources_text = "\n".join(
-        f"  - doc_id={s.get('doc_id')} | uri={s.get('storage_uri','?')}"
-        for s in doc_sources
     )
     memory_block = (
         f"USER MEMORY (long-term facts and preferences about this user):\n{memory_context}\n\n"
@@ -506,6 +508,9 @@ def assemble_grounded_prompt(question: str, top_chunks: list[dict],
         "say so honestly — do not substitute unrelated context chunks just "
         "because they mention similar things.\n"
         "If the answer is not in any of them, say so explicitly.\n"
+        "The bracketed chunk headers are for you only: never cite a chunk number or header in the answer; "
+        "if a source must be named, use its title. A title only identifies its source (which video, outlet "
+        "or date): never present a claim that appears only in a title as fact.\n"
         # P17: the TKG part of GRAPH RELATIONSHIPS is verified claims or facts as recorded
         "Dates and time orderings must come from GRAPH RELATIONSHIPS exactly as stated there, at the "
         "precision given ('2005-07' is July 2005, never a day); a statement it marks as not verified "
@@ -514,7 +519,6 @@ def assemble_grounded_prompt(question: str, top_chunks: list[dict],
         f"{memory_block}"
         f"CONTEXT CHUNKS:\n{chunk_text}\n\n"
         f"GRAPH RELATIONSHIPS:\n{graph_context or 'No graph context available.'}\n\n"
-        f"DOCUMENT SOURCES:\n{sources_text or 'No sources available.'}\n\n"
         "ANSWER:"
     )
 
@@ -582,6 +586,7 @@ async def _llm_answer(prompt: str) -> str:
     # as num_ctx above -- both are the "talk to Ollama via 07" knobs 15's
     # ChatOpenAI(extra_body=...) also sets.
     think = os.environ.get("LLM_THINK", "false").lower() == "true"
+    max_tokens = int(os.environ.get("LLM_ANSWER_MAX_TOKENS", "1024"))
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
@@ -590,7 +595,7 @@ async def _llm_answer(prompt: str) -> str:
                     "model": model_name,
                     "engine": "ollama",
                     "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 512,
+                    "max_tokens": max_tokens,
                     "temperature": temperature,
                     "num_ctx": num_ctx,
                     "think": think,
@@ -598,6 +603,8 @@ async def _llm_answer(prompt: str) -> str:
             )
             resp.raise_for_status()
             choices = resp.json().get("choices") or [{}]
+            if choices[0].get("finish_reason") == "length":
+                logger.warning("[Pipeline] LLM answer hit max_tokens={} and was cut off", max_tokens)
             return (choices[0].get("message") or {}).get("content", "").strip()
     except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError) as exc:
         logger.error("[Pipeline] LLM answer failed: {}", exc)
@@ -835,7 +842,7 @@ async def run_rag_pipeline(
                 TKGRequest(query=question, max_depth=2, time_start=time_start, time_end=time_end,
                            keywords=(plan.keywords or plan.entities) or None, branch_id=branch_id or None,
                            match=plan.match, reference=plan.reference, reference_relations=plan.reference_relations,
-                           source_filter=scope),
+                           source_filter=scope, contract=plan.tkg),
                 request_id=rid, timeout=TKG_AGENT_TIMEOUT,
             ))
             labels.append("tkg")
@@ -958,15 +965,9 @@ async def run_rag_pipeline(
     memory_context = "" if scope else await gather_memory_context(user_id, session_id, question, rid=rid)
 
     # ── Step 8: Grounded prompt → LLM ────────────────────────────────────────
-    doc_sources = list({
-        c.get("doc_id"): {"doc_id": c.get("doc_id"), "storage_uri": c.get("storage_uri", "")}
-        for c in top_chunks
-    }.values())
-
     prompt = assemble_grounded_prompt(
         question=question, top_chunks=top_chunks,
-        graph_context=graph_context, doc_sources=doc_sources,
-        memory_context=memory_context,
+        graph_context=graph_context, memory_context=memory_context,
     )
     answer = await _llm_answer(prompt)
 

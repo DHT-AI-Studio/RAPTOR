@@ -65,3 +65,15 @@ async def test_both_nvdec_and_cpu_fallback_fail_raises_502():
         with pytest.raises(HTTPException) as exc_info:
             await _extract_frame_nvdec("http://example/video.mp4", 1.0)
     assert exc_info.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_unparsable_duration_is_logged(caplog):
+    from thumbnail_worker.main import _probe_duration
+
+    with patch("thumbnail_worker.main.asyncio.create_subprocess_exec",
+               AsyncMock(return_value=_fake_proc(0, stdout=b"N/A\n"))), \
+            caplog.at_level("ERROR", logger="thumbnail_worker.main"), pytest.raises(HTTPException) as exc:
+        await _probe_duration("https://fake/video.mp4")
+    assert exc.value.status_code == 502
+    assert "unparsable duration: b'N/A'" in caplog.text

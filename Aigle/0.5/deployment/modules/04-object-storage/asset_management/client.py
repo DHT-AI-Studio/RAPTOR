@@ -518,7 +518,8 @@ class AssetManager:
         branch: str, 
         asset_path: str, 
         version_id: str, 
-        return_file_content: bool = False
+        return_file_content: bool = False,
+        internal: bool = False,
     ) -> dict:
         """
         Retrieve the asset with the given asset_path and version_id.
@@ -529,6 +530,7 @@ class AssetManager:
             asset_path (str): Path of the asset to retrieve.
             version_id (str): Version ID of the asset to retrieve.
             return_file_content (bool, optional): Whether to return the file content. Defaults to False.
+            internal (bool, optional): Return URLs signed for in-cluster download (never sent to clients).
 
         Returns:
             Dict: A dictionary containing the metadata and content of the asset.
@@ -560,6 +562,9 @@ class AssetManager:
         if not return_file_content:
             presigned_urls = await self.object_store.batch_generate_presigned_urls(metadata.asset_path, items)
 
+        def url_for(url: str) -> str:
+            return self.object_store.to_internal_url(url) if internal else url
+
         async def fetch(filename: str, item_version_id: str) -> dict | None:
             # batch_generate_presigned_urls() is best-effort -- a version_id
             # group's LakeFS list call can fail independently of the others,
@@ -570,14 +575,14 @@ class AssetManager:
             # dropping files, same as the original bug this fixes.
             batch_result = presigned_urls.get((filename, item_version_id))
             if batch_result:
-                return {"filename": filename, "content_type": batch_result["content_type"], "version_id": item_version_id, "url": batch_result["url"]}
+                return {"filename": filename, "content_type": batch_result["content_type"], "version_id": item_version_id, "url": url_for(batch_result["url"])}
             path = f'{metadata.asset_path}/{filename}'
             try:
                 file = await self.object_store.get_file(path, version_id=item_version_id, return_file_content=return_file_content)
             except HTTPException as e:
                 logger.error(f"Failed to retrieve file {path}: {e}")
                 return None
-            result = {"filename": filename, "content_type": file["content_type"], "version_id": file["version_id"], "url": file["url"]}
+            result = {"filename": filename, "content_type": file["content_type"], "version_id": file["version_id"], "url": url_for(file["url"])}
             if return_file_content:
                 result["content"] = file["content"]
             return result

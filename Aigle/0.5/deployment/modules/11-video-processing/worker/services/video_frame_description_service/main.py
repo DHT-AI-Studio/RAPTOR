@@ -25,6 +25,7 @@ INFERENCE_URL = os.getenv("INFERENCE_URL", "http://raptor-ai-lifecycle-api:8010"
 INFERENCE_MODEL = os.getenv("INFERENCE_MODEL", "gemma4:12b")
 SUMMARY_MAX_TOKENS = int(os.getenv("SUMMARY_MAX_TOKENS", "1600"))
 SUMMARY_MAX_LENGTH = int(os.getenv("SUMMARY_MAX_LENGTH", "300"))
+INFERENCE_NUM_CTX = int(os.getenv("INFERENCE_NUM_CTX", "262144"))
 
 # Load VideoSummary from sibling service directory (same worker image, different service path)
 _services_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +47,7 @@ async def main():
         inference_url=INFERENCE_URL,
         max_tokens_per_batch=SUMMARY_MAX_TOKENS,
         max_summary_length=SUMMARY_MAX_LENGTH,
+        num_ctx=INFERENCE_NUM_CTX,
     )
 
     # max_workers=1 serializes GPU inference across Kafka consumer and sync API

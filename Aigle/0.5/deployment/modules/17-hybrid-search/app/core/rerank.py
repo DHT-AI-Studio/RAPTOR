@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from app.core.config import settings
+from app.core.hf_models import load_cached_first
 from app.schemas import SearchResult
 from fastapi import HTTPException, status
 from sentence_transformers import CrossEncoder
@@ -23,7 +24,7 @@ class RerankerManager:
             logger.info(f"Loading Reranker Model: {settings.RERANKER_MODEL}")
             if torch.cuda.is_available():
                 logger.info(f"GPU memory before loading: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
-            self.model = CrossEncoder(settings.RERANKER_MODEL)
+            self.model = load_cached_first(CrossEncoder, settings.RERANKER_MODEL)
             self.is_ready = True
             if torch.cuda.is_available():
                 logger.info(f"GPU memory after loading: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")

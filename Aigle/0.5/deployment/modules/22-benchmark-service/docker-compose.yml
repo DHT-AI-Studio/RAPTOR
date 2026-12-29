@@ -1,8 +1,8 @@
 services:
   benchmark-service:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 22-benchmark-service/Dockerfile
     image: raptor/benchmark-service:${RAPTOR_VERSION}
     container_name: raptor-benchmark-service-${RAPTOR_VERSION}
     hostname: raptor-benchmark-service
@@ -11,9 +11,11 @@ services:
       - .env
       - path: ../.env
         required: false
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     volumes:
-      - ./app:/app/app
       # Shared AI-ML tmp (same NFS as Modules 07/16). Read-only: the planner only
       # peeks a few real dataset rows to ground its auto-generated test cases.
       - tmp:/app/tmp:ro

@@ -12,19 +12,47 @@ Design notes:
   a new model evicts the previous one to bound GPU memory (single small GPU).
 - The endpoint is a sync `def` so FastAPI runs it in a worker thread and the
   blocking load/generate does not stall the event loop.
+- Every route requires the same internal caller identity training_api.py does
+  (Module 22's benchmark executor, the only real caller -- see this module's
+  own history for why), and model_path must resolve inside the caller's own
+  tmp/training_outputs/{branch_id}/ directory: that's the only place
+  LightningTrainer ever saves a model under, so a path outside it can't be a
+  real job's output at all, and a path under another branch's own directory
+  is rejected before it's ever handed to from_pretrained(). Deliberately a
+  sibling of (not inside) Module 07's own shared tmp/models/ pool -- a model
+  stays private to its branch here until someone explicitly promotes it into
+  that shared pool, rather than Module 07 needing its own ownership concept.
 """
 
 import logging
 import os
 import threading
 import time
+from pathlib import Path as _Path
 
-from fastapi import APIRouter, Body, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+
+from ..core.internal_auth import require_caller_identity
+from ..core.model_paths import MODELS_ROOT as _MODELS_ROOT
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/inference", tags=["Local Inference"])
+
+
+def _require_owned_model_path(model_path: str, branch_id: str) -> str:
+    """model_path must resolve inside tmp/training_outputs/{branch_id}/ -- the
+    caller's own model directory. Resolving (rather than string-prefix matching)
+    collapses any ``..`` before the containment check, so neither path traversal
+    nor a symlink planted elsewhere can point this at another branch's model."""
+    try:
+        resolved = _Path(model_path).resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"invalid model_path: {exc}") from exc
+    if not resolved.is_relative_to(_MODELS_ROOT / branch_id):
+        raise HTTPException(status_code=403, detail="model_path is not in your own model directory")
+    return str(resolved)
 
 # ── 1-slot model cache (path -> (model, tokenizer)) ──────────────────
 _cache_lock = threading.Lock()
@@ -43,7 +71,7 @@ class InferRequest(BaseModel):
         "protected_namespaces": (),  # allow the `model_path` field name
         "json_schema_extra": {
             "example": {
-                "model_path": "/app/tmp/models/gemma_squad_finetune_ab12",
+                "model_path": "tmp/training_outputs/<your-branch-id>/gemma_squad_finetune_ab12",
                 "inputs": "What is the capital of France?",
                 "max_new_tokens": 128,
                 "temperature": 0.2,
@@ -116,7 +144,8 @@ def _load(model_path: str):
 
 
 @router.post("/infer", response_model=InferResponse, summary="Generate text from a local fine-tuned model")
-def infer(req: InferRequest) -> InferResponse:
+def infer(req: InferRequest, branch_id: str = Depends(require_caller_identity)) -> InferResponse:
+    req.model_path = _require_owned_model_path(req.model_path, branch_id)
     if not os.path.isdir(req.model_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"model_path not found: {req.model_path}")
@@ -198,7 +227,7 @@ def _encode_prompt(tokenizer, text: str):
 
 @router.post("/infer_batch", response_model=InferBatchResponse,
              summary="Batched text-generation for many prompts in one call")
-def infer_batch(req: InferBatchRequest) -> InferBatchResponse:
+def infer_batch(req: InferBatchRequest, branch_id: str = Depends(require_caller_identity)) -> InferBatchResponse:
     """Generate for a list of prompts with one model load + batched forward passes.
 
     Semantically identical to calling /infer per prompt (same chat template, same
@@ -206,6 +235,7 @@ def infer_batch(req: InferBatchRequest) -> InferBatchResponse:
     LEFT padding — required for correct decoder-only batched generation — and runs
     in sub-batches of ``batch_size`` to bound VRAM. Independent of /infer.
     """
+    req.model_path = _require_owned_model_path(req.model_path, branch_id)
     if not os.path.isdir(req.model_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"model_path not found: {req.model_path}")
@@ -267,14 +297,19 @@ class UnloadRequest(BaseModel):
 
 
 @router.post("/unload", summary="Unload the resident model and free GPU memory")
-def unload(req: UnloadRequest | None = Body(None)) -> dict:
+def unload(req: UnloadRequest | None = Body(None), branch_id: str = Depends(require_caller_identity)) -> dict:
     """Evict the 1-slot model cache to release VRAM.
 
     Benchmark runs call this after scoring so the model does not sit resident on
     the GPU between iterations (the loop's next training job needs that VRAM).
-    Safe to call when nothing is loaded (no-op).
+    Safe to call when nothing is loaded (no-op). `model_path`, if given, is still
+    validated against the caller's own branch -- but evicting a *different*
+    branch's cached model (by omitting model_path) isn't a confidentiality
+    problem the way /infer and /infer_batch are, just a cold-reload for them on
+    their next call, same as any other caller's inference naturally causes in
+    this 1-slot cache.
     """
-    want = req.model_path if req else None
+    want = _require_owned_model_path(req.model_path, branch_id) if req and req.model_path else None
     with _cache_lock:
         if want and _loaded_path != want:
             # A different model (or none) is loaded — leave it alone.

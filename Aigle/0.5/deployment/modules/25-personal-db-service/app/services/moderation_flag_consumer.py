@@ -23,9 +23,21 @@ was actually flagged, not just the asset it belongs to:
 
 Deliberately simpler than kafka_consumer.run_consumer()'s DLQ-based retry: a
 stuck review_status sync is a degraded search filter, not a lost upload, so
-after kafka_max_attempts this logs and moves on (commits) rather than leaving
+after giving up this logs loudly and moves on (commits) rather than leaving
 the partition stalled -- the next event for the same content (if any) still
 corrects it, and nothing here is the only copy of anything.
+
+GB-6: a flag is reported (CM-2/CM-3, or GB-6's own whole-summary flag) as soon
+as its own moderation verdict is known, which is well before the indexer
+writes the Chunk/Source it refers to -- the two ran in different services at
+different pipeline stages even before GB-6 (indexing is one of the last
+steps; flagging happens near the start). _apply()'s UPDATE then matches zero
+rows: ArcadeDB reports this as a normal 0-row result, not an error, so the
+old code treated it as success and silently never actually synced anything
+the first time around. _RowNotYetIndexed below makes that case retryable
+(moderation_flag_wait_attempts, with a real sleep between attempts -- unlike
+the genuine-error path, this is an expected eventual-consistency wait, not a
+transient failure) instead of a silent no-op.
 """
 from __future__ import annotations
 
@@ -35,11 +47,16 @@ import logging
 from typing import Any
 
 from aiokafka import AIOKafkaConsumer
+from raptor_tracing import consume
 
 from app.core.config import settings
 from app.services.arcadedb_client import ArcadeDBClient, db_name_for
 
 logger = logging.getLogger("personal_db.moderation_flag_consumer")
+
+
+class _RowNotYetIndexed(Exception):
+    """Zero rows matched -- the Chunk/Source isn't written yet. Retryable, unlike a genuine ArcadeDB/network error."""
 
 
 async def _apply(client: ArcadeDBClient, event: dict[str, Any]) -> None:
@@ -57,21 +74,28 @@ async def _apply(client: ArcadeDBClient, event: dict[str, Any]) -> None:
     chunk_id = event.get("chunk_id") or event.get("moment_id")
     asset_path = event.get("asset_path")
     if chunk_id:
-        await client.command(
+        result = await client.command(
             db, "UPDATE Chunk SET review_status = :s WHERE chunk_id = :c",
             params={"s": status, "c": chunk_id},
         )
+        content_desc = f"chunk_id={chunk_id}"
     elif asset_path:
         version_id = event.get("version_id")
         if not version_id:
             logger.warning("[moderation-flag-consumer] asset_path %r has no version_id, skipping", asset_path)
             return
-        await client.command(
+        result = await client.command(
             db, "UPDATE Source SET review_status = :s WHERE asset_path = :a AND version_id = :v",
             params={"s": status, "a": asset_path, "v": version_id},
         )
+        content_desc = f"asset_path={asset_path!r} version_id={version_id}"
     else:
         logger.warning("[moderation-flag-consumer] event has no content reference, skipping: %s", event)
+        return
+
+    updated = result[0].get("count", 0) if result else 0
+    if not updated:
+        raise _RowNotYetIndexed(content_desc)
 
 
 async def run_moderation_flag_consumer(client: ArcadeDBClient) -> None:
@@ -91,15 +115,51 @@ async def run_moderation_flag_consumer(client: ArcadeDBClient) -> None:
                 settings.moderation_flag_topic, settings.moderation_flag_group_id)
     try:
         async for msg in consumer:
+            applied = False
+            not_yet_indexed = False  # only this -- not a generic failure -- is worth the extended wait below
             for attempt in range(1, settings.kafka_max_attempts + 1):
                 try:
-                    await _apply(client, msg.value)
+                    await consume(msg, _apply(client, msg.value))
+                    applied = True
                     break
                 except asyncio.CancelledError:
                     raise
+                except _RowNotYetIndexed as exc:
+                    logger.info("[moderation-flag-consumer] %s not indexed yet (attempt %d/%d), waiting: %s",
+                                exc, attempt, settings.kafka_max_attempts, msg.value)
+                    not_yet_indexed = True
+                    break  # not a transient error -- drop into the wait loop below instead of retrying immediately
                 except Exception as exc:  # noqa: BLE001 -- retry loop logs each attempt, eventually gives up and moves on
+                    not_yet_indexed = False
                     logger.error("[moderation-flag-consumer] attempt %d/%d failed for %s: %s",
                                  attempt, settings.kafka_max_attempts, msg.value, exc)
+
+            if not applied and not_yet_indexed:
+                for wait_attempt in range(1, settings.moderation_flag_wait_attempts + 1):
+                    await asyncio.sleep(settings.moderation_flag_wait_interval_seconds)
+                    try:
+                        await _apply(client, msg.value)
+                        applied = True
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except _RowNotYetIndexed:
+                        continue
+                    except Exception as exc:  # noqa: BLE001 -- same give-up-and-move-on philosophy as the loop above
+                        logger.error("[moderation-flag-consumer] wait-attempt %d/%d failed for %s: %s",
+                                     wait_attempt, settings.moderation_flag_wait_attempts, msg.value, exc)
+
+            if not applied:
+                logger.warning(
+                    "[moderation-flag-consumer] giving up after %d initial attempts%s -- "
+                    "review_status was never applied for %s, search filter stays degraded for this content "
+                    "until the next flag event (if any) corrects it",
+                    settings.kafka_max_attempts,
+                    f" + {settings.moderation_flag_wait_attempts} wait attempts "
+                    f"({settings.moderation_flag_wait_attempts * settings.moderation_flag_wait_interval_seconds:.0f}s)"
+                    if not_yet_indexed else "",
+                    msg.value,
+                )
             await consumer.commit()
     finally:
         await consumer.stop()

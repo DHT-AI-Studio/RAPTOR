@@ -92,3 +92,13 @@ _MODULE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 _COMMON_DIR = os.path.join(os.path.dirname(_MODULE_ROOT), "common")
 if _COMMON_DIR not in sys.path:
     sys.path.append(_COMMON_DIR)
+
+# GB-6: expose audio_summary_service to test_audio_summary_guardrail.
+_SUMMARY_DIR = os.path.join(_MODULE_ROOT, "worker", "services", "audio_summary_service")
+if _SUMMARY_DIR not in sys.path:
+    sys.path.append(_SUMMARY_DIR)
+
+# expose audio_recognizer_service to test_audio_sync_api.
+_RECOGNIZER_DIR = os.path.join(_MODULE_ROOT, "worker", "services", "audio_recognizer_service")
+if _RECOGNIZER_DIR not in sys.path:
+    sys.path.append(_RECOGNIZER_DIR)

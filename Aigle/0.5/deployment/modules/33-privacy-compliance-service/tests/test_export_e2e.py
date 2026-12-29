@@ -197,7 +197,7 @@ async def test_export_produces_zip_with_real_cross_store_content(cleanup_registr
         assert chat_resp.status_code == 200, chat_resp.text
 
     # ── Submit export ─────────────────────────────────────────────────
-    submit_resp = httpx.get(f"{GATEWAY_URL}/api/{API_VERSION}/gdpr/export", headers=auth_headers, timeout=10.0)  # noqa: ASYNC210 -- e2e test, real service calls run sequentially, no concurrent event loop
+    submit_resp = httpx.post(f"{GATEWAY_URL}/api/{API_VERSION}/gdpr/export", headers=auth_headers, timeout=10.0)  # noqa: ASYNC210 -- e2e test, real service calls run sequentially, no concurrent event loop
     assert submit_resp.status_code == 200, submit_resp.text
     job_id = submit_resp.json()["job_id"]
     assert submit_resp.json()["status"] == "pending"

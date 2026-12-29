@@ -1,5 +1,7 @@
 volumes:
   model_cache:
+  # CF-3 / GRD-X2: the generated svc-07-aiml client secret (local volume: NFS handles chmod poorly)
+  service_auth:
   tmp:
     driver: local
     driver_opts:
@@ -62,8 +64,9 @@ services:
             --backend-store-uri "${MLFLOW_BACKEND_STORE_URI}" \
             --host "${MLFLOW_HOST}" \
             --port "5555"
+    # CF-3: internal service -- bound to INTERNAL_BIND_IP (default 127.0.0.1, host-only); 07 reaches it as mlflow:5555.
     ports:
-      - "${PORT_MLFLOW:-5555}:5555"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_MLFLOW:-5555}:5555"
     healthcheck:
       test:
         [
@@ -82,8 +85,8 @@ services:
           - "raptor-mlflow"
   api:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 07-ai-ml-services/Dockerfile
     image: raptor/ai-lifecycle-api:${RAPTOR_VERSION}
     container_name: raptor-ai-lifecycle-api-${RAPTOR_VERSION}
     depends_on:
@@ -93,13 +96,12 @@ services:
     ports:
       - "${PORT_AI_LIFECYCLE_API:-8010}:8010"
     volumes:
-      # 開發模式：掛載 src 目錄實現熱加載
-      - ./src:/app/src:ro
       # - ./tmp:/app/tmp
       # - ./data:/app/data
       - tmp:/app/tmp
       - data:/app/data
       - model_cache:/app/cache
+      - service_auth:/app/service-auth
       # - ./logs:/app/logs
 
     env_file:
@@ -107,21 +109,37 @@ services:
       - path: ../.env
         required: false
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       # 確保這些環境變量在容器內可用
       MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI}
       MLFLOW_TRACKING_USERNAME: ${MLFLOW_TRACKING_USERNAME}
       MLFLOW_TRACKING_PASSWORD: ${MLFLOW_TRACKING_PASSWORD}
       OLLAMA_API_BASE: ${OLLAMA_API_BASE}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-300}
       HF_TOKEN: ${HF_TOKEN}
       MLFLOW_S3_ENDPOINT_URL: ${MLFLOW_S3_ENDPOINT_URL}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
       INFERENCE_MAX_INPUT_LENGTH: ${INFERENCE_MAX_INPUT_LENGTH:-8192}
+      # CF-3 / GRD-X2: at startup this module creates its own Keycloak client (svc-07-aiml) through
+      # raptor-keycloak-api (POST /admin/keycloak/client) and keeps the generated secret on the
+      # service_auth volume. Tokens come from GET /admin/keycloak/client/token. Admin login is used
+      # only to create the client; leave it unset to skip creation.
+      SERVICE_AUTH_CLIENT_ID: ${SERVICE_AUTH_CLIENT_ID:-svc-07-aiml}
+      SERVICE_AUTH_CLIENT_SECRET: ${SERVICE_AUTH_CLIENT_SECRET:-}
+      SERVICE_AUTH_SECRET_FILE: /app/service-auth/client-secret
+      KEYCLOAK_API_URL: ${KEYCLOAK_API_URL:-http://raptor-keycloak-api:8800}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-dhtsolution}
+      PERMANENT_MASTER_ADMIN_USER: ${PERMANENT_MASTER_ADMIN_USER:-}
+      PERMANENT_ADMIN_PASSWORD: ${PERMANENT_ADMIN_PASSWORD:-}
+      # Opt-in DEBUG for the guardrail hook / service identity (why Module 23 said 401). Empty = off.
+      GUARDRAIL_LOG_LEVEL: ${GUARDRAIL_LOG_LEVEL:-}
       CUDA_VISIBLE_DEVICES: "0"
     # environment:
       # MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI}
       # OLLAMA_API_BASE: ${OLLAMA_API_BASE}
-    command: uvicorn src.main:app --host ${AI_LIFECYCLE_API_HOST:-0.0.0.0} --port 8010 --reload
+    command: uvicorn src.main:app --host ${AI_LIFECYCLE_API_HOST:-0.0.0.0} --port 8010
     networks:
       raptor:
         aliases:

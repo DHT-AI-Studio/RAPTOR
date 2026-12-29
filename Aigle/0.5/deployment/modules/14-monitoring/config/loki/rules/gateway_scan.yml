@@ -1,0 +1,12 @@
+# Loki ruler rule: a single client_host producing many 4xx on the gateway
+# in 5m is path scanning. Threshold 20/5m -- adjust to taste.
+groups:
+  - name: gateway-scan
+    rules:
+      - alert: GatewayScan404Burst
+        expr: 'sum by (client_host) (count_over_time({container_name="raptor-api-gateway-0.5"} |~ "uvicorn.access" | regexp "(?P<client_host>\\d+\\.\\d+\\.\\d+\\.\\d+):\\d+ - \"(?P<method>[A-Z]+) (?P<path>\\S+) HTTP/[\\d.]+\" (?P<status>\\d+)" | status =~ "4.." [5m])) > 20'
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.client_host }} produced {{ $value }} 4xx responses on the gateway in 5m"
+          description: "Possible path scanning against the API gateway."

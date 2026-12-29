@@ -14,6 +14,7 @@ import logging
 from functools import partial
 
 from app.core.config import settings
+from app.services.hf_models import load_cached_first
 
 logger = logging.getLogger("personal_db.embedder")
 
@@ -27,7 +28,7 @@ def _load_model():
     # auto-selects (cuda if available, else cpu). 'cpu'/'cuda[:n]' pass through.
     device = None if settings.embedding_device in (None, "", "auto") else settings.embedding_device
     logger.info("[embedder] loading model %s on device=%s", settings.embedding_model, device or "auto")
-    model = SentenceTransformer(settings.embedding_model, device=device)
+    model = load_cached_first(SentenceTransformer, settings.embedding_model, device=device)
     logger.info("[embedder] model ready")
     return model
 

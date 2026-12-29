@@ -1,0 +1,33 @@
+# CI unit-tests only need what src/api (training_api.py, inference_api.py) and
+# src/core (training_job_manager.py, gpu_manager.py, redis_factory.py) themselves
+# import -- NOT requirements.lock.txt's full tree, which pulls in transformers/
+# accelerate/deepspeed/peft/datasets/bitsandbytes etc., used only by
+# training_entrypoint.py/lightning_trainer.py in the separate training subprocess,
+# never imported by the API-serving process itself. torch is still needed here:
+# gpu_manager.py imports it directly for NVML-based GPU queries. fakeredis is
+# test-only (test_training_job_ownership.py), same pattern 26-memory-service's
+# own tests already use.
+#
+# mlflow/cryptography/pyarrow/torch are pinned *newer* than requirements.lock.txt
+# on purpose -- this file only affects CI test runs, never the real training
+# image, so there's no reason to carry known-fixed CVEs here just to match it.
+# cryptography/pyarrow aren't imported directly; pinned anyway to force mlflow's
+# own transitive resolution onto fixed versions. starlette can't move (fastapi
+# 0.120.3 requires <0.50.0, every fix for its own findings needs >=1.0.0), and
+# torch (plus filelock, torch's own transitive dep) still has unfixed findings
+# after 2.10.0 -- all reviewed in .github/dep-scan-ignore.yml.
+fastapi==0.120.3
+pydantic==2.12.3
+pydantic-settings==2.10.1
+redis==7.0.1
+# mlflow-skinny, not the full mlflow -- training_job_manager.py's only mlflow
+# usage is MlflowClient/ViewType (read-only run/metric queries); the full
+# package's own matplotlib dependency (for autologging plots, never exercised
+# by this read-only usage) pulls in pillow/filelock versions with dozens of
+# unfixed CVEs that mlflow-skinny simply never installs.
+mlflow-skinny==3.18.0
+cryptography==50.0.2
+pyarrow==25.0.1
+tenacity==9.1.4
+torch==2.10.0
+fakeredis==2.41.0

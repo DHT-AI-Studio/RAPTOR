@@ -26,6 +26,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.models.search import RerankDocument, RerankResult, SearchResult
+from app.services.hf_models import load_cached_first
 
 _model = None
 _model_lock = asyncio.Lock()
@@ -34,7 +35,7 @@ _model_lock = asyncio.Lock()
 def _load_model():
     from sentence_transformers import CrossEncoder
     device = None if settings.reranker_device in (None, "", "auto") else settings.reranker_device
-    return CrossEncoder(settings.reranker_model, device=device, max_length=settings.reranker_max_length)
+    return load_cached_first(CrossEncoder, settings.reranker_model, device=device, max_length=settings.reranker_max_length)
 
 
 async def _get_model():

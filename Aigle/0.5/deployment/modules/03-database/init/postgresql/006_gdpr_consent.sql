@@ -3,8 +3,8 @@
 -- The ticket puts gdpr_consent_history in 002_gdpr.sql (fresh volumes);
 -- this file applies the same, idempotent DDL to an existing deployment,
 -- plus the benchmark_schemas.owner_id column (Module 22 also adds that one
--- itself at startup). Apply manually:
--- `psql -h $POSTGRES_HOST -U $POSTGRES_USER -f 006_gdpr_consent.sql`
+-- itself at startup).
+-- Applied on a fresh volume and again on every deploy (postgres-migrate); keep every statement re-runnable.
 
 \connect privacy_compliance
 -- GD-5 / VIE01-250: consent history. Append-only legal record of every

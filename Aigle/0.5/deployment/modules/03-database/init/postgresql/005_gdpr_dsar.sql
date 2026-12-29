@@ -6,9 +6,7 @@
 -- finished DSAR report; NULL for erasure/export jobs, and cleared again
 -- past GD_DSAR_RESULT_TTL_HOURS (reusing GD-2's expires_at column).
 --
--- Like 002-004, this only runs automatically on a brand-new Postgres data
--- volume -- on an existing deployment, apply manually:
--- `psql -h $POSTGRES_HOST -U $POSTGRES_USER -d privacy_compliance -f 005_gdpr_dsar.sql`
+-- Applied on a fresh volume and again on every deploy (postgres-migrate); keep every statement re-runnable.
 
 \connect privacy_compliance
 

@@ -25,7 +25,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 import uuid
 from collections import defaultdict
 from typing import Any
@@ -33,6 +32,7 @@ from typing import Any
 import redis.asyncio as aioredis
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import KafkaError
+from raptor_tracing import consume
 
 from app.core.config import settings
 from app.models.graph_index import (
@@ -114,35 +114,11 @@ async def drain_graph_extraction_tasks() -> None:
     await asyncio.gather(*_graph_extraction_tasks, return_exceptions=True)
 
 
-# Module 12's contextual chunking (document_analysis.py) wraps each chunk as
-# "[FILENAME] name [/FILENAME]\n[CONTEXT] an LLM's sentence [/CONTEXT]\n[CHUNK] the text [/CHUNK]".
-_DOC_CHUNK = re.compile(r"\[CHUNK\] (.*) \[/CHUNK\]\s*\Z", re.DOTALL)
-
-
-def _evidence_text(ep: dict[str, Any], text: str) -> tuple[str, int]:
-    """(the part of a Chunk's text that is evidence, where it starts). What a model or the pipeline wrote
-    around the source's own words is not evidence, so temporal extraction never reads it:
-    - a document chunk from Module 12 is wrapped in [FILENAME] / [CONTEXT] (an LLM's summary sentence) /
-      [CHUNK] tags -- only the [CHUNK] text counts (a year in the file name or the context is not a date
-      the document states);
-    - a video moment's synthesized text opens with `contextual:{...} / `, Module 11's LLM-written context --
-      only what follows (ASR / OCR / visual description) counts.
-    Offsets into the returned text plus the start are offsets into Chunk.text."""
-    if text.startswith("[FILENAME]") and (m := _DOC_CHUNK.search(text)):
-        return m.group(1), m.start(1)
-    prefix = ep.get("contextual_prefix") or ep.get("contextual_text")
-    if ep.get("type") == "videos" and not ep.get("text") and prefix:
-        head = f"contextual:{{{prefix}}} / "
-        if text.startswith(head):
-            return text[len(head):], len(head)
-    return text, 0
-
-
 def _temporal_segments(
     entries: list[dict[str, Any]], top_branch_id: str, top_version_id: str, indexed: set,
 ) -> dict[tuple[str, str], tuple[str | None, list[temporal_jobs.SourceSegment], temporal_jobs.Anchor]]:
     """The temporal job's segments per (branch, version): every non-summary entry that has a Chunk
-    row, any medium, with the evidence part of the Chunk's text (_evidence_text) and where it starts,
+    row, any medium, with the evidence part of the Chunk's text (temporal_jobs.evidence_text) and where it starts,
     so evidence offsets map back into Chunk.text; in document order (chunk_index / moment_index,
     else arrival order) -- plus the source's capture / publish time (P13), validated, from the first entry that
     carries one."""
@@ -162,7 +138,7 @@ def _temporal_segments(
         idx = ep.get("moment_index") if ep.get("moment_index") is not None else ep.get("chunk_index")
         start, end = _to_float(ep.get("start_time")), _to_float(ep.get("end_time"))
         pages = ep.get("page_numbers") or []
-        evidence, offset = _evidence_text(ep, text)
+        evidence, offset = temporal_jobs.evidence_text(ep, text)
         if not evidence.strip():
             continue
         seg = temporal_jobs.SourceSegment(
@@ -456,7 +432,24 @@ def _map_relationship(ep: dict[str, Any]) -> RelationshipIndexRequest | None:
     )
 
 
+def _to_int(val: Any) -> int | None:
+    try:
+        return int(val) if val is not None and not isinstance(val, bool) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_text(val: Any) -> str | None:
+    """A JSON-valued field (evidence_offsets, links) as the JSON text TemporalFact stores."""
+    if val is None or isinstance(val, str):
+        return val
+    return json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+
+
 def _map_temporal_fact(ep: dict[str, Any]) -> TemporalFactIndexRequest | None:
+    """A temporal_facts entry -> the writer's request. P09: every contract field an entry carries reaches the
+    writer -- the evidence (date_text, source_sentence, evidence_offsets, extent, anchor, links), where in a
+    recording it was said, and an ongoing end with its confirmation -- not only the v1 fields."""
     fid = ep.get("fact_id") or ep.get("id")
     if not fid or not ep.get("relation") or ep.get("value") is None:
         return None
@@ -467,6 +460,12 @@ def _map_temporal_fact(ep: dict[str, Any]) -> TemporalFactIndexRequest | None:
         confidence=_to_float(ep.get("confidence")),
         chunk_id=ep.get("chunk_id"),
         source_version_id=ep.get("source_version_id") or ep.get("version_id"),
+        date_text=ep.get("date_text"), source_sentence=ep.get("source_sentence"),
+        evidence_offsets=_to_text(ep.get("evidence_offsets")), extent=ep.get("extent"), anchor=ep.get("anchor"),
+        extractor_version=ep.get("extractor_version"), links=_to_text(ep.get("links")),
+        media_start_ms=_to_int(ep.get("media_start_ms")), media_end_ms=_to_int(ep.get("media_end_ms")),
+        end_state="ongoing" if ep.get("end_state") == "ongoing" else None,
+        confirmed_active_at=ep["confirmed_active_at"] if isinstance(ep.get("confirmed_active_at"), str) else None,
     )
 
 
@@ -478,7 +477,7 @@ async def _handle_message(
     raw: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Returns a completion payload once a real indexing pass actually ran (for
-    `run_consumer()` to publish onto `kafka_topic_completed`), or None on an
+    `_index_and_announce()` to publish onto `kafka_topic_completed`), or None on an
     early-return path (gdpr-erased skip, or an already-claimed duplicate --
     the earlier successful pass already published completion for this event).
     """
@@ -763,6 +762,18 @@ async def _send_to_dlq(
     logger.error("[consumer] message sent to DLQ after %d attempts: %s", attempts, error)
 
 
+async def _index_and_announce(client: ArcadeDBClient, redis: aioredis.Redis, producer: AIOKafkaProducer,
+                              value: dict[str, Any]) -> None:
+    """Index one message, then publish its completion inside the same trace, so the orchestrator's final step joins it."""
+    completion = await _handle_message(client, redis, value)
+    if not completion:
+        return
+    try:
+        await producer.send_and_wait(settings.kafka_topic_completed, completion)
+    except KafkaError as exc:
+        logger.error("[consumer] failed to publish completion for %s: %s", completion.get("correlation_id"), exc)
+
+
 async def run_consumer(client: ArcadeDBClient) -> None:
     """Subscribe to personal-index-requests and process messages indefinitely.
 
@@ -798,10 +809,9 @@ async def run_consumer(client: ArcadeDBClient) -> None:
     try:
         async for msg in consumer:
             settled = False          # handled, or safely parked in the DLQ
-            completion: dict[str, Any] | None = None
             for attempt in range(1, settings.kafka_max_attempts + 1):
                 try:
-                    completion = await _handle_message(client, redis, msg.value)
+                    await consume(msg, _index_and_announce(client, redis, producer, msg.value))
                     settled = True
                     break
                 except asyncio.CancelledError:
@@ -816,13 +826,6 @@ async def run_consumer(client: ArcadeDBClient) -> None:
                             settled = True
                         except KafkaError as dlq_exc:
                             logger.critical("[consumer] DLQ publish failed: %s", dlq_exc)
-
-            if completion:
-                try:
-                    await producer.send_and_wait(settings.kafka_topic_completed, completion)
-                except KafkaError as exc:
-                    logger.error("[consumer] failed to publish completion for %s: %s",
-                                 completion.get("correlation_id"), exc)
 
             if settled:
                 await consumer.commit()

@@ -40,6 +40,7 @@ from fastapi import (
     UploadFile,
     WebSocket,
 )
+from raptor_tracing import init_tracing
 from redis.asyncio import Redis
 
 from app.auth import KeyProvider, get_current_user
@@ -192,10 +193,11 @@ async def lifespan(app: FastAPI):
 def create_app(use_lifespan: bool = True) -> FastAPI:
     app = FastAPI(
         title="Raptor Module 34 — Real-time Audio",
-        version="0.5.0",
+        version="0.5.1",
         lifespan=lifespan if use_lifespan else None,
     )
     install_error_handlers(app)
+    init_tracing(app, "realtime-audio", exclude="audio/stream")  # a session can last 30 min: traced per turn instead
 
     @app.get("/health", tags=["system"])
     async def health() -> dict[str, Any]:

@@ -68,7 +68,8 @@ async def complete(prompt: str, model: str | None = None,
         "engine": settings.judge_engine,
         "model_name": model,
         "data": {"inputs": prompt},
-        "options": {"temperature": temperature, "max_length": max_length, "think": settings.judge_think},
+        "options": {"temperature": temperature, "max_length": max_length, "num_ctx": settings.judge_num_ctx,
+                    "think": settings.judge_think},
     }
     async with httpx.AsyncClient(timeout=timeout or settings.inference_timeout) as client:
         resp = await client.post(url, json=body)

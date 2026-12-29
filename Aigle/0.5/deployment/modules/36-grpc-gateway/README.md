@@ -31,7 +31,8 @@ RPC status:
 | `GraphRagSearch` / `TKGSearch` | real — module 25's `/personal/search/{graphrag,tkg}`; hits (matching moments, or dated facts for TKG) plus a `subgraph_json` string; see `services/search_service.py` |
 
 `scripts/search_parity_check.py` is the live REST-vs-gRPC equivalence check for the search RPCs: against a deployed stack and one account it asks `/api/0.5/search/{hybrid,bm25,vector,graphrag,tkg}` and the matching gRPC calls the same questions and compares hits, order, scores and graph nodes. RPCs the server does not have yet are reported as SKIP. Read-only; credentials and addresses only via the environment (`PARITY_USER`, `PARITY_PW`, `PARITY_GRPC`, `PARITY_REST` — no default address is kept in the repo).
-| `GetAsset`, `Chat`, `GetJobStatus`, `StreamVideo` | `UNIMPLEMENTED` — not built yet |
+| `Chat` | real — conversational RAG through module 15's `/api/v1/chat`, the endpoint REST's `/chat/chat` uses. The whole reply arrives as one `ChatToken` with `is_final = true` (module 15 does not stream tokens); the request and the reply are both screened by module 23; see `services/chat_service.py` |
+| `GetAsset` | real — asset metadata (`content_type`, `size_bytes`) and a presigned `download_url`, without transferring the file; takes the same identifiers as `DownloadAsset`, `version_id` required |
 
 The goal of the still-unimplemented RPCs' transport/interceptor plumbing is to
 let later feature phases build on it without reworking infrastructure — see
@@ -80,8 +81,8 @@ What a caller can use, as of the Aigle 0.5 public test:
 - **Works:** `Ping`, `Search` / `SearchBm25` / `SearchVector`, the three `StreamSearch*` (buffered, not
   incremental), `GraphRagSearch`, `TKGSearch`, `SearchByPerson` / `StreamSearchByPerson`, `UploadAsset`
   (optional CRC32C), `DownloadAsset`, `StreamVideoSegment` (`asset` source), `SubmitJob` / `GetJob` /
-  `WatchJob`, `JobSession` (subscribe only).
-- **`UNIMPLEMENTED`:** `GetAsset`, `Chat`, `GetJobStatus`, `StreamVideo`, `StreamVideoSegment` with `video_id`,
+  `WatchJob`, `JobSession` (subscribe only), `Chat` (whole reply), `GetAsset`.
+- **`UNIMPLEMENTED`:** `StreamVideoSegment` with `video_id`,
   and `AnalyzeStream` (off by default).
 - Not provided: a browser WebSocket relay of job progress; cancelling a job through `JobSession` (only recorded).
 
@@ -197,7 +198,13 @@ guardrail URL is set.
   - Fail-open: a timeout (`GRPC_GATEWAY_GUARDRAIL_TIMEOUT_MS`, default 2000), connection error, non-2xx
     or malformed answer is logged as a warning and the call proceeds unchanged.
   - Every other RPC, including `DownloadAsset`, `UploadAsset` and the other streaming
-    uploads, is not checked and makes no module 23 call. Responses are not checked.
+    uploads, is not checked and makes no module 23 call. Responses are not checked, with one
+    exception: the `Chat` reply (next bullet).
+  - **`Chat` reply:** the whole reply is sent to module 23 (`direction=output`, `module=36`) before
+    anything is returned, like REST's `/chat/chat`. `block` → `PERMISSION_DENIED`, `redact` → the
+    redacted text is returned, `warn` → passes, logged. Unlike the request check, this one fails
+    closed: a timeout, connection error, non-2xx or malformed answer withholds the reply and the
+    call ends `UNAVAILABLE`. It runs exactly when the request check does (same switch and URL).
   - A call already rejected by authentication or authorization is not checked.
   - Settings: `GRPC_GATEWAY_GUARDRAIL_ENABLED` (default `false`), the URL from
     `GRPC_GATEWAY_GUARDRAIL_URL` or `GUARDRAIL_URL`, and `GRPC_GATEWAY_GUARDRAIL_TIMEOUT_MS`.

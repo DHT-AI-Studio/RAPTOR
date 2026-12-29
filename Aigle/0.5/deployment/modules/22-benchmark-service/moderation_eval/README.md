@@ -1,4 +1,4 @@
-# Moderation model evaluation (CM-6)
+# Moderation model evaluation
 
 Benchmarks Module 23's guard models on labelled EN, zh-TW and image sets,
 through Module 22's `guardrail` / `guardrail_image` pipelines, and reports
@@ -9,7 +9,7 @@ committed or uploaded**. This directory holds only the scripts that rebuild
 them from public sources; `manifest.json` (written next to the sets) records
 each case's source, source id, sha256 and labels.
 
-**The CM-6 results are in [REPORT.md](REPORT.md)** (numbers in
+**The results are in [REPORT.md](REPORT.md)** (numbers in
 [results.json](results.json)).
 
 ## Sources
@@ -23,7 +23,7 @@ each case's source, source id, sha256 and labels.
 How labels are derived, and which cases are left out, is in the docstring of
 [build_datasets.py](build_datasets.py).
 
-The `--revision` values below are the dataset versions CM-6 was evaluated on;
+The `--revision` values below are the dataset versions the evaluation used;
 a later version may hold different cases, and its scores would not compare.
 Rebuilding from them gives the same EN and image sets. The zh-TW set is a
 machine translation and may come out slightly different when redone.

@@ -11,7 +11,7 @@ services:
       - .env
       - path: ../.env
         required: false
-    command: uvicorn src.main:app --host 0.0.0.0 --port 8009 --reload --reload-dir src
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8009
     # Marks container "unhealthy" when CUDA/NVML goes stale after extended uptime.
     # The `training-watchdog` sidecar (below) watches this status and restarts
     # the container to re-init the CUDA context. See nvidia-training-watchdog.sh.
@@ -22,7 +22,6 @@ services:
       retries: 3
       start_period: 120s
     volumes:
-      - ./src:/app/src
       # - ./tmp:/app/tmp
       # - ./data:/app/data
       - tmp:/app/tmp

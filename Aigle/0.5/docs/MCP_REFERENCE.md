@@ -12,13 +12,15 @@ Module 27 (`27-mcp-server`) is the actual MCP server — it exposes Raptor's sea
 
 **2. Autonomous agent — register once, then reuse an `agent_token`.** For an agent that runs unattended and can't re-authenticate interactively. A human registers the agent's Keycloak service-account credentials once; the MCP server then refreshes the underlying token itself via `client_credentials`, so the agent never has to log in again. See [Agent registration](#agent-registration) below.
 
+Both go through the gateway. To run module 27 on your own machine instead, launched by your MCP client, see [Running locally over stdio](#running-locally-over-stdio).
+
 ---
 
 ## The protocol endpoint
 
 ### `POST /api/{version}/mcp`
 
-Raw byte-for-byte proxy to Module 27's Streamable HTTP transport — no gateway-level JWT/UMA check (Module 27 extracts and validates the bearer token itself). Every call needs:
+Raw byte-for-byte proxy to Module 27's Streamable HTTP transport. The gateway rejects a call without a bearer token (`401`) and validates a JWT the same way as every other route; an `mcp-agent-*` token is passed through for Module 27 to resolve. Every call needs:
 
 ```
 Authorization: Bearer <token>
@@ -115,7 +117,7 @@ A `tools/call` typically streams one or more `notifications/message` progress ev
 | `raptor_upload_asset` | `filename`, `content_base64` | `content_type`, `archive_ttl_days`, `destroy_ttl_days` | Upload + trigger AI processing |
 | `raptor_check_status` | `correlation_id` | `m_type` | Poll async processing status |
 | `raptor_graph_query` | `query` | `entity`, `max_depth`, `limit`, `strategy` | GraphRAG entity/relationship query |
-| `raptor_tkg_query` | `query` | `time_start`, `time_end`, `max_depth`, `limit` | Temporal knowledge graph query |
+| `raptor_tkg_query` | `query` | `time_start`, `time_end`, `max_depth`, `limit`, `match`, `relations`, `certainty`, `sort`, `cursor`, `reference`, `reference_relations`, `as_of` | Temporal knowledge graph query; `sort`, `cursor`, `reference` or `as_of` asks for contract v2, whose result carries each fact's `interval` and `provenance` and the `as_of` used |
 | `raptor_temporal_capabilities` | — | — | Report the temporal-reasoning backend's capabilities |
 | `raptor_temporal_reason` | `source_version_id` | `recompute` | Read (or queue a recompute of) the stored temporal-reasoning result for an uploaded source |
 | `raptor_temporal_ingest` | `content` or `asset_path`+`version_id` | `content_type`, `filename`, `idempotency_key`, `question`, `wait_seconds` | Ingest a source for temporal reasoning; optionally ask a question once it's processed |
@@ -141,13 +143,13 @@ A `tools/call` typically streams one or more `notifications/message` progress ev
 
 ## Agent registration (autonomous agents)
 
-**Live-verified end to end** (2026-08-27, against the real deployment, after PR#134/#135/#137/#138 and a Module 13 + Module 27 restart) — register → call a tool with the returned `agent_token` → revoke → call again with the now-revoked `agent_token` and confirm it's rejected. All four steps behaved as documented below. Re-verified 2026-08-28 after Module 06/27 restarts, this time sweeping all 22 tools individually with a registered agent_token (search/asset/graph/processing/memory read+write/LLM-RAG families) — all returned `isError:false` with real, non-empty content; two negative-path tools (`raptor_get_asset_url`, `raptor_check_status`) were also checked against bad input and correctly returned `isError:true`.
+The flow is: register → call a tool with the returned `agent_token` → revoke → a call with the revoked `agent_token` is rejected.
 
 ### `POST /api/{version}/mcp/auth/register`
 
 A human's Bearer token registers an agent's Keycloak **confidential client** (service account) credentials — not a username/password pair.
 
-**Server-side prerequisite (added 2026-08-27):** Module 27 encrypts the registered `client_secret` at rest in Redis (Fernet). This requires `MCP_SECRET_ENCRYPTION_KEY` to be set in the deployment's **root** `.env` (module-local `.env` is overridden by root per Module 27's `env_file: [.env, ../.env]` merge order) to a real generated key — `python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. The `.env.example` ships a literal placeholder; leaving it unchanged makes every `register` call fail with `"Fernet key must be 32 url-safe base64-encoded bytes"`.
+**Server-side prerequisite (added 2026-08-27):** Module 27 encrypts the registered `client_secret` at rest in Redis (Fernet). This requires `MCP_SECRET_ENCRYPTION_KEY` to be set in the deployment's **root** `.env` (module-local `.env` is overridden by root per Module 27's `env_file: [.env, ../.env]` merge order) to a real generated key — `python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. The `.env.example` ships a literal placeholder; leaving it unchanged makes every `register` call fail (a server error; Module 27's log shows `"Fernet key must be 32 url-safe base64-encoded bytes"`).
 
 **Server-side prerequisite:** `client_id` must be in `MCP_AGENT_ALLOWED_CLIENT_IDS` (comma-separated, default-deny — empty disables `register` entirely). A `client_id` not on the list gets `403`. This is deliberate: agent registration is for genuinely autonomous, unattended integrations only, not a way for a person to avoid re-logging in.
 
@@ -167,6 +169,8 @@ Response:
 {"agent_token": "<opaque token, Module 27-issued>", "expires_in": 86400}
 ```
 
+**Errors** (`type` is `urn:raptor:error:<code>`): `400 invalid_client` when the `client_id`/`client_secret` is rejected; `403 client_id_not_allowed` when the `client_id` is not on the allowlist; `409 client_id_registered_by_another_user`; `502`/`503` when Keycloak itself fails or can't be reached (retry later, nothing to fix on your side); `401` only when your own Bearer token is invalid.
+
 Use the returned `agent_token` as `Authorization: Bearer <agent_token>` on the protocol endpoint above — Module 27 resolves it to a real Keycloak token and refreshes it automatically via `client_credentials`, so the agent never needs the human's token again.
 
 ### `DELETE /api/{version}/mcp/auth/register/{agent_token}`
@@ -175,9 +179,79 @@ Revoke a previously-registered agent (also needs a human Bearer token). Returns 
 
 ---
 
+## Running locally over stdio
+
+Your MCP client (Claude Code, Claude Desktop, ...) can start module 27 as a local child process and talk to it over stdin/stdout. That copy then calls the gateway over HTTP as **your own Keycloak account**: it logs in through `POST /api/{version}/sso/login` and caches the token. Use your own account, never a shared one; every call it makes is yours.
+
+**Setup** (Python 3.10, the version module 27's image uses):
+
+```bash
+git clone <this repository>
+cd deployment/modules/27-mcp-server
+python3.10 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+**Settings** (environment variables):
+
+| Variable | Value |
+|---|---|
+| `MCP_TRANSPORT` | `stdio` (required) |
+| `MCP_API_GATEWAY_BASE_URL` | The gateway, e.g. `http://<gateway-host>:8012` (required) |
+| `MCP_API_VERSION` | `0.5` |
+| `MCP_KEYCLOAK_USERNAME` / `MCP_KEYCLOAK_PASSWORD` | Your own account (required) |
+| `PYTHONPATH` | The `27-mcp-server` directory, so `python -m app.stdio_main` resolves from any working directory |
+
+Redis is optional: without it, the token is cached in memory. stdout carries the protocol, so logs go to a file: `MCP_STDIO_LOG_PATH`, default `/tmp/raptor-mcp-stdio.log`.
+
+**Claude Code:**
+
+```bash
+claude mcp add raptor \
+  -e MCP_TRANSPORT=stdio \
+  -e MCP_API_GATEWAY_BASE_URL=http://<gateway-host>:8012 \
+  -e MCP_API_VERSION=0.5 \
+  -e MCP_KEYCLOAK_USERNAME=<your username> \
+  -e MCP_KEYCLOAK_PASSWORD=<your password> \
+  -e PYTHONPATH=<repo>/deployment/modules/27-mcp-server \
+  -- <repo>/deployment/modules/27-mcp-server/.venv/bin/python -m app.stdio_main
+```
+
+**Claude Desktop** (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "raptor": {
+      "command": "<repo>/deployment/modules/27-mcp-server/.venv/bin/python",
+      "args": ["-m", "app.stdio_main"],
+      "env": {
+        "MCP_TRANSPORT": "stdio",
+        "MCP_API_GATEWAY_BASE_URL": "http://<gateway-host>:8012",
+        "MCP_API_VERSION": "0.5",
+        "MCP_KEYCLOAK_USERNAME": "<your username>",
+        "MCP_KEYCLOAK_PASSWORD": "<your password>",
+        "PYTHONPATH": "<repo>/deployment/modules/27-mcp-server"
+      }
+    }
+  }
+}
+```
+
+The server starts and lists its tools, prompts and resources even when login fails; the first tool call or asset resource read then fails:
+
+| Tool error | Cause |
+|---|---|
+| `401 Unauthorized` for `.../sso/login` | Wrong username or password |
+| `422 Unprocessable Entity` for `.../sso/login` | `MCP_KEYCLOAK_USERNAME` or `MCP_KEYCLOAK_PASSWORD` not set |
+
+These settings hold your password in plain text in the client's config file. On a shared machine, use the gateway's HTTP endpoint with a Bearer token instead.
+
+---
+
 ## Notes for client authors
 
 - **Session id is mandatory after `initialize`.** Every call except `initialize` itself needs `Mcp-Session-Id`; omitting it gets rejected.
 - **Read past the first SSE event.** `tools/call` on a slow tool (e.g. `raptor_chat`, `raptor_a2a_agent`) emits `notifications/message` progress events before the real `result` — match on `id`, don't stop at the first `data:` line.
 - **Timeouts:** the gateway's proxy uses a 150s timeout specifically for this route (`raptor_chat`/`raptor_a2a_agent` can legitimately take up to ~120s) — a client with a shorter timeout will see a connection drop, not a clean error.
-- **Check `isError`, don't just parse the content for an `"error"` key.** Before PR#141 every tool swallowed its own exceptions and returned them as a normal-looking `{"error": "..."}` JSON string, so `isError` stayed `false` even on failure — a client had to know to inspect the content for that shape. That's fixed: a failed tool call now comes back with `isError: true` and a plain-text message in `content`, e.g. `{"content":[{"type":"text","text":"Error executing tool raptor_list_assets: Unknown or revoked agent_token: ..."}],"isError":true}` (live-tested against an expired agent_token, 2026-08-27).
+- **Check `isError`, don't just parse the content for an `"error"` key.** A failed tool call comes back with `isError: true` and a plain-text message in `content`, e.g. `{"content":[{"type":"text","text":"Error executing tool raptor_list_assets: Unknown or revoked agent_token: ..."}],"isError":true}` (an expired agent_token).

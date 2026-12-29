@@ -33,8 +33,8 @@ services:
 
   benchmark-service:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 22-benchmark-service/Dockerfile
     # 獨立 tag，避免覆蓋正式 raptor/benchmark-service:0.3
     image: raptor/benchmark-service:0.3-dev
     container_name: benchmark-dev-service

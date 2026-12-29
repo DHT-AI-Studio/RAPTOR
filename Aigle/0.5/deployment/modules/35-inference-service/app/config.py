@@ -66,6 +66,7 @@ class Settings:
 
     # Factory defaults per task (INF-3); empty = no default configured
     default_models: dict[str, str | None] = field(default_factory=dict)
+    default_text_num_ctx: int = 0  # num_ctx for the default text model only (shared platform-wide); 0 = none
 
     # Prompt templates (INF-5/6/8); empty = built-in template
     translate_system_prompt: str = ""
@@ -135,6 +136,7 @@ class Settings:
             model_cache_ttl_s=_env_float("MODEL_CACHE_TTL_S", cls.model_cache_ttl_s),
             redis_url=_redis_url(),
             default_models=default_models,
+            default_text_num_ctx=max(0, _env_int("DEFAULT_TEXT_NUM_CTX", cls.default_text_num_ctx)),
             translate_system_prompt=_env("TRANSLATE_SYSTEM_PROMPT"),
             summarize_system_prompt=_env("SUMMARIZE_SYSTEM_PROMPT"),
             transform_system_prompt=_env("TRANSFORM_SYSTEM_PROMPT"),

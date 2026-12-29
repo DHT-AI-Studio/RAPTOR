@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import quote, unquote
 
-import httpx
-from app.core.config import get_settings
+from app.tools import get_client
 from mcp.server.fastmcp import FastMCP
 
 CAPABILITIES_TEXT = """\
@@ -26,36 +26,15 @@ Structured data ingested from relational sources (CSV, SQL exports) is queryable
 """
 
 
-async def _server_token() -> str | None:
-    """Obtain a server-level Keycloak token for resource reads."""
-    s = get_settings()
-    if not (s.keycloak_username and s.keycloak_password):
-        return None
-    try:
-        url = f"{s.keycloak_url}/realms/{s.realm_name}/protocol/openid-connect/token"
-        async with httpx.AsyncClient(timeout=s.timeout_resource_list) as c:
-            r = await c.post(url, data={
-                "grant_type": "password",
-                "client_id": s.client_id,
-                "username": s.keycloak_username,
-                "password": s.keycloak_password,
-            })
-            r.raise_for_status()
-            return r.json()["access_token"]
-    except (httpx.HTTPError, ValueError, KeyError):
-        return None
+async def _gateway_get(mcp: FastMCP, path: str, resource: str, params: dict | None = None) -> dict:
+    """GET as the caller: same token resolution as tools (caller JWT over HTTP, own account over stdio)."""
+    client = await get_client(mcp.get_context())
+    return await client.get_json(path, params=params, tool_name=resource)
 
 
-async def _gateway_get(path: str) -> str:
-    s = get_settings()
-    headers: dict = {}
-    token = await _server_token()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    async with httpx.AsyncClient(timeout=s.timeout_default) as c:
-        r = await c.get(f"{s.api_gateway_url}{path}", headers=headers)
-        r.raise_for_status()
-    return json.dumps(r.json(), ensure_ascii=False, indent=2)
+def _asset_uri(asset_path: str, version_id: str) -> str:
+    # Template params can't contain "/", so the path segment is percent-encoded.
+    return f"raptor://assets/{quote(asset_path, safe='')}/{version_id}"
 
 
 def register(mcp: FastMCP) -> None:
@@ -72,15 +51,23 @@ def register(mcp: FastMCP) -> None:
     @mcp.resource(
         "raptor://assets",
         mime_type="application/json",
-        description="JSON list of assets uploaded by the server's service account.",
+        description="JSON list of the caller's 100 most recent assets; each has a resource_uri to read it. "
+                    "total_count shows if there are more (use raptor_list_assets to page).",
     )
     async def list_assets() -> str:
-        return await _gateway_get("/asset/users/commits")
+        data = await _gateway_get(mcp, "/asset/users/commits", "raptor://assets", {"page": 1, "page_size": 100})
+        for c in data.get("commits") or []:
+            if c.get("asset_path") and c.get("version_id"):
+                c["resource_uri"] = _asset_uri(c["asset_path"], c["version_id"])
+        return json.dumps(data, ensure_ascii=False, indent=2)
 
     @mcp.resource(
         "raptor://assets/{asset_path}/{version_id}",
         mime_type="application/json",
-        description="Metadata and presigned download URL for a specific asset version.",
+        description="Metadata and presigned download URL for one asset version. "
+                    "asset_path is percent-encoded (\"/\" as %2F); take the URI from raptor://assets.",
     )
     async def get_asset(asset_path: str, version_id: str) -> str:
-        return await _gateway_get(f"/asset/filedownload/{asset_path}/{version_id}")
+        data = await _gateway_get(
+            mcp, f"/asset/filedownload/{unquote(asset_path)}/{version_id}", "raptor://assets/{asset_path}/{version_id}")
+        return json.dumps(data, ensure_ascii=False, indent=2)

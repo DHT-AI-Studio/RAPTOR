@@ -1,47 +1,47 @@
 import React, { useState } from 'react'
 import { AuthProvider, useAuth } from './contexts/AuthContext.jsx'
 import { ThemeProvider } from './contexts/ThemeContext.jsx'
+import { ThreadsProvider } from './contexts/ThreadsContext.jsx'
 import LoginPage from './components/LoginPage.jsx'
-import Layout from './components/Layout.jsx'
-import SearchPanel from './components/SearchPanel.jsx'
-import ChatPanel from './components/ChatPanel.jsx'
-import UploadPanel from './components/UploadPanel.jsx'
-import VideoSearchPanel from './components/VideoSearchPanel.jsx'
-import HistoryPanel from './components/HistoryPanel.jsx'
-import PrivacyPanel from './components/PrivacyPanel.jsx'
+import Sidebar from './components/Sidebar.jsx'
+import ChatScreen from './components/ChatScreen.jsx'
+import UploadScreen from './screens/UploadScreen.jsx'
+import VideoSearchScreen from './screens/VideoSearchScreen.jsx'
+import HistoryScreen from './screens/HistoryScreen.jsx'
+import PrivacyScreen from './screens/PrivacyScreen.jsx'
 
 function AppContent() {
   const { isAuthenticated, sessionExpired } = useAuth()
-  const [activeTab, setActiveTab] = useState('upload')
+  // Chat is this product's stated center of gravity and the one screen its
+  // whole visual brief (OpenWebUI/ChatGPT/Claude) is modeled on -- those
+  // products always land on the composer. Landing on Upload instead was a
+  // real reported issue, not a style preference.
+  const [activeTab, setActiveTab] = useState('video')
 
   if (!isAuthenticated) return <LoginPage sessionExpired={sessionExpired} />
 
   return (
-    <Layout activeTab={activeTab} setActiveTab={setActiveTab}>
-      <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'search'  ? '' : 'hidden'}`}><SearchPanel /></div>
-      <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'chat'    ? '' : 'hidden'}`}><ChatPanel /></div>
-      <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'upload'  ? '' : 'hidden'}`}><UploadPanel /></div>
-      <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'video'   ? '' : 'hidden'}`}><VideoSearchPanel /></div>
-      <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'history' ? '' : 'hidden'}`}><HistoryPanel /></div>
-      <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'privacy' ? '' : 'hidden'}`}><PrivacyPanel /></div>
-    </Layout>
+    <div className="flex h-screen overflow-hidden">
+      <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
+      <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'chat'    ? '' : 'hidden'}`}><ChatScreen /></div>
+        <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'upload'  ? '' : 'hidden'}`}><UploadScreen /></div>
+        <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'video'   ? '' : 'hidden'}`}><VideoSearchScreen /></div>
+        <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'history' ? '' : 'hidden'}`}><HistoryScreen /></div>
+        <div className={`flex-1 min-h-0 flex flex-col ${activeTab === 'privacy' ? '' : 'hidden'}`}><PrivacyScreen /></div>
+      </main>
+    </div>
   )
 }
 
 export default function App() {
   return (
     <ThemeProvider>
-      {/* Background ambient orbs */}
-      <div className="bg-orb w-[600px] h-[600px] -top-64 -left-48"
-        style={{ background: `radial-gradient(circle, var(--orb1), transparent 65%)` }} />
-      <div className="bg-orb w-[500px] h-[500px] bottom-0 right-0"
-        style={{ background: `radial-gradient(circle, var(--orb2), transparent 65%)` }} />
-
-      <div className="relative z-10 h-screen">
-        <AuthProvider>
+      <AuthProvider>
+        <ThreadsProvider>
           <AppContent />
-        </AuthProvider>
-      </div>
+        </ThreadsProvider>
+      </AuthProvider>
     </ThemeProvider>
   )
 }

@@ -36,6 +36,9 @@ class QueryPlan(BaseModel):
     # question is not answered without it
     temporal_status:     str | None       = None   # "RESOLVED" | "NO_TEMPORAL" | "UNRESOLVED"
     temporal_reason:     str | None       = None
+    # TMP-10 (P09): Module 18's TKG request in contract v2 (window, timezone, match, keywords, reference);
+    # None from the LLM / regex fallback planners
+    tkg:                 dict | None      = None
 
 
 # ── Search agent request models ───────────────────────────────────────────────
@@ -84,6 +87,8 @@ class TKGRequest(BaseModel):
     reference_relations: list[str] | None = None
     # P21: only these sources' facts (TKG v2 source_filter)
     source_filter:       list[str] | None = None
+    # TMP-10 (P09): Module 18's contract-v2 TKG request, sent as the base of Module 25's request
+    contract:            dict | None      = None
 
 
 class PeopleSearchRequest(BaseModel):

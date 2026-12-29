@@ -3,12 +3,14 @@ services:
   # ── Orchestrator (A2A + REST /query entry point) ──────────────────────────
   agent-protocol:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 21-agent-protocol/Dockerfile
     image: raptor/agent-protocol:${RAPTOR_VERSION}
     container_name: raptor-agent-protocol-${RAPTOR_VERSION}
     hostname: raptor-agent-protocol
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       AGENT_ID:       ${AGENT_ID:-raptor-agent}
       AGENT_NAME:     ${AGENT_NAME:-Raptor Intelligence Agent}
       AGENT_ENDPOINT: ${AGENT_ENDPOINT:-http://raptor-agent-protocol:8030}
@@ -30,9 +32,10 @@ services:
       # LLM
       OLLAMA_HOST:    ${OLLAMA_HOST}
       OLLAMA_MODEL:   ${OLLAMA_MODEL:-gemma4:12b}
-      LLM_NUM_CTX:    ${LLM_NUM_CTX:-262144}
+      LLM_NUM_CTX:    ${AGENT_INFERENCE_NUM_CTX:-262144}
       LLM_THINK:      ${AGENT_INFERENCE_THINK:-false}
       LLM_ANSWER_TEMPERATURE: ${LLM_ANSWER_TEMPERATURE:-0.3}
+      LLM_ANSWER_MAX_TOKENS: ${LLM_ANSWER_MAX_TOKENS:-1024}
       # Module 07 for LLM answer
       INFERENCE_URL:  ${INFERENCE_URL:-http://raptor-ai-lifecycle-api:8010}
       # Module 04 for video presigned URLs
@@ -44,8 +47,9 @@ services:
       # GB-22: this service has no env_file:, so GUARDRAIL_URL must be listed
       # explicitly or lifespan()'s registration always sees it unset.
       GUARDRAIL_URL: ${GUARDRAIL_URL}
+    # CF-3: internal service -- bound to INTERNAL_BIND_IP (default 127.0.0.1, host-only); containers use the raptor network.
     ports:
-      - "${PORT_AGENT_PROTOCOL:-8030}:8030"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_AGENT_PROTOCOL:-8030}:8030"
     depends_on:
       vector-agent:
         condition: service_healthy
@@ -74,25 +78,28 @@ services:
   # ── Vector Search Agent ───────────────────────────────────────────────────
   vector-agent:
     build:
-      context: .
-      dockerfile: Dockerfile.agent
+      context: ..
+      dockerfile: 21-agent-protocol/Dockerfile.agent
     image: raptor/rag-agent:${RAPTOR_VERSION}
     container_name: raptor-vector-agent-${RAPTOR_VERSION}
     hostname: raptor-vector-agent
     command: python vector_search_agent.py
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       PERSONAL_DB_SERVICE_URL: ${PERSONAL_DB_SERVICE_URL:-http://raptor-personal-db-service:8000}
       # HYBRID_SEARCH_URL: ${HYBRID_SEARCH_URL:-http://raptor-hybridsearch-api:8000}  # was module 17, see vector_search_agent.py's commented-out old implementation
       TZ:                ${TIMEZONE:-Asia/Taipei}
+    # CF-3: internal service -- bound to INTERNAL_BIND_IP (default 127.0.0.1, host-only); containers use the raptor network.
     ports:
-      - "${PORT_VECTOR_AGENT:-52001}:52001"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_VECTOR_AGENT:-52001}:52001"
     networks:
       raptor:
         aliases:
           - "raptor-vector-agent"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:52001/.well-known/agent.json"]
+      test: ["CMD", "curl", "-sf", "http://localhost:52001/.well-known/agent-card.json"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -101,25 +108,28 @@ services:
   # ── Keyword Search Agent ──────────────────────────────────────────────────
   keyword-agent:
     build:
-      context: .
-      dockerfile: Dockerfile.agent
+      context: ..
+      dockerfile: 21-agent-protocol/Dockerfile.agent
     image: raptor/rag-agent:${RAPTOR_VERSION}
     container_name: raptor-keyword-agent-${RAPTOR_VERSION}
     hostname: raptor-keyword-agent
     command: python keyword_search_agent.py
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       PERSONAL_DB_SERVICE_URL: ${PERSONAL_DB_SERVICE_URL:-http://raptor-personal-db-service:8000}
       # HYBRID_SEARCH_URL: ${HYBRID_SEARCH_URL:-http://raptor-hybridsearch-api:8000}  # was module 17, see keyword_search_agent.py's commented-out old implementation
       TZ:                ${TIMEZONE:-Asia/Taipei}
+    # CF-3: internal service -- bound to INTERNAL_BIND_IP (default 127.0.0.1, host-only); containers use the raptor network.
     ports:
-      - "${PORT_KEYWORD_AGENT:-52002}:52002"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_KEYWORD_AGENT:-52002}:52002"
     networks:
       raptor:
         aliases:
           - "raptor-keyword-agent"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:52002/.well-known/agent.json"]
+      test: ["CMD", "curl", "-sf", "http://localhost:52002/.well-known/agent-card.json"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -128,31 +138,35 @@ services:
   # ── Graph RAG Agent ───────────────────────────────────────────────────────
   graphrag-agent:
     build:
-      context: .
-      dockerfile: Dockerfile.agent
+      context: ..
+      dockerfile: 21-agent-protocol/Dockerfile.agent
     image: raptor/rag-agent:${RAPTOR_VERSION}
     container_name: raptor-graphrag-agent-${RAPTOR_VERSION}
     hostname: raptor-graphrag-agent
     command: python graphrag_agent.py
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       PERSONAL_DB_SERVICE_URL: ${PERSONAL_DB_SERVICE_URL:-http://raptor-personal-db-service:8000}
       # GRAPH_SERVICE_URL: ${GRAPH_SERVICE_URL:-http://raptor-graph-service:8843}  # was module 20, see graphrag_agent.py's commented-out old implementation
       # _summarise() now calls module 07, not Ollama's native API directly --
       # think=false by default there (see graphrag_agent.py's _summarise()).
       INFERENCE_URL:     ${INFERENCE_URL:-http://raptor-ai-lifecycle-api:8010}
       INFERENCE_THINK:   ${AGENT_INFERENCE_THINK:-false}
+      INFERENCE_NUM_CTX: ${AGENT_INFERENCE_NUM_CTX:-262144}
       # OLLAMA_HOST: ${OLLAMA_HOST:-http://<host_ip>:11434}  # unused now, kept for the commented-out fallback in _summarise()
       OLLAMA_MODEL:      ${OLLAMA_MODEL:-gemma4:12b}
       TZ:                ${TIMEZONE:-Asia/Taipei}
+    # CF-3: internal service -- bound to INTERNAL_BIND_IP (default 127.0.0.1, host-only); containers use the raptor network.
     ports:
-      - "${PORT_GRAPHRAG_AGENT:-52003}:52003"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_GRAPHRAG_AGENT:-52003}:52003"
     networks:
       raptor:
         aliases:
           - "raptor-graphrag-agent"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:52003/.well-known/agent.json"]
+      test: ["CMD", "curl", "-sf", "http://localhost:52003/.well-known/agent-card.json"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -161,32 +175,36 @@ services:
   # ── TKG Agent ─────────────────────────────────────────────────────────────
   tkg-agent:
     build:
-      context: .
-      dockerfile: Dockerfile.agent
+      context: ..
+      dockerfile: 21-agent-protocol/Dockerfile.agent
     image: raptor/rag-agent:${RAPTOR_VERSION}
     container_name: raptor-tkg-agent-${RAPTOR_VERSION}
     hostname: raptor-tkg-agent
     command: python tkg_agent.py
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       PERSONAL_DB_SERVICE_URL: ${PERSONAL_DB_SERVICE_URL:-http://raptor-personal-db-service:8000}
       # GRAPH_SERVICE_URL: ${GRAPH_SERVICE_URL:-http://raptor-graph-service:8843}  # was module 20, see tkg_agent.py's commented-out old implementation
       # _summarise() now calls module 07, not Ollama's native API directly --
       # think=false by default there (see tkg_agent.py's _summarise()).
       INFERENCE_URL:     ${INFERENCE_URL:-http://raptor-ai-lifecycle-api:8010}
       INFERENCE_THINK:   ${AGENT_INFERENCE_THINK:-false}
+      INFERENCE_NUM_CTX: ${AGENT_INFERENCE_NUM_CTX:-262144}
       # OLLAMA_HOST: ${OLLAMA_HOST:-http://<host_ip>:11434}  # unused now, kept for the commented-out fallback in _summarise()
       OLLAMA_MODEL:      ${OLLAMA_MODEL:-gemma4:12b}
       GROUNDED_CLAIMS_TIMEOUT: ${GROUNDED_CLAIMS_TIMEOUT:-45}   # seconds for Module 07's claims (P17), then facts as recorded
       TZ:                ${TIMEZONE:-Asia/Taipei}
+    # CF-3: internal service -- bound to INTERNAL_BIND_IP (default 127.0.0.1, host-only); containers use the raptor network.
     ports:
-      - "${PORT_TKG_AGENT:-52004}:52004"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_TKG_AGENT:-52004}:52004"
     networks:
       raptor:
         aliases:
           - "raptor-tkg-agent"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:52004/.well-known/agent.json"]
+      test: ["CMD", "curl", "-sf", "http://localhost:52004/.well-known/agent-card.json"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -195,29 +213,28 @@ services:
   # ── Reranker Agent ────────────────────────────────────────────────────────
   reranker-agent:
     build:
-      context: .
-      dockerfile: Dockerfile.agent
+      context: ..
+      dockerfile: 21-agent-protocol/Dockerfile.agent
     image: raptor/rag-agent:${RAPTOR_VERSION}
     container_name: raptor-reranker-agent-${RAPTOR_VERSION}
     hostname: raptor-reranker-agent
     command: python reranker_agent.py
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       PERSONAL_DB_SERVICE_URL: ${PERSONAL_DB_SERVICE_URL:-http://raptor-personal-db-service:8000}
       # HYBRID_SEARCH_URL: ${HYBRID_SEARCH_URL:-http://raptor-hybridsearch-api:8000}  # was module 17, see reranker_agent.py's commented-out old implementation
-      HF_HOME:           /hf_cache
-      HF_TOKEN:          ${HF_TOKEN:-}
       TZ:                ${TIMEZONE:-Asia/Taipei}
+    # CF-3: internal service -- bound to INTERNAL_BIND_IP (default 127.0.0.1, host-only); containers use the raptor network.
     ports:
-      - "${PORT_RERANKER_AGENT:-52005}:52005"
-    volumes:
-      - ${HF_CACHE_PATH:-~/.cache/huggingface}:/hf_cache
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_RERANKER_AGENT:-52005}:52005"
     networks:
       raptor:
         aliases:
           - "raptor-reranker-agent"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:52005/.well-known/agent.json"]
+      test: ["CMD", "curl", "-sf", "http://localhost:52005/.well-known/agent-card.json"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -228,24 +245,27 @@ services:
   # user gave them) and their segments, through Module 13's /search/people as the end user.
   people-agent:
     build:
-      context: .
-      dockerfile: Dockerfile.agent
+      context: ..
+      dockerfile: 21-agent-protocol/Dockerfile.agent
     image: raptor/rag-agent:${RAPTOR_VERSION}
     container_name: raptor-people-agent-${RAPTOR_VERSION}
     hostname: raptor-people-agent
     command: python people_search_agent.py
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       API_GATEWAY_URL: ${API_GATEWAY_URL:-http://raptor-api-gateway:8012/api/${API_VERSION:-0.5}}
       TZ:              ${TIMEZONE:-Asia/Taipei}
+    # CF-3: internal service -- bound to INTERNAL_BIND_IP (default 127.0.0.1, host-only); containers use the raptor network.
     ports:
-      - "${PORT_PEOPLE_AGENT:-52006}:52006"
+      - "${INTERNAL_BIND_IP:-127.0.0.1}:${PORT_PEOPLE_AGENT:-52006}:52006"
     networks:
       raptor:
         aliases:
           - "raptor-people-agent"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:52006/.well-known/agent.json"]
+      test: ["CMD", "curl", "-sf", "http://localhost:52006/.well-known/agent-card.json"]
       interval: 10s
       timeout: 5s
       retries: 10

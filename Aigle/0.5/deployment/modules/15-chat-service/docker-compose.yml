@@ -11,29 +11,32 @@ services:
   # ============================================
   chat-service:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 15-chat-service/Dockerfile
     image: raptor/chat-service:${RAPTOR_VERSION}
     container_name: raptor-chat-service-${RAPTOR_VERSION}
     hostname: raptor-chat-service
     environment:
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
       TZ: ${TIMEZONE:-Asia/Taipei}
       PYTHONWARNINGS: "ignore"
       # LLM -- through module 23's guardrail proxy (GB-7/GB-12), which checks
       # input/output and relays to its own upstream. CHAT_LLM_BASE_URL, not the
       # shared LLM_BASE_URL, so other modules reading LLM_BASE_URL are unaffected.
-      # Roll back to the direct upstream with CHAT_LLM_BASE_URL=${LLM_BASE_URL}.
+      # Roll back to the direct upstream with CHAT_LLM_BASE_URL=${CHAT_LLM_FALLBACK_BASE_URL}.
       LLM_BASE_URL: ${CHAT_LLM_BASE_URL:-http://raptor-guardrail-service:8026/v1}
-      # Direct upstream (what LLM_BASE_URL used to be), used only when module 23
-      # is unreachable or reports guardrail_unavailable and the switch is on.
-      LLM_FALLBACK_BASE_URL: ${LLM_BASE_URL:-http://raptor-ai-lifecycle-api:8010/v1}
+      # Direct upstream, used only when module 23 is unreachable or reports
+      # guardrail_unavailable and the switch is on. Module 07, not the shared
+      # LLM_BASE_URL: that is Ollama's own /v1, which ignores num_ctx and think.
+      LLM_FALLBACK_BASE_URL: ${CHAT_LLM_FALLBACK_BASE_URL:-http://raptor-ai-lifecycle-api:8010/v1}
       GUARDRAIL_FALLBACK_PASSTHROUGH: ${GUARDRAIL_FALLBACK_PASSTHROUGH:-true}
       # GB-22: this service has no env_file:, so GUARDRAIL_URL must be listed
       # explicitly or lifespan()'s registration always sees it unset.
       GUARDRAIL_URL: ${GUARDRAIL_URL}
       LLM_MODEL: ${CHAT_LLM_MODEL:-gemma4:12b}
       TEMPERATURE: ${TEMPERATURE:-0.7}
-      LLM_NUM_CTX: ${LLM_NUM_CTX:-262144}
+      LLM_NUM_CTX: ${CHAT_LLM_NUM_CTX:-262144}
       LLM_THINK: ${CHAT_LLM_THINK:-false}
       # Personal DB Service (module 25) — per-user isolated search (was module 17, see search_service.py's commented-out old implementation)
       PERSONAL_DB_SERVICE_URL: ${PERSONAL_DB_SERVICE_URL:-http://raptor-personal-db-service:8000}
@@ -50,6 +53,26 @@ services:
       MEMORY_TTL: ${MEMORY_TTL:-3600}
       # HTTP
       REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-60.0}
+      # Browser origins allowed to call this service cross-origin (comma-separated, no "*").
+      # Empty = none; the gateway and other servers are unaffected.
+      CORS_ALLOW_ORIGINS: ${CHAT_CORS_ALLOW_ORIGINS:-}
+      # Service-to-service auth toward module 23: at startup this service creates its own Keycloak
+      # client (svc-15-chat, service account roles on) through raptor-keycloak-api
+      # (POST /admin/keycloak/client), the same way modules 07 and 13 do, and keeps the generated
+      # secret on the chat_service_auth volume. Tokens come from GET /admin/keycloak/client/token and
+      # go to module 23 as Bearer on every LLM call. The admin login is used only to create the
+      # client; leave it unset to skip creation. CHAT_-prefixed so the shared SERVICE_AUTH_CLIENT_ID
+      # (module 07's svc-07-aiml) can't leak in. Module 23 must list svc-15-chat in
+      # SERVICE_AUTH_ALLOWED_CLIENTS.
+      SERVICE_AUTH_CLIENT_ID: ${CHAT_SERVICE_AUTH_CLIENT_ID:-svc-15-chat}
+      SERVICE_AUTH_CLIENT_SECRET: ${CHAT_SERVICE_AUTH_CLIENT_SECRET:-}
+      SERVICE_AUTH_SECRET_FILE: /app/service-auth/client-secret
+      KEYCLOAK_API_URL: ${KEYCLOAK_API_URL:-http://raptor-keycloak-api:8800}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-dhtsolution}
+      PERMANENT_MASTER_ADMIN_USER: ${PERMANENT_MASTER_ADMIN_USER:-}
+      PERMANENT_ADMIN_PASSWORD: ${PERMANENT_ADMIN_PASSWORD:-}
+    volumes:
+      - chat_service_auth:/app/service-auth
     ports:
       - "${PORT_CHAT_SERVICE:-8021}:8021"
     networks:
@@ -63,6 +86,11 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
+
+volumes:
+  # The generated svc-15-chat client secret (local volume: NFS handles chmod poorly).
+  # Not "service_auth": every module shares COMPOSE_PROJECT_NAME, so that name is module 07's volume.
+  chat_service_auth:
 
 networks:
   raptor:

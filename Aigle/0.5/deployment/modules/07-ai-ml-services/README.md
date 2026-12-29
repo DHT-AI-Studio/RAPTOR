@@ -305,7 +305,7 @@ curl localhost:8010/inference/loaded-models
 
    ```ini
    POSTGRES_USER=mlflow
-   POSTGRES_PASSWORD=mlflow
+   POSTGRES_PASSWORD=<your_postgres_password>
    POSTGRES_DB=mlflow
 
    MLFLOW_S3_ENDPOINT_URL=http://<LAKEFS_HOST>:8001

@@ -1,9 +1,6 @@
 -- GD-3 / VIE01-248: Data Retention Policy Engine (Module 33)
 --
--- Like 002_gdpr.sql / 003_gdpr_export.sql, this only runs automatically on a
--- brand-new Postgres data volume -- on an existing deployment, apply
--- manually:
--- `psql -h $POSTGRES_HOST -U $POSTGRES_USER -d privacy_compliance -f 004_gdpr_retention.sql`
+-- Applied on a fresh volume and again on every deploy (postgres-migrate); keep every statement re-runnable.
 
 \connect privacy_compliance
 

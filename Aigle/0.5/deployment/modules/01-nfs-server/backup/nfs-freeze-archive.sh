@@ -201,6 +201,11 @@ if [ -n "${AGE_PUBLIC_KEYS:-}" ]; then
     TAR_PATH="$TAR_PATH.age"
 fi
 log "wrote $TAR_PATH"
+# the shared checksum step every backup sidecar runs (mounted at /scripts in the sidecar)
+SEAL="$SCRIPT_DIR/backup-seal.sh"
+[ -f "$SEAL" ] || SEAL="$MODULE_DIR/../common/backup/backup-seal.sh"
+BACKUP_LOCAL_ARCHIVE_PATH="$DEST" BACKUP_PRUNING_PREFIX="$PREFIX" sh "$SEAL" \
+    || log "WARNING: checksum not recorded -- run build.py --seal-backups -m 01"
 
 # --------------- 7. Retention ---------------
 # BACKUP_PRUNING_PREFIX convention, same as every offen sidecar -- scoped

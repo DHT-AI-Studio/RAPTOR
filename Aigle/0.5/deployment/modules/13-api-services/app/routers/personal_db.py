@@ -1,25 +1,23 @@
-"""Personal DB gateway routes — `/api/0.4/personal-db/*` (VIE01-191).
+"""Personal DB gateway router, `/api/{version}/personal-db` (VIE01-191) -- no active routes.
 
-The public face of module 25 for internal/admin use. The six search routes
-this module originally added (hybrid/bm25/vector/temporal/graphrag/
-video_search) are commented out below, not deleted -- once `search.py` and
-`video_search.py` were cut over to call module 25 directly under the old
-0.3-style `/api/{version}/search/*` paths, these became exact duplicates.
-Old naming is the one surviving public search surface; this file's job now
-is just: (1) module 25's proxy service (`PersonalDBService`) that both this
-file and `search.py`/`video_search.py` depend on, and (2) `/search/graph`,
-`/status`, `DELETE /`, kept commented out below for the reasons already
-noted there -- not something an end user needs, module 25's own endpoints
-stay available directly for internal/admin use.
+`app/main.py` still mounts this router, but every route in it is commented out
+below, not deleted, so any request under `/personal-db` answers 404:
 
-Every route still active here is **authenticated** (`get_current_user` runs
-as a router-level dependency, so an unauthenticated request is rejected with
-401 before any handler executes) and only ever acts on the caller's own
-database — the JWT `sub` is the sole source of identity throughout, there is
-no `user_id` field anywhere on these routes for a caller to (mis)supply.
+- The search routes (hybrid/bm25/vector/temporal/graphrag/video_search) became
+  exact duplicates once `search.py` and `video_search.py` were cut over to call
+  module 25 (`PersonalDBService`) directly. `/api/{version}/search/*` is the one
+  public search surface.
+- `/search/graph`, `/status` and `DELETE /` are not something an end user needs;
+  module 25's own endpoints stay available directly for internal/admin use.
 
-The database is provisioned on the caller's first request to any of these routes
-— the client never sees an init step.
+`search.py` and `video_search.py` define their own service dependencies and
+import nothing from this file. What is still live here (the request models, the
+dependencies and `_caller_id`) is used only by the commented-out routes.
+
+If a route is ever restored: the mount in `app/main.py` applies
+`get_current_user`, so a request without a valid token gets 401 before any
+handler runs, and `_caller_id` answers 403 when a client names a user id other
+than its own.
 """
 from __future__ import annotations
 

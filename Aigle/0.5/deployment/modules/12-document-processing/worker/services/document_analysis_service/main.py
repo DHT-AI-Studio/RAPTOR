@@ -30,6 +30,7 @@ load_dotenv(os.path.join(_worker_dir, ".env"))
 INFERENCE_URL = os.getenv("INFERENCE_URL", "http://raptor-ai-lifecycle-api:8010")
 INFERENCE_MODEL = os.getenv("INFERENCE_MODEL", "gemma4:12b")
 INFERENCE_THINK = os.getenv("INFERENCE_THINK", "false").lower() == "true"
+INFERENCE_NUM_CTX = int(os.getenv("INFERENCE_NUM_CTX", "262144"))
 SYNC_API_PORT = int(os.getenv("PORT_DOCUMENT_SYNC_API", "8020"))
 
 # Append summary service so DocumentSummarizer can be imported,
@@ -50,8 +51,10 @@ async def main():
         inference_url=INFERENCE_URL,
         inference_model=INFERENCE_MODEL,
         inference_think=INFERENCE_THINK,
+        num_ctx=INFERENCE_NUM_CTX,
     )
-    summarizer = DocumentSummarizer(inference_url=INFERENCE_URL, model_name=INFERENCE_MODEL, think=INFERENCE_THINK)
+    summarizer = DocumentSummarizer(inference_url=INFERENCE_URL, model_name=INFERENCE_MODEL, think=INFERENCE_THINK,
+                                    num_ctx=INFERENCE_NUM_CTX)
 
     # Single thread pool serializes VLM calls across both entry points
     thread_pool = concurrent.futures.ThreadPoolExecutor(

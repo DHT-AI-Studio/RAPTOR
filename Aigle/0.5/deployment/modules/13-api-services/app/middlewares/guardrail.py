@@ -19,8 +19,9 @@ and the request's `X-Request-ID` (one is generated when the caller sent none).
 
 decide answers allow | warn | redact | block:
 
-* `block` -- 422 `{"error": "content_policy_violation", "policy_id": <first category>}`
+* `block` -- input checks: 422 `{"error": "content_policy_violation", "policy_id": <first category>}`
   in strict mode; in audit mode, logged as WARNING and never returned to the caller.
+  The output checks (three chat routes) are not mode-aware: a block is a 422 in either mode.
 * `warn` -- passes, with a warning logged.
 * `redact` -- the checked field is replaced with decide's `redacted_content` (input
   checks only; GuardrailMiddleware's output check also supports this).
@@ -29,12 +30,15 @@ Design:
 
 * `GR_ENABLED=true` (default) -- master switch for every check below, input and
   output alike. `false` short-circuits everything to a zero-latency passthrough.
-* `GATEWAY_GUARDRAIL_MODE` (default `strict`) is one shared setting for every route
-  in `guardrail_routes`, chat/completions/a2a/query/chat/chat included: `audit` runs
-  the check in a background `asyncio.create_task()` that is never awaited and logs an
-  unsafe result as WARNING; `strict` awaits it and blocks/redacts. Changing this away
-  from `strict` weakens the three original routes too, not just search/docagent --
-  that is a deliberate consequence of unifying the setting, not an oversight.
+* `GATEWAY_GUARDRAIL_MODE` (default `strict`) is one shared setting for the INPUT
+  checks of every route in `guardrail_routes`, chat/completions/a2a/query/chat/chat
+  included: `audit` runs the check in a background `asyncio.create_task()` that is
+  never awaited and logs an unsafe result as WARNING; `strict` awaits it and
+  blocks/redacts. The output checks (three chat routes) are not mode-aware -- they
+  enforce in either mode, as GB-19 designed ("the mode never weakens existing
+  protection"). Changing this away from `strict` weakens the three original routes'
+  input checks too, not just search/docagent -- that is a deliberate consequence of
+  unifying the setting, not an oversight.
 * `GATEWAY_GUARDRAIL_ROUTES` (`{path: body_field}`, relative to `/api/{v}`) is the
   single enable registry: a path listed here that a `@guardrail_route(...)`-decorated
   endpoint also declares gets checked; removing it disables that route's check with
@@ -57,22 +61,39 @@ Design:
   header at all still got a real 422 `policy_id` back from the old
   middleware-only implementation, instead of the 401 the route's own auth
   dependency would give it moments later).
-* Any Guardrail Service failure (network error, timeout, non-2xx -- including
-  decide's own 503 `guardrail_unavailable` -- or malformed JSON) is fail-open: log
-  a warning (DEBUG for the background/audit path), treat as `allow`, let the
-  request continue. A Guardrail Service outage must never take any of these
-  routes down.
+* Outage policy (BF05-14 / VIE01-439) -- explicit, never implicit. A Guardrail
+  Service failure is anything that is not a usable decision: network error,
+  timeout, non-2xx (decide's own 503 `guardrail_unavailable` included), or a
+  malformed decision (not JSON / not an object / an unknown `decision` / `redact`
+  without `redacted_content` / non-list `categories`). It is never read as
+  `allow`. It governs every input check running in strict mode, and the output
+  checks -- which are not mode-aware and follow this policy in audit mode too:
+    - `GATEWAY_GUARDRAIL_ON_FAILURE=closed` (default): the request is refused with
+      503 `{"error": "guardrail_unavailable", "reason": ...}` -- input checks before
+      the route runs, output checks instead of returning the unscreened answer.
+    - routes in `GATEWAY_GUARDRAIL_FAIL_OPEN_ROUTES` (or every route with
+      `GATEWAY_GUARDRAIL_ON_FAILURE=open`) run in degraded mode: the request passes
+      unscreened, with a WARNING ("screening SKIPPED") and a counted skip.
+  Audit-mode input checks never block; a failed background check is counted as
+  `skipped_audit`.
+* Every check is counted in `gateway_guardrail_checks_total{route, direction,
+  outcome, reason}` (default Prometheus registry): outcome is the decision
+  (allow/warn/redact/block) or `failed_closed` / `skipped_degraded` /
+  `skipped_audit`, reason the failure kind (`none` for a real decision). This, not
+  module 23's coverage matrix (which only records that a module registered at
+  startup), is the evidence that screening actually ran.
 * A request with `X-Internal: true` skips every input check (`_check_input`) and
   `GuardrailMiddleware`'s output check. `IngressHeaderStripMiddleware` (CF-3,
   outermost) removes that header from every request entering the gateway, so a
   client can't send it to skip the check -- only a genuinely internal caller
   ever has it. This does not bypass `get_current_user` itself: an internal
   caller still authenticates normally, it just isn't content-screened.
-* `GuardrailMiddleware` must be added to the FastAPI app *after*
-  `LegacyApiAliasMiddleware` (i.e. added last, so it ends up innermost) -- that
-  middleware rewrites `/api/0.3/{chat,a2a}/...` to the canonical `/api/{v}/...`
-  path before anything inside it runs, so this middleware only ever needs to
-  match the canonical path once and legacy callers are covered for free.
+* `GuardrailMiddleware` must run *inside* `LegacyApiAliasMiddleware`, so
+  `app/main.py` adds it to the FastAPI app *before* that one (the first
+  middleware added ends up innermost). The alias middleware rewrites the legacy
+  `/api/0.3/{chat,a2a}/...` and `/api/0.4/{chat,a2a}/...` paths to the canonical
+  `/api/{v}/...` before anything inside it runs, so this middleware only ever
+  needs to match the canonical path once and legacy callers are covered for free.
 * `/chat/chat` forwards to module 15's RAG pipeline, which internally calls
   module 07's `/v1/chat/completions` itself, possibly more than once across a
   multi-turn LangGraph tool-calling loop -- the output check only ever sees the
@@ -83,20 +104,76 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import uuid
 from collections.abc import Callable
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
+from prometheus_client import Counter
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
 from app.api.dependencies import get_current_user
 from app.core.config import get_settings
+from app.core.problem import from_http_exception_detail, problem_response
+from app.core.problem import request_id as _caller_request_id
+from app.services import service_identity
 
 logger = logging.getLogger(__name__)
+
+# BF05-14: what every check actually did -- see the module docstring. Low-cardinality labels
+# only: route is a guardrail_routes key, reason one of _REASONS or "none".
+GUARDRAIL_CHECKS = Counter(
+    "gateway_guardrail_checks_total",
+    "Guardrail checks by route, direction and outcome (decision, failed_closed, skipped_degraded, "
+    "skipped_audit) and failure reason.",
+    ["route", "direction", "outcome", "reason"],
+)
+_DECISIONS = frozenset({"allow", "warn", "redact", "block"})
+
+
+class GuardrailUnavailable(Exception):
+    """The Guardrail Service gave no usable decision. `reason` is one of timeout, unreachable,
+    http_status, malformed -- a metric label, so never anything request-specific."""
+
+    def __init__(self, reason: str, detail: str):
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+
+
+def _count(route: str, direction: str, outcome: str, reason: str = "none") -> None:
+    GUARDRAIL_CHECKS.labels(route=route, direction=direction, outcome=outcome, reason=reason).inc()
+
+
+def _count_decision(route: str, direction: str, decision: dict[str, Any] | None) -> None:
+    if decision is not None:
+        _count(route, direction, decision["decision"])
+
+
+def _fails_closed(settings, route: str) -> bool:
+    return settings.guardrail_on_failure == "closed" and route not in settings.guardrail_fail_open_routes
+
+
+def _on_unavailable(settings, route: str, direction: str, exc: GuardrailUnavailable, request_id: str) -> bool:
+    """Apply the strict-mode outage policy: count and log the failure, and return True when the
+    request must be refused (fail closed) or False when it passes unscreened (degraded)."""
+    if _fails_closed(settings, route):
+        _count(route, direction, "failed_closed", exc.reason)
+        logger.warning("[guardrail] %s screening unavailable (%s), failing CLOSED: request_id=%s route=%s",
+                       direction, exc, request_id, route)
+        return True
+    _count(route, direction, "skipped_degraded", exc.reason)
+    logger.warning("[guardrail] %s screening SKIPPED (degraded fail-open, %s): request_id=%s route=%s",
+                   direction, exc, request_id, route)
+    return False
+
+
+def _unavailable_body(exc: GuardrailUnavailable) -> dict[str, str]:
+    """The 503 reply's members; main.py's HTTPException handler (input side) and
+    problem_response (output side) both turn it into a problem document."""
+    return {"error": "guardrail_unavailable", "message": "Content screening is unavailable", "reason": exc.reason}
+
 
 FieldExtractor = Callable[[dict[str, Any]], str]
 # Writes redacted text back where the paired FieldExtractor read it; returns
@@ -197,7 +274,7 @@ def _redacted(decision: dict[str, Any] | None) -> str | None:
     return text if isinstance(text, str) else None
 
 
-def _blocked(decision: dict[str, Any] | None) -> JSONResponse | None:
+def _blocked(request: Request, decision: dict[str, Any] | None) -> JSONResponse | None:
     if not decision or decision.get("decision") != "block":
         return None
     # `categories` (guard-model codes, e.g. "S1") can legitimately be empty on a
@@ -205,10 +282,8 @@ def _blocked(decision: dict[str, Any] | None) -> JSONResponse | None:
     # has no per-category id (see module 23's README). First one, if any, is the
     # closest thing decide has to a `policy_id`.
     categories = decision.get("categories") or []
-    return JSONResponse(
-        status_code=422,
-        content={"error": "content_policy_violation", "policy_id": categories[0] if categories else None},
-    )
+    return problem_response(request, 422, "This request was blocked by content policy",
+                            code="content_policy_violation", policy_id=categories[0] if categories else None)
 
 
 async def _parse_json_body(request: Request) -> dict[str, Any]:
@@ -257,6 +332,21 @@ def _lookup(data: dict[str, Any], body_field: str) -> Any:
     return value
 
 
+def _validated_decision(result: Any) -> dict[str, Any]:
+    """decide's answer, or ValueError when it isn't one this gateway can act on -- an unknown
+    decision used to be read as allow, and a redact with no text passed the original unredacted."""
+    if not isinstance(result, dict):
+        raise ValueError(f"expected a decision object, got {type(result).__name__}")
+    decision = result.get("decision")
+    if decision not in _DECISIONS:
+        raise ValueError(f"unknown decision {decision!r}")
+    if decision == "redact" and not isinstance(result.get("redacted_content"), str):
+        raise ValueError("redact decision without redacted_content")
+    if not isinstance(result.get("categories") or [], list):
+        raise ValueError("categories is not a list")
+    return result
+
+
 _CONNECT_TIMEOUT = 2.0
 
 
@@ -303,8 +393,8 @@ async def _check_input(request: Request, path: str, content: str) -> str | None:
         return None
     if not content or not content.strip():
         return None
-    request_id = (getattr(request.state, "guardrail_request_id", None)
-                  or request.headers.get("x-request-id") or str(uuid.uuid4()))
+    # The same id as the X-Request-ID header and the problem document's request_id.
+    request_id = getattr(request.state, "guardrail_request_id", None) or _caller_request_id(request)
     request.state.guardrail_request_id = request_id
 
     if settings.guardrail_mode != "strict":
@@ -313,14 +403,22 @@ async def _check_input(request: Request, path: str, content: str) -> str | None:
         task.add_done_callback(_BACKGROUND.discard)
         return None
 
-    async with _route_client(settings) as client:
-        decision = await GuardrailMiddleware._decide(client, settings, content, "input", request_id, log_warn=False)
+    try:
+        async with _route_client(settings) as client:
+            decision = await GuardrailMiddleware._decide(client, settings, content, "input", request_id,
+                                                         log_warn=False)
+    except GuardrailUnavailable as exc:
+        if _on_unavailable(settings, path, "input", exc, request_id):
+            raise HTTPException(status_code=503, detail=_unavailable_body(exc)) from None
+        return None
+    _count_decision(path, "input", decision)
     _log_unsafe(decision, request_id, path)
     if decision and decision.get("decision") == "block":
         categories = decision.get("categories") or []
         raise HTTPException(
             status_code=422,
-            detail={"error": "content_policy_violation", "policy_id": categories[0] if categories else None},
+            detail={"error": "content_policy_violation", "message": "This request was blocked by content policy",
+                    "policy_id": categories[0] if categories else None},
         )
     return _redacted(decision)
 
@@ -432,6 +530,13 @@ def warn_on_unknown_configured_routes() -> None:
             "[guardrail] GATEWAY_GUARDRAIL_ROUTES lists %s, but no route registers a "
             "guardrail check for it -- typo, or a route that no longer exists?", path,
         )
+    for path in sorted(set(settings.guardrail_fail_open_routes) - set(settings.guardrail_routes)):
+        logger.warning(
+            "[guardrail] GATEWAY_GUARDRAIL_FAIL_OPEN_ROUTES lists %s, which is not a guarded route "
+            "(GATEWAY_GUARDRAIL_ROUTES) -- typo?", path,
+        )
+    logger.info("[guardrail] mode=%s on_failure=%s fail_open_routes=%s", settings.guardrail_mode,
+                settings.guardrail_on_failure, sorted(settings.guardrail_fail_open_routes))
 
 
 class GuardrailMiddleware(BaseHTTPMiddleware):
@@ -448,16 +553,17 @@ class GuardrailMiddleware(BaseHTTPMiddleware):
 
         v = settings.api_version
         output_routes: dict[tuple, tuple] = {
-            (f"/api/{v}/chat/completions", "POST"): (_first_choice_message, _set_first_choice_message),
-            (f"/api/{v}/a2a/query", "POST"): (_field("answer"), _set_field("answer")),
-            (f"/api/{v}/chat/chat", "POST"): (_field("response"), _set_field("response")),
+            (f"/api/{v}/chat/completions", "POST"): ("/chat/completions", _first_choice_message,
+                                                      _set_first_choice_message),
+            (f"/api/{v}/a2a/query", "POST"): ("/a2a/query", _field("answer"), _set_field("answer")),
+            (f"/api/{v}/chat/chat", "POST"): ("/chat/chat", _field("response"), _set_field("response")),
         }
         fields = output_routes.get((request.url.path, request.method))
         if fields is None:
             return await call_next(request)
 
-        output_field, set_output_field = fields
-        request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+        route, output_field, set_output_field = fields
+        request_id = _caller_request_id(request)   # = X-Request-ID header and problem request_id
         # The input dependency reads this so its own decide call and this middleware's
         # output decide call share one request_id in module 23's audit trail.
         request.state.guardrail_request_id = request_id
@@ -465,11 +571,13 @@ class GuardrailMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         if response.status_code >= 400:
             return response
-        return await self._screen_output(response, settings, request_id, output_field, set_output_field)
+        return await self._screen_output(request, response, settings, request_id, output_field, set_output_field,
+                                         route)
 
     @staticmethod
     async def _screen_output(
-        response: Response, settings, request_id: str, output_field: FieldExtractor, set_output_field: FieldWriter,
+        request: Request, response: Response, settings, request_id: str, output_field: FieldExtractor,
+        set_output_field: FieldWriter, route: str,
     ) -> Response:
         """Read *response*'s body, check it against Module 23, block/redact, and return the
         (possibly rebuilt) Response."""
@@ -482,9 +590,18 @@ class GuardrailMiddleware(BaseHTTPMiddleware):
         except json.JSONDecodeError:
             resp_payload = {}
 
-        async with httpx.AsyncClient(timeout=settings.guardrail_timeout) as client:
-            decision = await GuardrailMiddleware._decide(client, settings, output_field(resp_payload), "output", request_id)
-        blocked = _blocked(decision)
+        try:
+            async with _route_client(settings) as client:
+                decision = await GuardrailMiddleware._decide(client, settings, output_field(resp_payload), "output",
+                                                             request_id)
+        except GuardrailUnavailable as exc:
+            if _on_unavailable(settings, route, "output", exc, request_id):
+                detail, code, extra = from_http_exception_detail(_unavailable_body(exc))
+                return problem_response(request, 503, detail, code=code, **extra)
+            decision = None  # degraded: the original, unscreened body goes back
+        else:
+            _count_decision(route, "output", decision)
+        blocked = _blocked(request, decision)
         if blocked is not None:
             return blocked
 
@@ -502,9 +619,14 @@ class GuardrailMiddleware(BaseHTTPMiddleware):
 
     @classmethod
     async def _audit(cls, settings, content: str, request_id: str, path: str) -> None:
-        async with _route_client(settings) as client:
-            decision = await cls._decide(client, settings, content, "input", request_id,
-                                         quiet=True, log_warn=False)
+        try:
+            async with _route_client(settings) as client:
+                decision = await cls._decide(client, settings, content, "input", request_id,
+                                             quiet=True, log_warn=False)
+        except GuardrailUnavailable as exc:
+            _count(path, "input", "skipped_audit", exc.reason)
+            return
+        _count_decision(path, "input", decision)
         _log_unsafe(decision, request_id, path)
 
     @staticmethod
@@ -518,27 +640,41 @@ class GuardrailMiddleware(BaseHTTPMiddleware):
         quiet: bool = False,
         log_warn: bool = True,
     ) -> dict[str, Any] | None:
-        """Module 23's decision for `content` (its DecideResponse dict), or None
-        when there is nothing to check or the call failed (fail-open). `quiet`
-        logs a failure at DEBUG instead of WARNING (audit-mode routes: skip silently);
-        `log_warn=False` leaves logging a `warn` decision to the caller."""
+        """Module 23's decision for `content` (its DecideResponse dict, validated), or None when
+        there is nothing to check. Raises GuardrailUnavailable when the call gives no usable
+        decision -- the caller applies the outage policy (`_on_unavailable`); a failure is never
+        read as allow. `quiet` logs the failure at DEBUG here (audit mode, where the counter is
+        the signal); `log_warn=False` leaves logging a `warn` decision to the caller."""
         if not content or not content.strip():
             return None
         try:
-            resp = await client.post(
-                f"{settings.guardrail_url.rstrip('/')}/guardrail/policy/decide",
-                json={"content": content, "direction": direction, "module": "13", "request_id": request_id},
-            )
+            url = f"{settings.guardrail_url.rstrip('/')}/guardrail/policy/decide"
+            body = {"content": content, "direction": direction, "module": "13", "request_id": request_id}
+            # CF-3 / GRD-X2: as svc-13-api-gateway (Bearer, one fresh-token retry on 401).
+            resp = await service_identity.send_with_service_auth(
+                lambda headers: client.post(url, json=body, headers=headers))
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("[guardrail] POST %s (%s) -> HTTP %s", url,
+                             "Bearer attached" if service_identity.client_secret() else "no service credentials",
+                             getattr(resp, "status_code", "?"))
             resp.raise_for_status()
-            result = resp.json()
-            if not isinstance(result, dict):
-                raise ValueError(f"expected a decision object, got {type(result).__name__}")
-        except (httpx.HTTPError, ValueError) as exc:  # network/timeout/HTTP-status/JSON — all fail open
-            (logger.debug if quiet else logger.warning)(
-                "[guardrail] %s check failed, failing open: %s", direction, exc)
-            return None
+            result = _validated_decision(resp.json())
+        except httpx.TimeoutException as exc:
+            failure = GuardrailUnavailable("timeout", str(exc) or type(exc).__name__)
+        except httpx.HTTPStatusError as exc:
+            failure = GuardrailUnavailable("http_status", f"HTTP {exc.response.status_code}")
+        except httpx.HTTPError as exc:
+            failure = GuardrailUnavailable("unreachable", str(exc) or type(exc).__name__)
+        except ValueError as exc:  # not JSON, or not a usable decision
+            failure = GuardrailUnavailable("malformed", str(exc))
+        else:
+            failure = None
+        if failure is not None:
+            if quiet:
+                logger.debug("[guardrail] %s check failed: %s", direction, failure)
+            raise failure
 
-        if log_warn and result.get("decision") == "warn":
+        if log_warn and result["decision"] == "warn":
             logger.warning("[guardrail] %s flagged (warn), passing through: request_id=%s reason=%s",
                            direction, request_id, result.get("reason"))
         return result

@@ -1,4 +1,4 @@
-# Load test：policy-aware check（GRD-X1）
+# Load test：policy-aware check
 
 驗收標準：**100 個並發請求，p95 ≤ 200 ms（包含 guard model 判定）**。
 

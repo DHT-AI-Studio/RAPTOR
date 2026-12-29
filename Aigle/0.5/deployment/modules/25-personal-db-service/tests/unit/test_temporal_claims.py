@@ -22,6 +22,10 @@ FACTS = {
     "role": ({"fact_id": "role", "when": "2008 to 2013"},
              dom(1199145600000, 1230767999999, 1356998400000, 1388534399999)),
     "undated": ({"fact_id": "undated", "when": None}, None),
+    "ceo": ({"fact_id": "ceo", "when": "2015-08 (ongoing)", "e_state": "ongoing",
+             "confirmed_active_at": "2026-05-31T16:00:00.000Z", "confirmed_active_when": "2026-06-01"}, dom(1438358400000, 1441036799999, 1780272000000, None)),
+    "since": ({"fact_id": "since", "when": "2019 (ongoing)", "e_state": "ongoing", "confirmed_active_at": None},
+              dom(1546300800000, 1577836799999, None, None)),
 }
 EVIDENCE = set(FACTS)
 DATES = {"2005": YEAR_2005, "2005-07": JUL_2005, "2005-07-12": (JUL_2005[0] + 11 * DAY, JUL_2005[0] + 12 * DAY - 1),
@@ -84,3 +88,14 @@ def test_ordering_certain_and_impossible():
 def test_absence_needs_a_complete_retrieval():
     assert run({"kind": "absence"})[0]["verified"]
     assert not run({"kind": "absence"}, complete=False)[0]["verified"]
+
+
+def test_ongoing_only_for_an_ongoing_end_and_as_of_its_confirmation():
+    ceo, since, ended, unstated = run({"kind": "ongoing", "fact": "ceo"}, {"kind": "ongoing", "fact": "since"},
+                                      {"kind": "ongoing", "fact": "role"}, {"kind": "ongoing", "fact": "acq"})
+    assert ceo == {"index": 0, "verified": True, "reason": None, "evidence_when": "2015-08 (ongoing)",
+                   "confirmed_active_at": "2026-05-31T16:00:00.000Z", "confirmed_active_when": "2026-06-01"}
+    assert since["verified"] and since["confirmed_active_at"] is None and since["confirmed_active_when"] is None
+    assert not ended["verified"] and ended["reason"] == "not ongoing: the evidence gives 2008 to 2013"
+    assert not unstated["verified"]
+    assert "not in the evidence" in run({"kind": "ongoing", "fact": "ceo"}, evidence={"acq"})[0]["reason"]

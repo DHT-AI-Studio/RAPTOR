@@ -3,9 +3,16 @@ server {
     root /usr/share/nginx/html;
     index index.html;
 
-    # SPA fallback — all unknown routes go to index.html
+    # SPA fallback — all unknown routes go to index.html. index.html itself
+    # must never be cached: it's the only thing that references the
+    # content-hashed JS/CSS bundle names, so a stale cached copy keeps
+    # serving an old bundle after every rebuild until someone hard-refreshes.
     location / {
         try_files $uri $uri/ /index.html;
+    }
+
+    location = /index.html {
+        add_header Cache-Control "no-cache";
     }
 
     # Proxy /transcode/ to local ffmpeg transcoding sidecar
@@ -30,9 +37,6 @@ server {
     location /api/ {
         proxy_pass ${API_TARGET}/api/;
         proxy_http_version 1.1;
-        # $proxy_host (API_TARGET's own host:port), not $http_host (whatever
-        # Host the browser sent this frontend) -- a reverse proxy/WAF in
-        # front of API_TARGET may reject a Host it doesn't recognize.
         proxy_set_header Host              $proxy_host;
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;

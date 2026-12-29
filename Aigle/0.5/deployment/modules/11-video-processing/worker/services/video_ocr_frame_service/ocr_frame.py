@@ -123,8 +123,12 @@ class VideoOCRFrameProcessor:
             
             processing_time = time.time() - start_time
             
+            # A frame with no result, or an "error" entry, was never read; counted so it can't pass for "no text".
+            failed = len(scene_frames) - sum(1 for r in ocr_results.values() if "error" not in r)
             result = {
                 "ocr_results": ocr_results,
+                "total_frames": len(scene_frames),
+                "failed_frames": failed,
             }
             
             logger.info(f"OCR processing completed in {processing_time:.2f}s for {len(scene_frames)} scenes")
@@ -189,25 +193,13 @@ class VideoOCRFrameProcessor:
                         None, self.ocr.predict, batch_images
                     )
                     
-                    # 處理批次結果並保存帶框的圖片
                     for j, (frame_key, ocr_result) in enumerate(zip(batch_keys, ocr_batch_results)):
-                        ocr_text_result = self._extract_text_from_ocr_result(
-                            ocr_result, 
-                            batch_images[j].shape[0]
-                        )
-                        ocr_results[frame_key] = ocr_text_result
+                        ocr_results[frame_key] = await self._frame_result(frame_key, batch_images[j], ocr_result)
                         
-                        # 保存帶 OCR 框的圖片（僅當有文字時）
-                        if ocr_text_result["text"]:
-                            await self._save_ocr_frame_with_boxes(
-                                batch_images[j], frame_key, ocr_result
-                            )
-                        
-                except Exception as e:  # noqa: BLE001 -- PaddleOCR batch inference, failure modes vary, logged, fails open to empty per-frame results
-                    logger.error(f"OCR batch processing error: {e}")
-                    # 為失敗的批次設置空結果
-                    for frame_key in batch_keys:
-                        ocr_results[frame_key] = {"text": "", "regions": {}}
+                except Exception as e:  # noqa: BLE001 -- PaddleOCR batch inference, failure modes vary; retried frame by frame
+                    logger.error(f"OCR batch of {len(batch_images)} frames failed, retrying one frame at a time: {e}")
+                    for frame_key, image in zip(batch_keys, batch_images):
+                        ocr_results[frame_key] = await self._ocr_one_frame(frame_key, image)
             
             logger.info(f"OCR processing completed for {len(ocr_results)} frames")
             return ocr_results
@@ -216,6 +208,21 @@ class VideoOCRFrameProcessor:
             logger.error(f"Error in OCR processing: {e}")
             return {}
     
+    async def _frame_result(self, frame_key: str, image, ocr_result) -> dict:
+        ocr_text_result = self._extract_text_from_ocr_result(ocr_result, image.shape[0])
+        if ocr_text_result["text"]:  # 保存帶 OCR 框的圖片（僅當有文字時）
+            await self._save_ocr_frame_with_boxes(image, frame_key, ocr_result)
+        return ocr_text_result
+
+    async def _ocr_one_frame(self, frame_key: str, image) -> dict:
+        """One frame on its own after its batch failed, so one bad frame (or a transient error) costs only itself."""
+        try:
+            (ocr_result,) = await asyncio.get_event_loop().run_in_executor(None, self.ocr.predict, [image])
+            return await self._frame_result(frame_key, image, ocr_result)
+        except Exception as e:  # noqa: BLE001 -- PaddleOCR inference, failure modes vary; recorded on the frame
+            logger.error(f"OCR failed for frame {frame_key}: {e}")
+            return {"text": "", "regions": {}, "error": str(e)[:300]}
+
     def _extract_text_from_ocr_result(self, ocr_result, frame_height: int) -> dict:
         """從 OCR 結果提取文字和位置資訊"""
         regions = {'upper': [], 'middle': [], 'lower': [], 'full': []}

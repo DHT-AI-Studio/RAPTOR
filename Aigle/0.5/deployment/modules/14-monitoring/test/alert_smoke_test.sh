@@ -207,8 +207,7 @@ say "Prometheus ready."
 # Confirm the fixture is actually being scraped before trusting rule states.
 say "Checking the fixture target is UP..."
 scrape_deadline=$(( $(date +%s) + 60 ))
-until curl -sf --max-time 5 "$PROM/api/v1/query?query=up%7Bjob%3D%22fixture%22%7D" 2>/dev/null \
-      | grep -q '"value"'; do
+until grep -q '"value"' < <(curl -sf --max-time 5 "$PROM/api/v1/query?query=up%7Bjob%3D%22fixture%22%7D" 2>/dev/null); do
   [ "$(date +%s)" -lt "$scrape_deadline" ] || fail "Prometheus never scraped the metrics fixture"
   sleep 3
 done

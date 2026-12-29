@@ -34,7 +34,7 @@ class _Response:
         return self._data
 
 
-def _services(monkeypatch, facts, claims, verify, *, infer_status=200, rerank=None):
+def _services(monkeypatch, facts, claims, verify, *, infer_status=200, rerank=None, complete=True):
     sent = []
 
     class Client:
@@ -50,7 +50,7 @@ def _services(monkeypatch, facts, claims, verify, *, infer_status=200, rerank=No
         def post(self, url, json=None, headers=None):
             sent.append((url, json))
             if url.endswith("/personal/search/tkg"):
-                return _Response({"subgraph_edges": [], "temporal_facts": facts, "complete": True})
+                return _Response({"subgraph_edges": [], "temporal_facts": facts, "complete": complete})
             if url.endswith("/inference/infer"):
                 return _Response({"result": {"parsed": {"claims": claims}}}, infer_status)
             if url.endswith("/personal/temporal/verify"):
@@ -87,6 +87,38 @@ def test_verified_claims_are_rendered_by_template(monkeypatch):
                               "- Google acquired Android Inc.: 2005-07.\n"
                               "- Google acquired Android Inc. (2005-07) was before T-Mobile G1 was released (2008-10-22).")
     assert [c["verified"] for c in result.claims] == [True, True]
+
+
+CEO = {"fact_id": "f-ceo", "entity": "Sundar Pichai", "relation": "serves as", "value": "CEO of Google",
+       "when": "2015-08 (ongoing)", "time_start": "2015-08-01", "time_end": None}
+
+
+def test_ongoing_is_stated_as_of_when_the_source_last_confirmed_it(monkeypatch):
+    claims = [{"kind": "ongoing", "fact": "f-ceo"}]
+    # what Module 25 returns in a UTC+8 deployment: the instant is the day before, the text is the source's day
+    for at, seen, line in (("2026-05-31T16:00:00.000Z", "2026-06-01",
+                            "still going on as of 2026-06-01, the last time the source confirmed it."),
+                           ("2026-05-31T16:00:00.000Z", "2026-06",
+                            "still going on as of 2026-06, the last time the source confirmed it."),
+                           (None, None, "still going on when the source was written (it gives no date).")):
+        verify = {"all_verified": True, "facts": {"f-ceo": CEO}, "verdicts": [
+            {"index": 0, "verified": True, "reason": None, "confirmed_active_at": at, "confirmed_active_when": seen}]}
+        sent = _services(monkeypatch, [CEO, ACQ], claims, verify)
+        result = tkg_agent._do_tkg(TKGRequest(query="Is Sundar Pichai still the CEO of Google?", branch_id="b1"))
+        assert result.summary == "Verified against the temporal facts:\n- Sundar Pichai serves as CEO of Google: " + line
+        assert "ongoing" in _post(sent, "/inference/infer")["options"]["format"]["properties"]["claims"]["items"][
+            "properties"]["kind"]["enum"]
+
+
+def test_a_refused_ongoing_claim_falls_back_to_its_fact(monkeypatch):
+    claims = [{"kind": "ongoing", "fact": "f-acq"}]
+    verify = {"all_verified": False, "facts": {"f-acq": ACQ}, "verdicts": [
+        {"index": 0, "verified": False, "reason": "not ongoing: the evidence gives 2005-07"}]}
+    _services(monkeypatch, [ACQ, CEO], claims, verify)
+    result = tkg_agent._do_tkg(TKGRequest(query="Does Google still own Android?", branch_id="b1"))
+    assert "still going on" not in result.summary
+    assert "- Google acquired Android Inc. (2005-07)" in result.summary
+    assert "claim 1: not verified (not ongoing: the evidence gives 2005-07)" in result.summary
 
 
 def test_one_failed_claim_falls_back_to_the_cited_facts_with_their_status(monkeypatch):
@@ -201,3 +233,64 @@ def test_slow_claims_fall_back_to_the_facts_as_recorded_inside_the_pipelines_wai
     assert grounded_claims.CLAIMS_TIMEOUT in timeouts and grounded_claims.CLAIMS_TIMEOUT < 90
     assert result.summary.startswith("Temporal facts as recorded")
     assert "- Google acquired Android Inc. (2005-07)" in result.summary and result.claims == []
+
+
+ABSENCE = [{"kind": "absence"}]
+REJECTED = {"all_verified": False, "facts": {}, "verdicts": [{"index": 0, "verified": False, "reason": "incomplete"}]}
+
+
+def _many(n):
+    return [{"fact_id": f"f{i}", "entity": f"E{i}", "relation": "did", "value": "x", "when": "2001"} for i in range(n)]
+
+
+def test_a_retrieval_cut_to_the_evidence_budget_is_not_complete(monkeypatch):
+    """Module 25 returned every match, but the model saw only the budget: "nothing else" can't be verified."""
+    monkeypatch.setattr(grounded_claims, "EVIDENCE_BUDGET", 2)
+    sent = _services(monkeypatch, _many(3), ABSENCE, REJECTED,
+                     rerank=[{"id": "f2", "score": 0.9}, {"id": "f0", "score": 0.5}])
+    tkg_agent._do_tkg(TKGRequest(query="q", branch_id="b1"))
+    body = _post(sent, "/personal/temporal/verify")
+    assert body["evidence"] == ["f2", "f0"] and body["complete"] is False
+
+
+def test_a_retrieval_cut_in_time_order_when_the_reranker_fails_is_not_complete(monkeypatch):
+    monkeypatch.setattr(grounded_claims, "EVIDENCE_BUDGET", 2)
+    sent = _services(monkeypatch, _many(3), ABSENCE, REJECTED)
+    real = grounded_claims.httpx.Client
+
+    class Failing(real):
+        def post(self, url, json=None, headers=None):
+            if url.endswith("/personal/search/rerank"):
+                raise httpx.ConnectError("reranker down")
+            return super().post(url, json=json, headers=headers)
+
+    monkeypatch.setattr(grounded_claims.httpx, "Client", Failing)
+    tkg_agent._do_tkg(TKGRequest(query="q", branch_id="b1"))
+    body = _post(sent, "/personal/temporal/verify")
+    assert body["evidence"] == ["f0", "f1"] and body["complete"] is False
+
+
+def test_a_fact_without_an_id_is_not_evidence_so_the_retrieval_is_not_complete(monkeypatch):
+    facts = [*_many(2), {"entity": "E9", "relation": "did", "value": "x", "when": "2001"}]
+    sent = _services(monkeypatch, facts, ABSENCE, REJECTED)
+    tkg_agent._do_tkg(TKGRequest(query="q", branch_id="b1"))
+    assert _post(sent, "/personal/temporal/verify")["complete"] is False
+
+
+def test_completeness_is_module_25s_when_every_fact_is_evidence(monkeypatch):
+    for complete in (True, False):
+        sent = _services(monkeypatch, _many(3), ABSENCE, REJECTED, complete=complete)
+        tkg_agent._do_tkg(TKGRequest(query="q", branch_id="b1"))
+        assert _post(sent, "/personal/temporal/verify")["complete"] is complete
+
+
+def test_claimed_dates_are_verified_in_the_questions_timezone(monkeypatch):
+    sent = _services(monkeypatch, [ACQ, G1], [{"kind": "date", "fact": "f-acq", "date": "2005-07"}], REJECTED)
+    contract = {"version": 2, "timezone": "Asia/Taipei", "window": {"start": "2005-01-01", "end": None}}
+    tkg_agent._do_tkg(TKGRequest(query="q", branch_id="b1", contract=contract))
+    assert _post(sent, "/personal/search/tkg")["timezone"] == "Asia/Taipei"
+    assert _post(sent, "/personal/temporal/verify")["timezone"] == "Asia/Taipei"
+
+    sent = _services(monkeypatch, [ACQ, G1], [{"kind": "date", "fact": "f-acq", "date": "2005-07"}], REJECTED)
+    tkg_agent._do_tkg(TKGRequest(query="q", branch_id="b1"))
+    assert "timezone" not in _post(sent, "/personal/temporal/verify")    # Module 25 reads it as the query did

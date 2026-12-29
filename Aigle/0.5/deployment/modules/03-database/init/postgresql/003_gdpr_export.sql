@@ -1,10 +1,8 @@
 -- GD-2 / VIE01-247: Cross-Store Data Portability Export (Module 33)
 --
 -- Reuses gdpr_erasure_jobs (per the ticket's explicit instruction) for both
--- erasure and export jobs, distinguished by `type`. Like 002_gdpr.sql, this
--- only runs automatically on a brand-new Postgres data volume -- on an
--- existing deployment, apply manually:
--- `psql -h $POSTGRES_HOST -U $POSTGRES_USER -d privacy_compliance -f 003_gdpr_export.sql`
+-- erasure and export jobs, distinguished by `type`.
+-- Applied on a fresh volume and again on every deploy (postgres-migrate); keep every statement re-runnable.
 
 \connect privacy_compliance
 

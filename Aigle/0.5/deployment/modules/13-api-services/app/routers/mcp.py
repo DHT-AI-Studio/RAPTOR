@@ -31,7 +31,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.api.dependencies import get_current_user, get_http_client
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, public_base_url
 
 _logger = logging.getLogger(__name__)
 
@@ -49,9 +49,7 @@ _HOP_BY_HOP = {"content-length", "transfer-encoding", "connection", "keep-alive"
 
 
 def _public_base(request: Request, settings: Settings) -> str:
-    """The gateway's base URL as clients reach it: GATEWAY_PUBLIC_URL when set (behind a TLS proxy),
-    else the request's own."""
-    return (settings.public_url or str(request.base_url)).rstrip("/")
+    return public_base_url(str(request.base_url), settings)
 
 
 @mcp_well_known_router.get(
@@ -68,9 +66,8 @@ async def oauth_protected_resource_metadata(
     never handles /authorize, /callback, or token exchange itself — see
     docs/MCP_OAUTH_REQUIREMENTS.md for the full design and why.
 
-    `resource` is derived from the actual Host header the client used to
-    reach this gateway (works correctly regardless of which hostname/IP a
-    given deployment is reached at); `authorization_servers` comes from
+    `resource` is GATEWAY_PUBLIC_URL (BF05-12; falls back to the request's
+    own base URL when unset); `authorization_servers` comes from
     keycloak_public_url, which — unlike keycloak_url — must be configured to
     an address this MCP client can actually resolve, not an internal Docker
     hostname.
@@ -246,6 +243,15 @@ class RegisterResponse(BaseModel):
     expires_in: int
 
 
+# Module 27 status -> (status for the caller, code, sentence); see register_agent.
+_REGISTER_REFUSALS = {
+    400: (400, "invalid_client", "The client_id or client_secret was rejected"),
+    401: (400, "invalid_client", "The client_id or client_secret was rejected"),   # Module 27 before VIE01-442
+    403: (403, "client_id_not_allowed", "This client_id is not allowed to register agents"),
+    409: (409, "client_id_registered_by_another_user", "This client_id was registered by another user"),
+}
+
+
 @router.post("/auth/register", response_model=RegisterResponse, tags=["mcp"])
 async def register_agent(
     request: Request,
@@ -259,25 +265,28 @@ async def register_agent(
     (Module 27-issued) -- use it as `Authorization: Bearer <agent_token>` on
     MCP tool calls; Module 27 resolves it to a Keycloak token and
     auto-refreshes via client_credentials."""
-    try:
-        resp = await http_client.post(
-            f"{settings.mcp_server_url}/mcp/auth/register",
-            json=body.model_dump(exclude_none=True),
-            # Module 27's require_human_jwt only checks that *some* Bearer
-            # token is present (Module 13 already did the real validation via
-            # get_current_user above) -- but it still needs to see one on the
-            # forwarded request, or it 401s with "Human JWT required" even
-            # though the caller was already authenticated at the gateway.
-            headers={"authorization": request.headers["authorization"]},
-            timeout=_MCP_TIMEOUT,
-        )
-        resp.raise_for_status()
-        return RegisterResponse(**resp.json())
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
-    except httpx.RequestError as e:
-        _logger.error("MCP agent registration proxy failed: %s", e)
-        raise HTTPException(status_code=502, detail=f"MCP server unreachable: {e}")
+    resp = await http_client.post(
+        f"{settings.mcp_server_url}/mcp/auth/register",
+        json=body.model_dump(exclude_none=True),
+        # Module 27's require_human_jwt only checks that *some* Bearer
+        # token is present (Module 13 already did the real validation via
+        # get_current_user above) -- but it still needs to see one on the
+        # forwarded request, or it 401s with "Human JWT required" even
+        # though the caller was already authenticated at the gateway.
+        headers={"authorization": request.headers["authorization"]},
+        timeout=_MCP_TIMEOUT,
+    )
+    refusal = _REGISTER_REFUSALS.get(resp.status_code)
+    if refusal is not None:
+        # Module 27 refusing what the caller sent, not a gateway failure: its 400 (401 in older
+        # versions) is the client_id/client_secret in the body, its 403 the deployment's client_id
+        # allowlist, its 409 a client_id another person registered. Its 5xx (Keycloak failing or
+        # unreachable) stays a 502/503 like any upstream. Fixed sentences; its text is only logged.
+        _logger.info("MCP agent registration refused by Module 27 (%s): %s", resp.status_code, resp.text[:500])
+        status_code, code, message = refusal
+        raise HTTPException(status_code=status_code, detail={"error": code, "message": message})
+    resp.raise_for_status()
+    return RegisterResponse(**resp.json())
 
 
 @router.delete("/auth/register/{agent_token}", status_code=204, response_model=None, tags=["mcp"])
@@ -292,16 +301,10 @@ async def revoke_agent(
     blob on Module 27). Mirrors Module 27's own DELETE /mcp/auth/register/{agent_token}
     -- was missing from the gateway despite register being proxied, leaving no
     way to revoke an agent through the public API."""
-    try:
-        resp = await http_client.delete(
-            f"{settings.mcp_server_url}/mcp/auth/register/{agent_token}",
-            headers={"authorization": request.headers["authorization"]},
-            timeout=_MCP_TIMEOUT,
-        )
-        resp.raise_for_status()
-        return Response(status_code=204)
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
-    except httpx.RequestError as e:
-        _logger.error("MCP agent revoke proxy failed: %s", e)
-        raise HTTPException(status_code=502, detail=f"MCP server unreachable: {e}")
+    resp = await http_client.delete(
+        f"{settings.mcp_server_url}/mcp/auth/register/{agent_token}",
+        headers={"authorization": request.headers["authorization"]},
+        timeout=_MCP_TIMEOUT,
+    )
+    resp.raise_for_status()
+    return Response(status_code=204)

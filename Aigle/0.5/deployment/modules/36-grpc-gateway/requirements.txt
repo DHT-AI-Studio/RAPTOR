@@ -23,14 +23,26 @@ aiokafka==0.10.0
 # (HTTPException/UploadFile/status, and Settings as a type hint) — no ASGI
 # server runs here, this is a pure import-time necessity for reusing the
 # REST app's shared service classes.
-fastapi==0.111.0
+# dep-scan: starlette PYSEC-2026-1943/161/2281/249 (HIGH) are fixed in starlette 1.3.1;
+# fastapi 0.141.1 is the same pin 13-api-services (the module this code is copied from) uses.
+fastapi==0.141.1
+starlette>=1.3.1
 
 # Config
+pydantic==2.9.2  # fastapi 0.141 needs pydantic>=2.9
 pydantic-settings==2.5.2
 
 # Logging and Metrics
 python-json-logger==2.0.7
 prometheus-client==0.20.0
+
+# Tracing (TRACING_ENABLED); same versions as the other traced modules
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-grpc==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1
+opentelemetry-instrumentation-aiokafka==0.67b1
 
 # Tests
 pytest==8.3.3

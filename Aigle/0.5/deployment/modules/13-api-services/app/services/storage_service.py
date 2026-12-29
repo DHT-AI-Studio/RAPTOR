@@ -11,10 +11,11 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from fastapi import HTTPException, UploadFile, status
+from fastapi import HTTPException, UploadFile
 from pydantic import BaseModel
 
 from app.core.config import Settings
+from app.core.problem import unreachable_http_exception, upstream_http_exception
 
 _logger = logging.getLogger(__name__)
 
@@ -77,15 +78,10 @@ class StorageService:
             )
             resp.raise_for_status()
             return resp.json()
-        except httpx.TimeoutException as exc:
-            raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                                detail="Request to asset service timed out.") from exc
         except httpx.RequestError as exc:
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
-                                detail="Could not connect to asset service.") from exc
+            raise unreachable_http_exception(exc) from exc
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=exc.response.json()) from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def upload_files_batch(
         self,
@@ -113,7 +109,7 @@ class StorageService:
                 except Exception as exc:
                     _logger.exception("Unexpected error during batch upload", exc_info=exc)
                     return {"index": index, "filename": f.filename, "status": "failed",
-                            "error": str(exc), "status_code": 500}
+                            "error": "An unexpected error occurred", "status_code": 500}
 
         outcomes = await asyncio.gather(*[_worker(i, f) for i, f in enumerate(primary_files)])
         successes = [o for o in outcomes if o["status"] == "success"]
@@ -154,8 +150,7 @@ class StorageService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=exc.response.json()) from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def upload_identity_photo(
         self,
@@ -177,8 +172,7 @@ class StorageService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     # ── Download / metadata ───────────────────────────────────────────────────
 
@@ -198,12 +192,10 @@ class StorageService:
             )
             resp.raise_for_status()
             return resp.json().get("url")
-        except httpx.TimeoutException as exc:
-            raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                                detail="Asset service timed out.") from exc
+        except httpx.RequestError as exc:
+            raise unreachable_http_exception(exc) from exc
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def get_presign_urls_batch(
         self,
@@ -248,12 +240,10 @@ class StorageService:
             )
             resp.raise_for_status()
             return resp.json()
-        except httpx.TimeoutException as exc:
-            raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                                detail="Request to asset service timed out.") from exc
+        except httpx.RequestError as exc:
+            raise unreachable_http_exception(exc) from exc
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def list_versions(
         self,
@@ -270,12 +260,10 @@ class StorageService:
             )
             resp.raise_for_status()
             return resp.json()
-        except httpx.TimeoutException as exc:
-            raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                                detail="Request to asset service timed out.") from exc
+        except httpx.RequestError as exc:
+            raise unreachable_http_exception(exc) from exc
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def get_user_commits(
         self,
@@ -308,8 +296,7 @@ class StorageService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -331,8 +318,7 @@ class StorageService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def archive_asset(
         self,
@@ -350,8 +336,7 @@ class StorageService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def get_thumbnail(
         self,
@@ -374,8 +359,7 @@ class StorageService:
             resp.raise_for_status()
             return resp.content
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def unregister_asset(
         self,
@@ -396,8 +380,7 @@ class StorageService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def register_asset(
         self,
@@ -418,8 +401,7 @@ class StorageService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def delete_asset(
         self,
@@ -437,8 +419,7 @@ class StorageService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc
 
     async def update_expiration(
         self,
@@ -464,5 +445,4 @@ class StorageService:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=exc.response.status_code,
-                                detail=f"Asset service error: {exc.response.text}") from exc
+            raise upstream_http_exception(exc.response) from exc

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI
 from prometheus_fastapi_instrumentator import Instrumentator
+from raptor_tracing import init_tracing
 
 from app.core.config import get_settings
 from app.core.db import db
@@ -61,8 +62,9 @@ _TAGS = [
     {"name": "Health", "description": "服務健康狀態"},
 ]
 
-app = FastAPI(title="Benchmark Service", version="0.3.0", lifespan=lifespan, openapi_tags=_TAGS)
+app = FastAPI(title="Benchmark Service", version="0.5.1", lifespan=lifespan, openapi_tags=_TAGS)
 Instrumentator().instrument(app).expose(app)
+init_tracing(app, "benchmark-service")
 
 app.include_router(schemas_router, prefix="/api/v1")
 app.include_router(runs_router, prefix="/api/v1")

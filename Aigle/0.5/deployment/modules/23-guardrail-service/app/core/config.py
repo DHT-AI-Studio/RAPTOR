@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     # ─ Shared ─────────────────────────────────────────────────────────────────
     ollama_url: str = Field("")
     request_timeout: float = Field(120.0)
+    ollama_keep_alive: int | float = Field(300)
+    guard_num_ctx: int = Field(32768)                # Ollama num_ctx for every guard-model call
     log_level: str = Field("INFO")
     # GB-17 / VIE01-245: IANA zone for log timestamps (violation logs included).
     # Applied to os.environ["TZ"] + time.tzset() at startup (app/main.py).
@@ -27,6 +29,7 @@ class Settings(BaseSettings):
 
     # ─ Proxy + confidence-based classifier ─────────────────────────────────────
     proxy_model: str = Field("gemma4:12b")
+    proxy_num_ctx: int = Field(262144)               # Ollama num_ctx; same value as the model's other callers
     proxy_mode: str = Field("monitor")               # monitor | enforce
     proxy_confidence_threshold: float = Field(0.7)
     default_model: str = Field("gemma4:31b")
@@ -93,6 +96,25 @@ class Settings(BaseSettings):
     @property
     def real_ollama_url(self) -> str:
         return self.ollama_url
+
+    # ─ Service-to-service authentication (CF-3 / GRD-X2) ──────────────────────
+    # Callers send `Authorization: Bearer <service token>`; this service validates it by
+    # asking raptor-keycloak-api (GET .../admin/keycloak/client/authenticate) and allows the
+    # request only on "authenticated": true. Off by default so existing callers keep working;
+    # when on, every route except /health, /metrics and the docs is checked.
+    service_auth_enabled: bool = Field(False)
+    service_auth_verify_url: str = Field("http://raptor-keycloak-api:8800/admin/keycloak/client/authenticate")
+    # Optional comma-separated client-id allowlist, e.g. "svc-07-aiml". Empty = any authenticated service.
+    service_auth_allowed_clients: str = Field("")
+    # Seconds a positive answer is cached (never longer than the token's remaining life).
+    service_auth_cache_seconds: float = Field(30.0)
+    # Admin routes (/guardrail/policies*, /guardrail/{id}, /guardrail/system/*) additionally need
+    # the calling user's token in `X-User-Authorization` (app/core/user_auth.py), verified by
+    # raptor-keycloak-api and required to carry ADMIN_ROLE. Active whenever service auth is.
+    user_auth_verify_url: str = Field("http://raptor-keycloak-api:8800/admin/keycloak/user/authenticate")
+    admin_role: str = Field("guardrail-admin")
+    # Services allowed to call admin routes at all. Empty = any authenticated service.
+    admin_allowed_clients: str = Field("svc-13-api-gateway")
 
     @property
     def guardrails_model(self) -> str:

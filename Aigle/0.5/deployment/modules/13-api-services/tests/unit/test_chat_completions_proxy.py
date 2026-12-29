@@ -66,10 +66,10 @@ def test_structured_output_error_keeps_its_code(monkeypatch):
                        "violations": ["$: not JSON"]}}
     _module07(monkeypatch, 502, {"detail": error})
     r = client.post(PATH, json={"model": "m", "messages": [], "response_format": FORMAT})
-    assert r.status_code == 502 and r.json()["detail"] == error
+    assert r.status_code == 502 and r.json()["type"] == "urn:raptor:error:structured_output_error"
 
 
-def test_non_json_upstream_error_stays_text(monkeypatch):
+def test_non_json_upstream_error_is_not_echoed(monkeypatch):
     _module07(monkeypatch, 503, "upstream down")
     r = client.post(PATH, json={"model": "m", "messages": []})
-    assert r.status_code == 503 and r.json()["detail"] == "upstream down"
+    assert r.status_code == 503 and "upstream down" not in r.text

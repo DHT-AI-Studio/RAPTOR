@@ -9,6 +9,7 @@ TMP-7: `parse` -- the time a question asks about, read by Module 25's normaliser
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from aiokafka import AIOKafkaProducer  # type: ignore[import]
@@ -24,6 +25,7 @@ from app.services.kafka_service import KafkaService
 from app.services.personal_db_service import PersonalDBService
 from app.services.storage_service import StorageService, User
 
+_logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -207,8 +209,9 @@ async def temporal_status(
         return await svc.temporal_status(current_user["sub"], version_id)
     except HTTPException:
         raise                       # Module 25's status (404 = no job) passes through unchanged
-    except Exception as e:  # noqa: BLE001 -- malformed-JSON ValueError etc.; converts to 500
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as e:
+        _logger.error("temporal status error: %s", e)
+        raise HTTPException(status_code=500, detail="An unexpected error occurred") from e
 
 
 @router.post(

@@ -16,7 +16,8 @@ class MessageBuilder:
         ocr_frames_dir: str | None = None,
         total_scenes: int | None = None,
         ocr_detected_count: int | None = None,
-        error_message: str | None = None
+        error_message: str | None = None,
+        ocr_failed_count: int | None = None,
     ) -> dict[str, Any]:
         """創建處理響應消息（標準格式）"""
         original_payload = original_message["payload"]
@@ -46,6 +47,9 @@ class MessageBuilder:
             
         if ocr_detected_count is not None:
             payload["parameters"]["ocr_detected_count"] = ocr_detected_count
+
+        if ocr_failed_count is not None:
+            payload["parameters"]["ocr_failed_count"] = ocr_failed_count
         
         if error_message:
             payload["parameters"]["error_message"] = error_message

@@ -19,6 +19,7 @@ from config import (
 )
 from dotenv import load_dotenv
 from message_utils import MessageBuilder
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,7 +49,9 @@ class AudioRecognizerKafkaHandler:
             max_workers=ASYNC_PROCESSING_CONFIG["max_workers"],
             thread_name_prefix="AudioRecognition"
         )
-        max_concurrent = 1 if not self._owns_thread_pool else ASYNC_PROCESSING_CONFIG["max_concurrent_tasks"]
+        max_concurrent = ASYNC_PROCESSING_CONFIG["max_concurrent_tasks"]
+        if not self._owns_thread_pool:
+            max_concurrent = min(max_concurrent, getattr(thread_pool, "_max_workers", 1))
 
         self.active_tasks = {}
         self.task_semaphore = asyncio.Semaphore(max_concurrent)
@@ -80,7 +83,7 @@ class AudioRecognizerKafkaHandler:
         
         try:
             async for message in consumer:
-                asyncio.create_task(self.process_message_async(message.value, producer))
+                asyncio.create_task(consume(message, self.process_message_async(message.value, producer)))
         finally:
             await consumer.stop()
             await producer.stop()

@@ -42,7 +42,7 @@ services:
     container_name: raptor-postgres-${RAPTOR_VERSION}
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-raptor}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-raptor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deployment/modules/.env}
       POSTGRES_DB: ${POSTGRES_DB:-raptor}
       TZ: ${TIMEZONE:-Asia/Taipei}
     ports:
@@ -74,6 +74,36 @@ services:
         limits:
           memory: 2g
           cpus: '1'
+
+  # Re-applies init/postgresql/*.sql on every `up`: docker-entrypoint-initdb.d only runs on a fresh volume.
+  postgres-migrate:
+    image: postgres:15
+    container_name: raptor-postgres-migrate-${RAPTOR_VERSION}
+    environment:
+      PGHOST: raptor-postgres
+      PGUSER: ${POSTGRES_USER:-raptor}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deployment/modules/.env}
+      PGDATABASE: ${POSTGRES_DB:-raptor}
+      PGOPTIONS: "-c client_min_messages=warning"
+    volumes:
+      - ./init/postgresql:/migrations:ro
+    entrypoint:
+      - sh
+      - -c
+      - |
+        for i in $$(seq 60); do pg_isready -q && break; sleep 2; done
+        pg_isready -q || { echo "postgres not reachable over TCP"; exit 1; }
+        for f in /migrations/*.sql; do
+          echo "applying $$(basename $$f)"
+          psql -q -v ON_ERROR_STOP=1 -f "$$f" || exit 1
+        done
+        echo "all migrations applied"
+    depends_on:
+      raptor-postgres:
+        condition: service_healthy
+    networks:
+      - raptor
+    restart: "no"
 
   # Qdrant Vector Database
   qdrant:
@@ -111,6 +141,11 @@ services:
   postgres-backup:
     image: offen/docker-volume-backup:v2.50.0
     container_name: raptor-postgres-backup-${RAPTOR_VERSION}
+    # own exec-label too: without it offen silently skips the copy-post hook on itself
+    labels:
+      - "docker-volume-backup.exec-label=03-postgres"
+      # a failed seal only warns (as in 01): a failing copy-post fails the run and skips pruning
+      - "docker-volume-backup.copy-post=sh -c 'sh /scripts/backup-seal.sh || echo backup-seal: checksum not recorded >&2'"
     environment:
       EXEC_LABEL: "03-postgres"
       BACKUP_CRON_EXPRESSION: ${POSTGRES_BACKUP_CRON:-0 3 * * *}
@@ -140,6 +175,7 @@ services:
       - postgres-backup-staging:/backup/postgres
       # Local/pre-mounted-NFS destination; a mount here at all enables it.
       - ${BACKUP_LOCAL_ARCHIVE_PATH:-./backup-archive-default}:/archive
+      - ../common/backup/backup-seal.sh:/scripts/backup-seal.sh:ro
     depends_on:
       raptor-postgres:
         condition: service_healthy

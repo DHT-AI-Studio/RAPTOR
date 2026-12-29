@@ -43,6 +43,27 @@ async def test_an_archived_fact_establishes_nothing(client, make_db):
     assert "not an active fact" in out["verdicts"][0]["reason"]
 
 
+async def test_ongoing_is_verified_against_the_stored_end(client, make_db):
+    branch = await _corpus(client, make_db, "ittest_p17_ongoing")
+    await graph_indexer.index_temporal_fact(client, branch, TemporalFactIndexRequest(
+        fact_id="f-ceo", entity="Sundar Pichai", relation="serves as", value="CEO of Google", time_start="2015-08",
+        end_state="ongoing", confirmed_active_at="2026-06-01"))
+    await graph_indexer.index_temporal_fact(client, branch, TemporalFactIndexRequest(
+        fact_id="f-cto", entity="Someone", relation="serves as", value="CTO", time_start="2016",
+        end_state="ongoing", confirmed_active_at="2026-06"))
+    out = await searcher.verify_claims(client, branch, [{"kind": "ongoing", "fact": "f-ceo"},
+                                                        {"kind": "ongoing", "fact": "f-acq"},
+                                                        {"kind": "ongoing", "fact": "f-cto"}],
+                                       ["f-ceo", "f-acq", "f-cto"], complete=False)
+    ceo, acq, cto = out["verdicts"]
+    assert ceo["verified"] and ceo["evidence_when"] == "2015-08 (ongoing)"
+    assert ceo["confirmed_active_at"].startswith("2026-05-31T16:00:00")      # the instant, in UTC
+    assert ceo["confirmed_active_when"] == "2026-06-01"                      # the day the source gave, in its zone
+    assert cto["confirmed_active_when"] == "2026-06"                         # a month stays a month
+    assert not acq["verified"] and acq["reason"].startswith("not ongoing")
+    assert out["facts"]["f-ceo"]["when"] == "2015-08 (ongoing)"
+
+
 async def test_over_http(client, make_db):
     from app.main import app
     branch = await _corpus(client, make_db, "ittest_p17_http")

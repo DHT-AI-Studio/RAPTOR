@@ -17,6 +17,7 @@ from config import (
     FACE_DETECTION_ENABLED,
     #KAFKA_BOOTSTRAP_SERVERS,
     KAFKA_GROUP_ID,
+    KAFKA_MAX_REQUEST_SIZE,
     KAFKA_TOPIC_AUDIO_ANALYSIS_REQUEST,
     KAFKA_TOPIC_AUDIO_ANALYSIS_RESULT,
     KAFKA_TOPIC_CHUNKING_REQUEST,
@@ -35,11 +36,13 @@ from config import (
     KAFKA_TOPIC_SUMMARY_RESULT,
     KAFKA_TOPIC_VIDEO_ANALYSIS_REQUEST,
     KAFKA_TOPIC_VIDEO_ANALYSIS_RESULT,
+    MOMENTS_DIR,
     SERVICE_NAME,
 )
 from dotenv import load_dotenv
 from message_utils import MessageBuilder, create_final_result_message
 from moderation_flag_reporter import report_moderation_flags
+from raptor_tracing import consume
 from redis_manager import RedisStateManager
 
 # 計算上層資料夾的路徑
@@ -91,17 +94,15 @@ def _load_json_file_sync(file_path: str) -> Any:
         return json.load(f)
 
 
+def _moment_id(version_id: str, moment_index: int) -> str:
+    """Same derivation as Module 25's kafka_consumer._stable_chunk_id() -- this moment's real Chunk id there."""
+    return hashlib.sha256("\x1f".join([version_id, "moment", str(moment_index)]).encode("utf-8")).hexdigest()
+
+
 async def _report_moment_flags(
     branch_id: str, version_id: str, asset_path: str, moments: list[dict[str, Any]], rollup: dict[str, Any],
 ) -> None:
-    """CM-5 / VIE01-408: report each flagged category of each flagged moment to
-    Module 23's review store, alongside (not instead of) the moderation_flags
-    already written to Module 04/25 by the caller. One row per moment per
-    category -- moment_id is this video's own (version_id) plus the moment's
-    index, since moments have no id of their own yet at this stage of the
-    pipeline. asset_path (this video's own) travels on every row too, not just
-    moment_id -- an admin reviewing the flag needs the actual video, not just
-    a one-way hash."""
+    """CM-5 / VIE01-408: report each flagged moment's categories to Module 23's review store, one row per moment per category."""
     model = rollup.get("model", "")
     policy_version = (rollup.get("policy") or {}).get("policy_version")
     url = os.environ.get("GUARDRAIL_URL", "http://raptor-guardrail-service:8026")
@@ -112,16 +113,43 @@ async def _report_moment_flags(
             idx = moment.get("moment_index")
             if not flagged or idx is None:
                 continue
-            # Same derivation as Module 25's kafka_consumer._stable_chunk_id() --
-            # this is the exact chunk_id this moment's Chunk will get there, so a
-            # later consumer can correlate this flag with that vertex.
-            moment_id = hashlib.sha256(
-                "\x1f".join([version_id, "moment", str(idx)]).encode("utf-8")
-            ).hexdigest()
             await report_moderation_flags(
                 session, url, branch_id=branch_id, version_id=version_id, asset_path=asset_path,
                 categories=flagged, model=model, scores=moment_flags.get("scores"),
-                policy_version=policy_version, moment_id=moment_id,
+                policy_version=policy_version, moment_id=_moment_id(version_id, idx),
+            )
+
+
+async def _report_summary_flag(
+    branch_id: str, version_id: str, asset_path: str, moderation_flag: dict[str, Any],
+) -> None:
+    """GB-6: report a whole-video summary kept despite a guardrail flag -- moment_id/chunk_id both None, this is about the Source itself."""
+    category = moderation_flag.get("category") or ""
+    categories = [c for c in category.split(",") if c]
+    if not categories:
+        return
+    url = os.environ.get("GUARDRAIL_URL", "http://raptor-guardrail-service:8026")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        await report_moderation_flags(
+            session, url, branch_id=branch_id, version_id=version_id, asset_path=asset_path,
+            categories=categories, model="guardrail-policy-decide",
+        )
+
+
+async def _report_moment_text_flags(
+    branch_id: str, version_id: str, asset_path: str, flagged_moment_texts: list[dict[str, Any]],
+) -> None:
+    """CM-4 parity: report moments whose synthesized text (not keyframes) was flagged, same moment_id scheme as _report_moment_flags above."""
+    url = os.environ.get("GUARDRAIL_URL", "http://raptor-guardrail-service:8026")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        for moment in flagged_moment_texts:
+            idx = moment.get("moment_index")
+            categories = moment.get("categories") or []
+            if idx is None or not categories:
+                continue
+            await report_moderation_flags(
+                session, url, branch_id=branch_id, version_id=version_id, asset_path=asset_path,
+                categories=categories, model="llama-guard-3", moment_id=_moment_id(version_id, idx),
             )
 
 
@@ -158,13 +186,15 @@ class VideoOrchestratorKafkaHandler:
             KAFKA_TOPIC_INDEX_COMPLETED,
             bootstrap_servers=self.bootstrap_servers,
             group_id=f"{self.group_id}-results",
-            value_deserializer=lambda x: json.loads(x.decode('utf-8'))
+            value_deserializer=lambda x: json.loads(x.decode('utf-8')),
+            max_partition_fetch_bytes=KAFKA_MAX_REQUEST_SIZE,
         )
-        
+
         # 建立 producer
         producer = AIOKafkaProducer(
             bootstrap_servers=self.bootstrap_servers,
-            value_serializer=lambda x: json.dumps(x, ensure_ascii=False).encode('utf-8')
+            value_serializer=lambda x: json.dumps(x, ensure_ascii=False).encode('utf-8'),
+            max_request_size=KAFKA_MAX_REQUEST_SIZE,
         )
         
         await request_consumer.start()
@@ -206,7 +236,7 @@ class VideoOrchestratorKafkaHandler:
         async for message in consumer:
             ids = self._claim_ids_from_message(message.value)
             if ids is None:
-                await self.handle_video_request(message.value, producer)
+                await consume(message, self.handle_video_request(message.value, producer))
                 await consumer.commit()
                 continue
 
@@ -222,13 +252,13 @@ class VideoOrchestratorKafkaHandler:
                 logger.warning(f"Claim failed (transient) for {correlation_id}: leaving uncommitted for redelivery")
                 continue
 
-            await self.handle_video_request(message.value, producer)
+            await consume(message, self.handle_video_request(message.value, producer))
             await consumer.commit()
     
     async def process_results(self, consumer: AIOKafkaConsumer, producer: AIOKafkaProducer):
         """處理各服務的結果"""
         async for message in consumer:
-            await self.handle_service_result(message.value, producer, message.topic)
+            await consume(message, self.handle_service_result(message.value, producer, message.topic))
     
     async def handle_video_request(self, message: dict[str, Any], producer: AIOKafkaProducer):
         """處理影片處理請求"""
@@ -416,16 +446,7 @@ class VideoOrchestratorKafkaHandler:
         await self.send_parallel_analysis_requests(original, producer, temp_path, primary, moments)
         logger.info(f"Analysis fan-out dispatched after chunking for: {correlation_id} ({len(moments)} moments)")
 
-        if state["moderation_flags"] is not None:
-            ids = self._claim_ids_from_message(original)
-            if ids:
-                asset_path, version_id, _cid, user_id, branch_id = ids
-                await self.seaweedfs_client.update_moderation(
-                    user_id, branch_id, asset_path, version_id, state["moderation_flags"])
-                try:
-                    await _report_moment_flags(branch_id, version_id, asset_path, moments, state["moderation_flags"])
-                except Exception as exc:  # noqa: BLE001 -- CM-5 reporting must never affect CM-3's own moderation result
-                    logger.warning(f"[moderation-flag] report failed for {asset_path}/{version_id}: {exc}")
+        # GB-6: reporting here always lost the race against Module 25's indexer writing the Chunk; moved to handle_index_completed().
 
     async def send_parallel_analysis_requests(self, message: dict[str, Any], producer: AIOKafkaProducer, temp_file_path: str, primary_filename: str, moments: list | None = None):
         """同時發送影片和音頻分析請求"""
@@ -725,6 +746,11 @@ class VideoOrchestratorKafkaHandler:
 
         logger.info(f"Summary result path: {summary_result_path}")
 
+        # GB-6: the kept summary's whole-asset flag -- stashed on state, reported from handle_index_completed() to avoid the same indexer race.
+        moderation_flag = parameters.get("moderation_flag")
+        if moderation_flag:
+            self.redis_manager.update_state(correlation_id, {"moderation_flag": moderation_flag})
+
         # Pre-read summary text (indexer deletes the file after indexing)
         _summary_pre = ""
         try:
@@ -787,6 +813,8 @@ class VideoOrchestratorKafkaHandler:
                 moment["capture_time"] = capture_time
                 moment["capture_time_source"] = capture_time_source
 
+        moments_path = self._write_moments_file(moments, correlation_id, "moments")
+
         contextualize_request = MessageBuilder.create_processing_request(
             original_message=original_message,
             target_service="video_contextualize_service",
@@ -794,7 +822,7 @@ class VideoOrchestratorKafkaHandler:
             parameters={
                 "video_id": primary_filename.rsplit(".", 1)[0] if "." in primary_filename else primary_filename,
                 "global_summary": global_summary,
-                "moments": moments,
+                "moments_path": moments_path,
                 "filename": primary_filename,
                 "asset_path": original_params.get("asset_path"),
                 "version_id": original_params.get("version_id"),
@@ -811,15 +839,22 @@ class VideoOrchestratorKafkaHandler:
 
     async def handle_contextualize_result(self, message: dict[str, Any], producer: AIOKafkaProducer, state: dict[str, Any], correlation_id: str):
         """收到 contextualized moments 後，轉送至 video_indexer_service"""
-        updates = {"step": "save", "contextualize_result": message["payload"]}
-        self.redis_manager.update_state(correlation_id, updates)
-        state = self.redis_manager.get_state(correlation_id)
-
         payload = message.get("payload", {})
         results = payload.get("results", {})
         result_params = results.get("parameters", {})
 
-        contextualized_moments = result_params.get("moments", [])
+        # CM-4 parity: a contextualize-blocked batch's moments, merged with the indexer's own moment-text scan in handle_index_completed().
+        updates = {
+            "step": "save", "contextualize_result": message["payload"],
+            "moderation_flagged_moment_texts_contextualize": result_params.get("moderation_flagged_moment_texts", []),
+        }
+        self.redis_manager.update_state(correlation_id, updates)
+        state = self.redis_manager.get_state(correlation_id)
+
+        # VIE01: video_contextualize_service writes its enriched moments to a file and
+        # returns the path (same reason chunking_moments below does) -- never embedded
+        # inline in the Kafka message.
+        contextualized_moments_path = result_params.get("moments_path")
 
         # Prefer passthrough fields from contextualize result; fall back to Redis state
         summary_result_path = result_params.get("summary_result_path") or state.get("summary_result_path")
@@ -831,29 +866,40 @@ class VideoOrchestratorKafkaHandler:
         original_message = state["original_message"]
         original_params  = original_message["payload"]["parameters"]
 
+        chunking_moments_path = self._write_moments_file(
+            state.get("chunking_moments", []), correlation_id, "chunking_moments")
+
         save_request = MessageBuilder.create_processing_request(
             original_message=original_message,
             target_service="video_indexer_service",
             action="document_indexing",
             parameters={
-                "summary_result_path":    summary_result_path,
-                "filename":               original_params.get("primary_filename"),
-                "asset_path":             original_params.get("asset_path"),
-                "version_id":             original_params.get("version_id"),
-                "file_type":              original_params.get("file_type", "video"),
-                "chunking_moments":       state.get("chunking_moments", []),
-                "video_analysis_path":    video_analysis_path,
-                "audio_analysis_path":    audio_analysis_path,
-                "contextualized_moments": contextualized_moments,
-                "moderation_flags":       state.get("moderation_flags"),   # CM-3
+                "summary_result_path":        summary_result_path,
+                "filename":                   original_params.get("primary_filename"),
+                "asset_path":                 original_params.get("asset_path"),
+                "version_id":                 original_params.get("version_id"),
+                "file_type":                  original_params.get("file_type", "video"),
+                "chunking_moments_path":      chunking_moments_path,
+                "video_analysis_path":        video_analysis_path,
+                "audio_analysis_path":        audio_analysis_path,
+                "contextualized_moments_path": contextualized_moments_path,
+                "moderation_flags":           state.get("moderation_flags"),   # CM-3
             },
             temp_file_path=state["temp_file_path"],
         )
 
         await producer.send(KAFKA_TOPIC_INDEXER_REQUEST, save_request)
-        logger.info(
-            f"Indexer request sent with {len(contextualized_moments)} contextualized moments for: {correlation_id}"
-        )
+        logger.info(f"Indexer request sent (chunking_moments_path={chunking_moments_path}, "
+                    f"contextualized_moments_path={contextualized_moments_path}) for: {correlation_id}")
+
+    def _write_moments_file(self, moments: list[dict[str, Any]], correlation_id: str, suffix: str) -> str:
+        """Writes a per-moment list to disk and returns its path, instead of embedding
+        it inline in a Kafka message -- see MOMENTS_DIR's own comment in config.py."""
+        os.makedirs(MOMENTS_DIR, exist_ok=True)
+        path = os.path.join(MOMENTS_DIR, f"{correlation_id}_{suffix}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(moments, f, ensure_ascii=False)
+        return path
 
     def _read_global_summary(self, summary_result_path: str) -> str:
         """Read the global summary text written by video_summary_service."""
@@ -1040,6 +1086,11 @@ class VideoOrchestratorKafkaHandler:
                 "summary": summary,
                 "text": text_entries,
                 "branch_id": state.get("branch_id", ""),
+                "moderation_flags": state.get("moderation_flags"),  # GB-6: carried through for handle_index_completed() to report
+                "chunking_moments": state.get("chunking_moments", []),
+                "moderation_flag": state.get("moderation_flag"),
+                "moderation_flagged_moment_texts": save_result.get("results", {}).get("moderation_flagged_moment_texts", []),  # CM-4 parity: indexer's moment-text scan
+                "moderation_flagged_moment_texts_contextualize": state.get("moderation_flagged_moment_texts_contextualize", []),  # CM-4 parity: contextualize's own block
                 # set_state() below replaces the whole stored value -- original_message
                 # must survive the trim: handle_index_completed() needs it to flip
                 # status later, and handle_processing_error() needs it on any
@@ -1092,6 +1143,35 @@ class VideoOrchestratorKafkaHandler:
 
             if user_id and branch_id and asset_path and version_id:
                 await self.seaweedfs_client.update_asset_status(user_id, branch_id, asset_path, version_id, "active")
+
+                # GB-6: only now, since the Chunk/Source these flags refer to is confirmed indexed.
+                moderation_flags = state.get("moderation_flags")
+                if moderation_flags is not None:
+                    try:
+                        await self.seaweedfs_client.update_moderation(
+                            user_id, branch_id, asset_path, version_id, moderation_flags)
+                    except Exception as exc:  # noqa: BLE001 -- same as the reports below, must never affect the job's own completion
+                        logger.warning(f"[moderation-flag] update_moderation failed for {asset_path}/{version_id}: {exc}")
+                    try:
+                        await _report_moment_flags(
+                            branch_id, version_id, asset_path, state.get("chunking_moments", []), moderation_flags)
+                    except Exception as exc:  # noqa: BLE001 -- CM-5 reporting must never affect the job's own completion
+                        logger.warning(f"[moderation-flag] report failed for {asset_path}/{version_id}: {exc}")
+
+                moderation_flag = state.get("moderation_flag")
+                if moderation_flag:
+                    try:
+                        await _report_summary_flag(branch_id, version_id, asset_path, moderation_flag)
+                    except Exception as exc:  # noqa: BLE001 -- same as above, fire-and-forget
+                        logger.warning(f"[moderation-flag] whole-asset report failed for {asset_path}/{version_id}: {exc}")
+
+                flagged_moment_texts = (state.get("moderation_flagged_moment_texts") or []) + \
+                    (state.get("moderation_flagged_moment_texts_contextualize") or [])
+                if flagged_moment_texts:
+                    try:
+                        await _report_moment_text_flags(branch_id, version_id, asset_path, flagged_moment_texts)
+                    except Exception as exc:  # noqa: BLE001 -- same as above, fire-and-forget
+                        logger.warning(f"[moderation-flag] moment-text report failed for {asset_path}/{version_id}: {exc}")
 
             logger.info(f"Video processing completed for: {correlation_id}")
 

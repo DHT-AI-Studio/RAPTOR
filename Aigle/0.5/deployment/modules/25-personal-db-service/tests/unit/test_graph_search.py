@@ -266,7 +266,7 @@ async def test_no_entity_means_temporal_only_retrieval(monkeypatch):
     resp = await searcher.tkg_search(client, "demo", TKGRequest(query="What happened", time_start="2012-01-01"))
     assert resp.retrieval == "temporal" and resp.complete is True
     assert [f["fact_id"] for f in resp.temporal_facts] == ["a", "b"]          # by time_start
-    sqls = [sql for sql, _ in client.calls if "FROM TemporalFact" in sql and "LIMIT 1" not in sql]
+    sqls = [sql for sql, _ in client.calls if "FROM TemporalFact" in sql and not sql.endswith(" LIMIT 1")]
     assert len(sqls) == 2 and not any("entity_id IN" in q for q in sqls)   # no untimelined rows: no 3rd read
     indexed = next(q for q in sqls if "s_state = 'known'" in q and "timeline_id" in q)
     assert "s_lo > :ts_after_ms" in indexed and "s_lo >=" not in indexed     # exclusive: ArcadeDB index bug

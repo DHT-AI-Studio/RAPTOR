@@ -51,7 +51,7 @@ async def fetch_video(
         async with session.get(
             f"{ASSET_MANAGEMENT_URL}/filedownload/{asset_path}/{version_id}",
             headers=download_headers,
-            params=download_params,
+            params={**download_params, "internal": "true"},
         ) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"Asset API returned {resp.status}: {await resp.text()}")

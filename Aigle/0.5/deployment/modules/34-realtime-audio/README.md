@@ -456,7 +456,7 @@ python3 build.py 34            # 依賴 02、06、08；--build 會先重建 08 �
 | `RT_KAFKA_RECORDING_TOPIC` / `RT_SEAWEEDFS_MASTER` | `audio-recording-finalize` / `http://raptor-seaweedfs-master1:9333` | 錄音合併訊息、SeaweedFS |
 | `RT_POSTGRES_DSN` 或 `POSTGRES_HOST/PORT/USER/PASSWORD` + `RT_POSTGRES_DB` | `realtime_audio` | `rt_audio_recordings` 所在資料庫 |
 | `RT_RECORDING_SWEEP_S` / `RT_RECORDING_ORPHAN_IDLE_S` | 60 / 300 | consumer 的掃描間隔、無新音訊多久視為遺留 |
-| `KEYCLOAK_URL` / `RT_JWT_PUBLIC_KEY` / `RT_JWT_AUDIENCE` | | JWT 驗證（HTTP 與 gRPC 共用） |
+| `KEYCLOAK_URL` / `KEYCLOAK_PUBLIC_URL` / `RT_JWT_PUBLIC_KEY` / `RT_JWT_AUDIENCE` | | JWT 驗證（HTTP 與 gRPC 共用）；`KEYCLOAK_PUBLIC_URL` 是 token `iss` 的主機（與 Module 13 相同，取自根目錄 `.env`），未設定時用 `KEYCLOAK_URL` |
 | `RT_GRPC_ENABLED` / `RT_GRPC_PORT` | true / 8044 | gRPC `AudioService` |
 | `REDIS_URL` 或 `REDIS_HOST/PORT/PASSWORD/DB` | `raptor-redis-standalone:6379/0` | Module 02 Redis |
 | `RT_UTTERANCE_DUMP_DIR` | 空 | 除錯：把語句寫成 WAV |

@@ -17,6 +17,7 @@ from config import (
 from dotenv import load_dotenv
 from frame_description_processor import FrameDescriptionProcessor
 from message_utils import MessageBuilder
+from raptor_tracing import consume
 
 # 計算上層資料夾的路徑
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -59,7 +60,7 @@ class FrameDescriptionKafkaHandler:
             logger.info(f"{SERVICE_NAME} started, listening for messages...")
             async for message in consumer:
                 try:
-                    await self.handle_message(message, producer)
+                    await consume(message, self.handle_message(message, producer))
                 except Exception as e:  # noqa: BLE001 -- last-resort guard so one malformed message doesn't kill the consumer loop
                     logger.error(f"Error handling message: {e}")
                     

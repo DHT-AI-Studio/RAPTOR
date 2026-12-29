@@ -258,6 +258,14 @@ async def test_rectify_email_refused_when_the_realm_cannot_be_read(svc):
 
 
 @pytest.mark.asyncio
+async def test_rectify_refuses_a_blank_value(svc):
+    with pytest.raises(RightsError) as err:
+        await svc.rectify(USER, RectifiableField.LAST_NAME, "   ")
+    assert err.value.status_code == 422
+    assert _user(svc)["lastName"] != ""
+
+
+@pytest.mark.asyncio
 async def test_rectify_names_never_needs_the_mail_server(svc):
     svc.consent_store.admin.realm = {"verifyEmail": True, "smtpServer": {}}
     svc.consent_store.admin.realm_error = KeycloakGetError(error_message="down", response_code=503)

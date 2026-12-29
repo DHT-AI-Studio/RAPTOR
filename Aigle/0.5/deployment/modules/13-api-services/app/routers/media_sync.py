@@ -52,12 +52,11 @@ async def analyze_image(
         )
         resp.raise_for_status()
         return resp.json()
-    except httpx.HTTPStatusError as e:
-        _logger.error("Image sync API error: %s %s", e.response.status_code, e.response.text)
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
-    except (httpx.HTTPError, ValueError) as e:
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except ValueError as e:
         _logger.error("Image sync API unreachable: %s", e)
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="An upstream service returned an invalid reply") from e
 
 
 @router.post("/document", tags=[_TAG], status_code=status.HTTP_200_OK, include_in_schema=False)
@@ -80,12 +79,11 @@ async def analyze_document(
         )
         resp.raise_for_status()
         return resp.json()
-    except httpx.HTTPStatusError as e:
-        _logger.error("Document sync API error: %s %s", e.response.status_code, e.response.text)
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
-    except (httpx.HTTPError, ValueError) as e:
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except ValueError as e:
         _logger.error("Document sync API unreachable: %s", e)
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="An upstream service returned an invalid reply") from e
 
 
 @router.post("/audio", tags=[_TAG], status_code=status.HTTP_200_OK, include_in_schema=False)
@@ -112,12 +110,11 @@ async def transcribe_audio(
         )
         resp.raise_for_status()
         return resp.json()
-    except httpx.HTTPStatusError as e:
-        _logger.error("Audio sync API error: %s %s", e.response.status_code, e.response.text)
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
-    except (httpx.HTTPError, ValueError) as e:
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except ValueError as e:
         _logger.error("Audio sync API unreachable: %s", e)
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="An upstream service returned an invalid reply") from e
 
 
 @router.post("/video", tags=[_TAG], status_code=status.HTTP_200_OK, include_in_schema=False)
@@ -142,9 +139,8 @@ async def analyze_video(
         )
         resp.raise_for_status()
         return resp.json()
-    except httpx.HTTPStatusError as e:
-        _logger.error("Video frame sync API error: %s %s", e.response.status_code, e.response.text)
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
-    except (httpx.HTTPError, ValueError) as e:
+    except (httpx.HTTPError, HTTPException):
+        raise  # upstream errors: the gateway's handlers log the body and answer without it
+    except ValueError as e:
         _logger.error("Video frame sync API unreachable: %s", e)
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="An upstream service returned an invalid reply") from e

@@ -133,7 +133,8 @@ def test_restriction_blocks_writes_until_an_admin_lifts_it(users):
 
     # Writes refused with the ticket's body; reads and GDPR rights still work.
     r = httpx.post(f"{GATEWAY_URL}/api/{API_VERSION}/asset/fileupload", headers=auth, files=upload, timeout=30.0)
-    assert r.status_code == 451 and r.json() == {"reason": "processing_restricted"}
+    assert r.status_code == 451 and r.json()["reason"] == "processing_restricted", r.text
+    assert r.json()["type"] == "urn:raptor:error:processing_restricted"   # problem document (VIE01-442)
     assert httpx.get(f"{GATEWAY_URL}/api/{API_VERSION}/asset/users/commits", headers=auth,
                      timeout=30.0).status_code == 200
     assert httpx.get(f"{GDPR}/dsar", headers=auth, timeout=60.0).status_code == 200

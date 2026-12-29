@@ -7,3 +7,8 @@ aiohttp==3.12.15
 python-dotenv==1.1.1
 redis
 PyMuPDF==1.26.4
+opencc-python-reimplemented==0.1.7
+transformers==4.51.3
+aiofiles==24.1.0
+Requests==2.32.5
+tenacity==9.1.4

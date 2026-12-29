@@ -1,0 +1,247 @@
+# Hidden routes of the gateway (module 13) -- BF05-27 / 27-2
+#
+# Every route the gateway serves that is NOT in its OpenAPI document (/openapi.json), so it does not
+# show up in /docs and is easy to forget when authentication is reviewed: routes declared with
+# include_in_schema=False, WebSockets, static mounts, and FastAPI's own /openapi.json.
+#
+# Checked by test_hidden_routes_inventory.py, next to this file: it fails when a hidden route is
+# missing here, when an entry no longer matches a route, or when a non-public route answers a
+# request without credentials with anything other than 401 or 403.
+#
+# This file sits beside its test, not in docs/_internal/, because CI only runs these tests when a
+# file of this module changes.
+#
+# Adding a hidden route: add an entry with
+#   path      as declared in the code, prefix included; {version} is the current API version
+#   kind      http | websocket | mount
+#   methods   http only: every method the route answers
+#   module    the module that does the work (13 = the gateway itself)
+#   purpose   what it is for
+#   auth      public  - no credentials needed
+#             user    - any signed-in user (JWT and module 06 permission check, or a ticket issued to one)
+#             admin   - a signed-in user who also holds a realm role
+#             service - an internal shared secret, no end user
+#   gate      what enforces it (public: why it may be public)
+#   example   optional: a real URL to request, when the path itself serves nothing
+#
+# /api/0.3/* and /api/0.4/* are not listed: they are rewritten to these paths before routing
+# (app/middlewares/legacy_api_alias.py), they are not routes.
+
+routes:
+  # -- API docs --------------------------------------------------------------------------------
+  - path: /openapi.json
+    kind: http
+    methods: [GET, HEAD]
+    module: "13"
+    purpose: The OpenAPI document itself
+    auth: public
+    gate: none - describes the API, holds no data
+  - path: /docs
+    kind: http
+    methods: [GET]
+    module: "13"
+    purpose: Swagger UI page
+    auth: public
+    gate: none - static page
+  - path: /docs/oauth2-redirect
+    kind: http
+    methods: [GET]
+    module: "13"
+    purpose: OAuth2 redirect page used by Swagger UI
+    auth: public
+    gate: none - static page
+  - path: /redoc
+    kind: http
+    methods: [GET]
+    module: "13"
+    purpose: ReDoc page
+    auth: public
+    gate: none - static page
+  - path: /docs-assets
+    kind: mount
+    module: "13"
+    purpose: Pinned Swagger UI and ReDoc files (app/static/docs)
+    auth: public
+    gate: none - static files shipped in the image
+    example: /docs-assets/swagger-ui.css
+
+  # -- Discovery documents -----------------------------------------------------------------------
+  - path: /.well-known/agent-card
+    kind: http
+    methods: [GET]
+    module: "13"
+    purpose: A2A agent card (older path)
+    auth: public
+    gate: none - A2A discovery, read before a client has credentials
+  - path: /.well-known/agent.json
+    kind: http
+    methods: [GET]
+    module: "13"
+    purpose: A2A agent card
+    auth: public
+    gate: none - A2A discovery, read before a client has credentials
+  - path: /.well-known/oauth-protected-resource
+    kind: http
+    methods: [GET]
+    module: "13"
+    purpose: RFC 9728 metadata, tells MCP clients which authorization server to use
+    auth: public
+    gate: none - OAuth discovery, read before a client has credentials
+
+  # -- Assets ------------------------------------------------------------------------------------
+  - path: /api/{version}/asset/add-associated-files/{asset_path:path}
+    kind: http
+    methods: [POST]
+    module: "04"
+    purpose: Attach files to an existing asset
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/asset/fileupload_batch
+    kind: http
+    methods: [POST]
+    module: "04"
+    purpose: Upload several files in one request
+    auth: user
+    gate: get_current_user
+
+  # -- Synchronous media analysis ----------------------------------------------------------------
+  - path: /api/{version}/sync/image
+    kind: http
+    methods: [POST]
+    module: "10"
+    purpose: Analyse one image without indexing it
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/sync/document
+    kind: http
+    methods: [POST]
+    module: "12"
+    purpose: Analyse one document without indexing it
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/sync/audio
+    kind: http
+    methods: [POST]
+    module: "09"
+    purpose: Transcribe one audio file without indexing it
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/sync/video
+    kind: http
+    methods: [POST]
+    module: "11"
+    purpose: Analyse one video without indexing it
+    auth: user
+    gate: get_current_user
+
+  # -- A2A ---------------------------------------------------------------------------------------
+  - path: /api/{version}/a2a/jsonrpc
+    kind: http
+    methods: [POST]
+    module: "21"
+    purpose: JSON-RPC 2.0 A2A endpoint
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/a2a/message
+    kind: http
+    methods: [POST]
+    module: "21"
+    purpose: Send an A2A message to the orchestrator, or to ?target=
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/a2a/agents
+    kind: http
+    methods: [GET]
+    module: "21"
+    purpose: List the registered peer agents
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/a2a/agents/cards
+    kind: http
+    methods: [GET]
+    module: "21"
+    purpose: Fetch the agent card of every sub-agent
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/a2a/agents/{agent_name}/card
+    kind: http
+    methods: [GET]
+    module: "21"
+    purpose: Fetch the agent card of one sub-agent
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/a2a/agents/{agent_name}/message
+    kind: http
+    methods: [POST]
+    module: "21"
+    purpose: Send an A2A message to one sub-agent
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/a2a/agents/register
+    kind: http
+    methods: [POST]
+    module: "21"
+    purpose: Register an external peer agent
+    auth: admin
+    gate: require_a2a_admin (realm role a2a-admin)
+  - path: /api/{version}/a2a/agents/{agent_id}
+    kind: http
+    methods: [DELETE]
+    module: "21"
+    purpose: Remove a peer agent
+    auth: admin
+    gate: require_a2a_admin (realm role a2a-admin)
+  - path: /api/{version}/a2a/agents/{agent_id}/heartbeat
+    kind: http
+    methods: [POST]
+    module: "21"
+    purpose: Renew a peer agent's registration
+    auth: admin
+    gate: require_a2a_admin (realm role a2a-admin)
+
+  # -- Inference fallback ------------------------------------------------------------------------
+  - path: /api/{version}/inference
+    kind: http
+    methods: [DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT]
+    module: "35"
+    purpose: Fallback for inference paths the gateway does not mirror, so they are authenticated first
+    auth: user
+    gate: get_current_user
+  - path: /api/{version}/inference/{path:path}
+    kind: http
+    methods: [DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT]
+    module: "35"
+    purpose: Fallback for inference paths the gateway does not mirror, so they are authenticated first
+    auth: user
+    gate: get_current_user
+
+  # -- Real-time audio ---------------------------------------------------------------------------
+  - path: /api/{version}/audio/stream
+    kind: websocket
+    module: "34"
+    purpose: Real-time audio stream (OpenAPI cannot describe WebSockets)
+    auth: user
+    gate: _validate_ticket - ticket from POST /audio/session/token, checked before the upgrade
+
+  # -- Internal maintenance ----------------------------------------------------------------------
+  - path: /admin/maintenance/enable
+    kind: http
+    methods: [POST]
+    module: "13"
+    purpose: Start or renew the write-freeze during a backup
+    auth: service
+    gate: require_internal_token (X-Internal-Token); 404 while GATEWAY_MAINTENANCE_ENABLED is off
+  - path: /admin/maintenance/disable
+    kind: http
+    methods: [POST]
+    module: "13"
+    purpose: End the write-freeze
+    auth: service
+    gate: require_internal_token (X-Internal-Token); 404 while GATEWAY_MAINTENANCE_ENABLED is off
+  - path: /admin/maintenance/status
+    kind: http
+    methods: [GET]
+    module: "13"
+    purpose: Whether the write-freeze is on
+    auth: service
+    gate: require_internal_token (X-Internal-Token); 404 while GATEWAY_MAINTENANCE_ENABLED is off

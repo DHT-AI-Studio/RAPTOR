@@ -56,5 +56,9 @@ RUN set -eux; \
 COPY 23-guardrail-service/app/ ./app/
 # Shared CF-4 audit-event library (VIE01-234), importable as `raptor_audit`.
 COPY common/raptor_audit/ ./raptor_audit/
+COPY common/raptor_pg/ ./raptor_pg/
+# Shared tracing helper; outside /app so a source bind mount can't hide it (build context: deployment/modules/)
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
 
 CMD ["python3.11", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8026"]

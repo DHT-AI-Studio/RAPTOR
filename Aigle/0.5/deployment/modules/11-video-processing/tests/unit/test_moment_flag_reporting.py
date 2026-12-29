@@ -107,3 +107,50 @@ async def test_report_failure_does_not_raise():
     session, _calls = _mock_session_capturing(fail=True)
     with patch("aiohttp.ClientSession", return_value=session):
         await _report_moment_flags("branch-1", "v1", "assets/video.mp4", moments, {"model": "m"})  # must not raise
+
+
+# ----- GB-6: _report_summary_flag (whole-video summary kept despite a guardrail flag) -----
+
+async def test_summary_flag_reports_a_whole_asset_row_with_no_moment_or_chunk_id():
+    from kafka_handler import _report_summary_flag
+
+    session, calls = _mock_session_capturing()
+    with patch("aiohttp.ClientSession", return_value=session):
+        await _report_summary_flag("branch-1", "v1", "assets/video.mp4", {"category": "S5", "direction": "output"})
+
+    flag_calls = [c for c in calls if c[0] == "http://raptor-guardrail-service:8026/moderation/flags"]
+    assert len(flag_calls) == 1
+    body = flag_calls[0][1]
+    assert body["category"] == "S5"
+    assert body["branch_id"] == "branch-1" and body["version_id"] == "v1"
+    assert body["asset_path"] == "assets/video.mp4"
+    assert body["moment_id"] is None and body["chunk_id"] is None
+
+
+async def test_summary_flag_reports_one_row_per_comma_joined_category():
+    from kafka_handler import _report_summary_flag
+
+    session, calls = _mock_session_capturing()
+    with patch("aiohttp.ClientSession", return_value=session):
+        await _report_summary_flag("branch-1", "v1", "assets/video.mp4", {"category": "S1,S9", "direction": "input"})
+
+    categories = {c[1]["category"] for c in calls}
+    assert categories == {"S1", "S9"}
+
+
+async def test_summary_flag_with_no_category_reports_nothing():
+    from kafka_handler import _report_summary_flag
+
+    session, calls = _mock_session_capturing()
+    with patch("aiohttp.ClientSession", return_value=session):
+        await _report_summary_flag("branch-1", "v1", "assets/video.mp4", {"category": None, "direction": "output"})
+
+    assert calls == []
+
+
+async def test_summary_flag_report_failure_does_not_raise():
+    from kafka_handler import _report_summary_flag
+
+    session, _calls = _mock_session_capturing(fail=True)
+    with patch("aiohttp.ClientSession", return_value=session):
+        await _report_summary_flag("branch-1", "v1", "assets/video.mp4", {"category": "S5"})  # must not raise

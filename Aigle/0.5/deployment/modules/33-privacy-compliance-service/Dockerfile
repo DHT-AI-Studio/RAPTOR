@@ -15,6 +15,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY 33-privacy-compliance-service/app/ ./app/
 # Shared CF-4 audit-event library (VIE01-234), importable as `raptor_audit`.
 COPY common/raptor_audit/ ./raptor_audit/
+COPY common/raptor_pg/ ./raptor_pg/
+COPY common/raptor_tracing/ /opt/raptor-common/raptor_tracing/
+ENV PYTHONPATH=/opt/raptor-common
+# Module 03's init SQL; startup runs its privacy_compliance sections (raptor_pg).
+COPY 03-database/init/postgresql/ ./schema/
 RUN chown -R privacysvc:privacysvc /app
 
 USER privacysvc

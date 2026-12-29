@@ -26,10 +26,9 @@ from redis.exceptions import RedisError
 
 # get_settings() is @lru_cache'd process-wide -- whichever test module
 # the suite happens to import first is the one whose env vars "win" for
-# the whole run, so GATEWAY_INTERNAL_ADMIN_TOKEN above may or may not
-# actually be in effect by the time this runs. Read back whatever value
-# is actually live instead of assuming the one just set above stuck.
-_REAL_TOKEN = get_settings().internal_admin_token
+# the whole run, so the gw fixture sets the token (and turns maintenance
+# on, VIE01-431) on the live settings object instead of relying on the env.
+_REAL_TOKEN = "test-internal-token"
 TOKEN = {"X-Internal-Token": _REAL_TOKEN}
 WRONG_TOKEN = {"X-Internal-Token": _REAL_TOKEN + "-wrong"}
 
@@ -54,7 +53,9 @@ class _BrokenRedis(_FakeRedis):
 
 
 @pytest.fixture
-def gw():
+def gw(monkeypatch):
+    monkeypatch.setattr(get_settings(), "maintenance_enabled", True)
+    monkeypatch.setattr(get_settings(), "internal_admin_token", _REAL_TOKEN)
     saved = getattr(gateway.state, "redis_client", None)
     fake = _FakeRedis()
     gateway.state.redis_client = fake
@@ -109,13 +110,17 @@ def test_enable_sets_a_ttl(gw):
     ("DELETE", "/api/0.5/asset/x"),
     ("PATCH", "/api/0.5/memory/x"),
     ("POST", "/api/0.3/asset/fileupload"),   # legacy alias -- must be rewritten first to match
+    ("POST", "/api/0.4/asset/fileupload"),   # 27-6: 0.4 is aliased too
+    ("PUT", "/api/0.4/memory/x"),            # 0.4 reaches /memory too (0.3 never did)
 ])
 def test_writes_503_while_frozen(gw, method, path):
     client, _ = gw
     client.post("/admin/maintenance/enable", headers=TOKEN)
     r = client.request(method, path)
     assert r.status_code == 503
-    assert r.json() == {"reason": "maintenance_write_freeze"}
+    # BF05-17 / VIE01-442: a problem document; `reason` kept for existing clients.
+    assert r.json()["reason"] == "maintenance_write_freeze"
+    assert r.json()["type"] == "urn:raptor:error:maintenance_write_freeze" and r.json()["status"] == 503
 
 
 @pytest.mark.parametrize("method, path", [
@@ -126,11 +131,11 @@ def test_writes_503_while_frozen(gw, method, path):
     ("POST", "/api/0.5/personal-db/x"),
 ])
 def test_other_routers_unaffected_while_frozen(gw, method, path):
-    """04/26 are the only routers this backup mechanism protects -- every
-    other router writes to 03's Postgres (its own MVCC-consistent pg_dump
-    needs no request-level freeze) or elsewhere, confirmed by grepping
-    every router for asset_management_url/memory_service_url. Freezing
-    them too would block writes 01's backup was never protecting."""
+    """Only /asset and /memory (04/26) are frozen. The routes here write to
+    03's Postgres (its own MVCC-consistent pg_dump needs no request-level
+    freeze) or elsewhere, so freezing them too would block writes 01's
+    backup was never protecting. The routes that do write to 04 from
+    outside /asset are a known gap, listed in maintenance_mode.py."""
     client, _ = gw
     client.post("/admin/maintenance/enable", headers=TOKEN)
     r = client.request(method, path)

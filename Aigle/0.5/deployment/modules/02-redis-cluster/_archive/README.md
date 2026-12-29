@@ -1,5 +1,7 @@
 > **Note:** This directory is **not used in deployment**. It contains historical Redis configurations and the `cache_manager` library for reference only. The active Redis deployment is defined in `../docker-compose.yml`.
 
+
+> **Serialization:** `BaseCache` stores values as JSON, no longer as pickle, so reading from Redis can never run code. Cached values must be JSON-serializable (`None`, bool, number, str, list, dict with str keys); anything else raises `TypeError`. Entries written by the old pickle format read as a cache miss. Tests: `tests/test_base_cache_no_pickle.py` (`python -m pytest tests/`, needs only `redis` and `pytest`).
 ---
 
 # VIE (Video Insight Engine) - Redis Cache System Architecture

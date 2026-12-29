@@ -4,13 +4,15 @@
 import asyncio
 import logging
 
+import raptor_tracing
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Video OCR Sync API", version="0.1")
+app = FastAPI(title="Video OCR Sync API", version="0.5.1")
+raptor_tracing.instrument_fastapi(app)
 
 _ocr_processor = None
 _semaphore = None   # serializes concurrent calls to protect GPU

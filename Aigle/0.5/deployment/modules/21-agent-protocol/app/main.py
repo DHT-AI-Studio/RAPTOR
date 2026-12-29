@@ -9,13 +9,15 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
 import httpx
-from discovery import DiscoveryService
+from discovery import DiscoveryService, PeerIdReserved, PeerNotOwned
 from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from jsonrpc_handler import JSONRPCHandler
+from peer_endpoint import InvalidPeerEndpoint, validate_peer_endpoint
 from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, Field
+from raptor_tracing import init_tracing
 
 load_dotenv()
 
@@ -30,7 +32,7 @@ class AgentCardService:
         return {
             "id":          os.getenv("AGENT_ID",       "raptor-agent"),
             "name":        os.getenv("AGENT_NAME",     "Raptor Intelligence Agent"),
-            "version":     "0.5.0",
+            "version":     "0.5.1",
             "description": "Multimodal RAG + Knowledge Graph agent",
             "endpoint":    os.getenv("AGENT_ENDPOINT", "http://raptor-agent-protocol:8030"),
             "capabilities": [
@@ -76,11 +78,12 @@ _TAGS = [
     {"name": "Health",          "description": "服務與下游健康狀態"},
 ]
 
-app = FastAPI(title="Agent Protocol Service", version="0.5.0", lifespan=lifespan, openapi_tags=_TAGS)
+app = FastAPI(title="Agent Protocol Service", version="0.5.1", lifespan=lifespan, openapi_tags=_TAGS)
 Instrumentator(
     should_instrument_requests_inprogress=True,
     inprogress_labels=True,
 ).instrument(app).expose(app)
+init_tracing(app, "agent-protocol")
 
 
 # ── A2A endpoints ─────────────────────────────────────────────────────────────
@@ -96,7 +99,7 @@ async def agent_card_json():
     return {
         "name":               "raptor_agent_protocol",
         "description":        "Multimodal RAG + Knowledge Graph orchestrator. Coordinates vector search, keyword search, Graph RAG, TKG, People Search, and reranking via A2A agents.",
-        "version":            "0.5.0",
+        "version":            "0.5.1",
         "url":                os.getenv("AGENT_ENDPOINT", "http://raptor-agent-protocol:8030"),
         "defaultInputModes":  ["text"],
         "defaultOutputModes": ["text"],
@@ -203,26 +206,59 @@ class PeerAgentCard(BaseModel):
     protocols:   list[str]      = ["a2a/1.0"]
 
 
+def _peer_owner(request: Request) -> str:
+    """BF05-8: the caller's Keycloak sub, which Module 13 sets as X-User-ID after verifying the JWT
+    (and strips from the client's own request at ingress). Without it the caller did not come
+    through the gateway, so there is no identity to record or check ownership against."""
+    owner = request.headers.get("X-User-ID", "").strip()
+    if not owner:
+        raise HTTPException(status_code=403, detail="Caller identity missing: call through the API gateway")
+    return owner
+
+
+def _not_owned(agent_id: str) -> HTTPException:
+    return HTTPException(status_code=403, detail=f"Agent '{agent_id}' was registered by another caller")
+
+
 @app.post("/a2a/agents/register", summary="Register an external peer agent", status_code=201, tags=["Peer Discovery"])
-async def register_peer_agent(card: PeerAgentCard) -> dict[str, Any]:
-    """外部 A2A agent 呼叫此端點登記自己，TTL 由 AGENT_TTL 環境變數控制。"""
-    await discovery.register_peer(card.model_dump())
+async def register_peer_agent(card: PeerAgentCard, request: Request) -> dict[str, Any]:
+    """外部 A2A agent 呼叫此端點登記自己，TTL 由 AGENT_TTL 環境變數控制。
+    BF05-8: 只有原登記者可以更新；不可使用平台 agent 的 id。"""
+    owner = _peer_owner(request)
+    try:
+        await validate_peer_endpoint(card.endpoint)   # BF05-8: http(s) on a public address only
+    except InvalidPeerEndpoint as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        await discovery.register_peer(card.model_dump(), owner)
+    except PeerIdReserved:
+        raise HTTPException(status_code=409, detail=f"Agent id '{card.id}' is reserved for a platform agent")
+    except PeerNotOwned:
+        raise _not_owned(card.id)
     return {"status": "registered", "id": card.id, "ttl": discovery.AGENT_TTL}
 
 
 @app.delete("/a2a/agents/{agent_id}", summary="Deregister an external peer agent", tags=["Peer Discovery"])
-async def deregister_peer_agent(agent_id: str) -> dict[str, Any]:
-    """外部 A2A agent 下線時呼叫，立即從 Redis 移除。"""
-    found = await discovery.deregister_peer(agent_id)
+async def deregister_peer_agent(agent_id: str, request: Request) -> dict[str, Any]:
+    """外部 A2A agent 下線時呼叫，立即從 Redis 移除。BF05-8: 只有原登記者可以刪除。"""
+    owner = _peer_owner(request)
+    try:
+        found = await discovery.deregister_peer(agent_id, owner)
+    except PeerNotOwned:
+        raise _not_owned(agent_id)
     if not found:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
     return {"status": "deregistered", "id": agent_id}
 
 
 @app.post("/a2a/agents/{agent_id}/heartbeat", summary="Renew peer agent TTL", tags=["Peer Discovery"])
-async def peer_agent_heartbeat(agent_id: str) -> dict[str, Any]:
-    """外部 A2A agent 定期呼叫以續約，建議間隔為 AGENT_TTL × 0.8 秒。"""
-    found = await discovery.heartbeat_peer(agent_id)
+async def peer_agent_heartbeat(agent_id: str, request: Request) -> dict[str, Any]:
+    """外部 A2A agent 定期呼叫以續約，建議間隔為 AGENT_TTL × 0.8 秒。BF05-8: 只有原登記者可以續約。"""
+    owner = _peer_owner(request)
+    try:
+        found = await discovery.heartbeat_peer(agent_id, owner)
+    except PeerNotOwned:
+        raise _not_owned(agent_id)
     if not found:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found or expired, please re-register")
     return {"status": "ok", "id": agent_id, "ttl_renewed": discovery.AGENT_TTL}

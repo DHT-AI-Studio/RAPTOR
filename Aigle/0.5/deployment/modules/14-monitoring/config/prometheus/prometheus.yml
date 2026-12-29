@@ -26,39 +26,72 @@ scrape_configs:
 
   # ── Raptor Application Services ───────────────────────────────────────────
 
-  - job_name: 'raptor-agent-protocol'       # Module 21 ✅ /metrics 已存在
+  - job_name: 'raptor-agent-protocol'
     static_configs:
       - targets: ['raptor-agent-protocol:8030']
     metrics_path: /metrics
 
-  - job_name: 'raptor-api-gateway'          # Module 13 ✅ /metrics 已存在
+  # BF05-10: module 13 no longer serves /metrics on its public API port (8012, published to the
+  # host). It is on the internal GATEWAY_METRICS_PORT (default 9012), which docker-compose does not
+  # publish -- reachable only over the raptor network. Keep this in step with GATEWAY_METRICS_PORT.
+  - job_name: 'raptor-api-gateway'
     static_configs:
-      - targets: ['raptor-api-gateway:8012']
+      - targets: ['raptor-api-gateway:9012']
     metrics_path: /metrics
 
-  - job_name: 'raptor-hybridsearch'         # Module 17 ✅ /metrics 已存在
+  - job_name: 'raptor-hybridsearch'
     static_configs:
       - targets: ['raptor-hybridsearch-api:8000']
     metrics_path: /metrics
 
-  - job_name: 'raptor-ai-lifecycle'         # Module 07 ✅ /metrics 已存在
+  - job_name: 'raptor-ai-lifecycle'
     static_configs:
       - targets: ['raptor-ai-lifecycle-api:8010']
     metrics_path: /metrics
 
-  - job_name: 'raptor-inference-service'    # Module 35 ✅ INF-4
+  - job_name: 'raptor-inference-service'
     static_configs:
       - targets: ['raptor-inference-service:8035']
     metrics_path: /metrics
 
-  - job_name: 'raptor-query-orchestrator'   # Module 18 ✅ /metrics 已存在
+  - job_name: 'raptor-grpc-gateway'
+    static_configs:
+      - targets: ['raptor-grpc-gateway:9825']
+    metrics_path: /metrics
+
+  - job_name: 'raptor-query-orchestrator'
     static_configs:
       - targets: ['raptor-query-orchestrator:8000']
     metrics_path: /metrics
 
-  - job_name: 'raptor-chat-service'         # Module 15 ✅ /metrics 已存在
+  - job_name: 'raptor-chat-service'
     static_configs:
       - targets: ['raptor-chat-service:8021']
+    metrics_path: /metrics
+
+  - job_name: 'raptor-benchmark-service'
+    static_configs:
+      - targets: ['raptor-benchmark-service:8000']
+    metrics_path: /metrics
+
+  - job_name: 'raptor-guardrail-service'
+    static_configs:
+      - targets: ['raptor-guardrail-service:8026']
+    metrics_path: /metrics
+
+  - job_name: 'raptor-memory-service'
+    static_configs:
+      - targets: ['raptor-memory-service:8026']
+    metrics_path: /metrics
+
+  - job_name: 'raptor-privacy-compliance-service'
+    static_configs:
+      - targets: ['raptor-privacy-compliance-service:8033']
+    metrics_path: /metrics
+
+  - job_name: 'raptor-realtime-audio'
+    static_configs:
+      - targets: ['raptor-realtime-audio:8034']
     metrics_path: /metrics
 
   # ── A2A Sub-agents (Module 21) ────────────────────────────────────────────
@@ -66,34 +99,47 @@ scrape_configs:
 
   # ── Infrastructure — 已有 /metrics ───────────────────────────────────────
 
-  - job_name: 'qdrant'                      # ✅ 內建 /metrics
+  - job_name: 'qdrant'
     static_configs:
       - targets: ['raptor-qdrant:6333']
     metrics_path: /metrics
 
-  - job_name: 'neo4j'                       # ✅ 內建 :2004/metrics
+  - job_name: 'neo4j'
     static_configs:
       - targets: ['raptor-neo4j:2004']
     metrics_path: /metrics
 
-  - job_name: 'lakefs'                      # ✅ 內建 /metrics
+  - job_name: 'lakefs'
     static_configs:
       - targets: ['raptor-lakefs:8000']
     metrics_path: /metrics
 
+  - job_name: 'node-exporter'
+    static_configs:
+      - targets: ['raptor-node-exporter:9100']
+    metrics_path: /metrics
+
+  - job_name: 'cadvisor'
+    # ~51MB payload took 6.5s -- too close to the 10s default timeout; 30s interval also halves the scrape load
+    scrape_interval: 30s
+    scrape_timeout: 25s
+    static_configs:
+      - targets: ['raptor-cadvisor:8080']
+    metrics_path: /metrics
+
   # ── Infrastructure — 需要額外 exporter ───────────────────────────────────
 
-  - job_name: 'raptor-redis-exporter'        # ✅ redis-exporter 已部署 (module 14)
+  - job_name: 'raptor-redis-exporter'
     static_configs:
       - targets: ['raptor-redis-exporter:9121']
 
-  - job_name: 'kafka'                       # ✅ kafka-exporter 已部署 (module 14)
+  - job_name: 'kafka'
     static_configs:
       - targets: ['raptor-kafka-exporter:9308']
 
   # basic_auth.password_file 而非寫死密碼 -- 見 docker-compose.yml 掛載的
   # ./secrets/opensearch_password（build.py run 14 從 .env 自動產生，never in git）。
-  - job_name: 'opensearch'                  # ✅ prometheus-exporter plugin 已安裝 (module 17)
+  - job_name: 'opensearch'
     scheme: https
     tls_config:
       insecure_skip_verify: true
@@ -104,7 +150,7 @@ scrape_configs:
       - targets: ['raptor-opensearch-node1:9200']
     metrics_path: /_prometheus/metrics
 
-  - job_name: 'keycloak'                    # ✅ Module 06, KC_METRICS_ENABLED=true 已預設開啟
+  - job_name: 'keycloak'
     static_configs:
       - targets: ['raptor-keycloak:9000']
     metrics_path: /metrics
@@ -119,4 +165,9 @@ scrape_configs:
   - job_name: 'dcgm-exporter'
     static_configs:
       - targets: ['raptor-dcgm-exporter:9400']
+    metrics_path: /metrics
+
+  - job_name: 'gpu-exporter'
+    static_configs:
+      - targets: ['raptor-gpu-exporter:9401']
     metrics_path: /metrics

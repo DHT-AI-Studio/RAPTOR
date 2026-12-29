@@ -1,8 +1,13 @@
 # Core FastAPI and Web Framework
-fastapi==0.111.0
+# dep-scan (PR #546 / CI #1291): starlette PYSEC-2026-1943/161/2281/249 (HIGH) are fixed in
+# starlette 1.3.1; fastapi <=0.132 capped starlette below 1.0. VIE01-441: the OTel stack below
+# is now 1.46, so the 0.141.1 cap (0.142+ needs opentelemetry-api>=1.44) is gone.
+fastapi==0.162.5
+starlette>=1.7.0
 uvicorn[standard]==0.30.1
+websockets==16.1.1  # RA-7 / VIE01-300: WebSocket proxy to Module 34 (pinned to match uvicorn 0.30.1 legacy server support)
 httpx==0.27.0
-pydantic==2.7.4
+pydantic==2.9.2  # fastapi 0.141 needs pydantic>=2.9
 pydantic-settings==2.5.2
 
 # Security and Authentication
@@ -12,7 +17,8 @@ argon2-cffi==23.1.0
 
 # Logging and Monitoring
 python-json-logger==2.0.7
-prometheus-fastapi-instrumentator==7.1.0
+prometheus-fastapi-instrumentator==8.1.0  # 7.x caps starlette <1.0
+prometheus-client==0.26.0  # imported directly by the guardrail middleware (BF05-14)
 
 # Configuration
 PyYAML==6.0.2
@@ -33,17 +39,21 @@ aiofiles>=23.2.1
 slowapi==0.1.9
 aiobreaker==1.0.0
 
-# OpenTelemetry for Tracing
-opentelemetry-api==1.21.0
-opentelemetry-sdk==1.21.0
-opentelemetry-exporter-jaeger==1.21.0
-opentelemetry-instrumentation-fastapi==0.42b0
-opentelemetry-instrumentation-httpx==0.42b0
-opentelemetry-instrumentation-sqlalchemy==0.42b0
+# OpenTelemetry for Tracing (VIE01-441: 1.21 had CVE-2026-114603/126360; the Jaeger exporter
+# ended at 1.21, so spans go out over OTLP/HTTP, which Jaeger accepts natively on :4318)
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-aiokafka==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1
+# Transitive (OTLP exporter -> googleapis-common-protos): PYSEC-2026-1805 (HIGH) fixed in 5.29.6
+protobuf>=5.29.6,<7  # <7: keeps googleapis-common-protos on a release built for it
 
 
 # keycloak local package
 # -e ./keycloak
 # -r ./keycloak/requirements.txt
-requests==2.32.5
-python-multipart==0.0.20
+requests==2.34.2  # PYSEC-2026-2275 fixed in 2.33.0 (VIE01-441)
+# PYSEC-2026-1852/3039/3036 (HIGH), fixed in 0.0.30
+python-multipart==0.0.32

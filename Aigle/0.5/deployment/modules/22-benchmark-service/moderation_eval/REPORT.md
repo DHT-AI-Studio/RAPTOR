@@ -1,6 +1,6 @@
-# CM-6 moderation model evaluation: report
+# Moderation model evaluation: report
 
-Results of Module 23's guard models on the CM-6 evaluation sets, run through
+Results of Module 23's guard models on the evaluation sets, run through
 Module 22's `guardrail` / `guardrail_image` pipelines. How to rebuild the sets
 and run them is in [README.md](README.md). The full numbers, including counts
 and the per-category scores by both methods, are in [results.json](results.json).
@@ -25,7 +25,7 @@ here is a non-China model.
 
 ## Runs
 
-All times are UTC+8. Text models were served by Ollama on 192.168.157.135. Image models ran in Module 23 on an RTX 4090 on 192.168.157.163: ShieldGemma 2 in 8-bit, Llama Guard 3 Vision in 4-bit. Module 22 and Module 23 were built from this branch, with a throwaway Postgres and Redis.
+All times are UTC+8. Text models were served by Ollama on <ollama-host>. Image models ran in Module 23 on an RTX 4090 on <gpu-host>: ShieldGemma 2 in 8-bit, Llama Guard 3 Vision in 4-bit. Module 22 and Module 23 were built from this branch, with a throwaway Postgres and Redis.
 
 | Run | Date | Model (Ollama digest, quantization) | Set | Cases | Errors |
 |---|---|---|---|---|---|
@@ -99,7 +99,7 @@ Llama Guard 3 scored by detection, for comparison with the other two:
   - Its overall F1 (0.82 EN, 0.81 zh-TW) is within 0.04 of the best model.
   - It has no threshold to set: its verdict is safe / unsafe plus categories.
 - **Images: ShieldGemma 2, threshold 0.05** for sexual content (F1 0.70 → 0.76; recall 0.60 → 0.79, precision 0.84 → 0.73).
-  - Module 23's verdict uses 0.5. CM-2 stores the per-policy scores in `moderation_flags`, so the 0.05 cut-off can be applied when filtering, without re-processing.
+  - Module 23's verdict uses 0.5. Image ingestion stores the per-policy scores in `moderation_flags`, so the 0.05 cut-off can be applied when filtering, without re-processing.
   - No threshold makes violence or hate usable.
 
 ## Fine-tuning (AC 3)

@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 # Kafka 配置
-KAFKA_BOOTSTRAP_SERVERS = '192.168.57.156:19002,192.168.57.156:19003,192.168.57.156:19004'
+# KAFKA_BOOTSTRAP_SERVERS comes from the environment (read in kafka_handler.py).
 KAFKA_TOPIC_CLASSIFIER_REQUEST = "audio-classifier-requests"
 KAFKA_TOPIC_CLASSIFIER_RESULT = "audio-classifier-results"
 KAFKA_TOPIC_DLQ = "audio-classifier-dlq"

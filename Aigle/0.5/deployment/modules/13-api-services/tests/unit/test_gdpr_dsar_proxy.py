@@ -28,6 +28,7 @@ from app.main import app
 from fastapi.testclient import TestClient
 
 GDPR_PREFIX = f"/api/{get_settings().api_version}/gdpr"
+DSAR_JOB = "5b0c6a3e-1f2d-4c8e-9a7b-6d5e4f3a2b1c"  # BF05-9: job ids are UUIDs
 FAKE_SUB = "jwt-verified-user-42"
 
 _current_user: dict = {}
@@ -112,22 +113,22 @@ def test_admin_dsar_targets_requested_user(fake):
 
 
 def test_dsar_job_poll_owner_allowed(fake):
-    fake.body = {"job_id": "job-1", "user_id": FAKE_SUB, "status": "completed", "result": {}}
-    r = client.get(f"{GDPR_PREFIX}/dsar/jobs/job-1", headers={"Authorization": "Bearer x"})
+    fake.body = {"job_id": DSAR_JOB, "user_id": FAKE_SUB, "status": "completed", "result": {}}
+    r = client.get(f"{GDPR_PREFIX}/dsar/jobs/{DSAR_JOB}", headers={"Authorization": "Bearer x"})
     assert r.status_code == 200
-    assert fake.calls[0]["url"].endswith("/dsar/jobs/job-1")
+    assert fake.calls[0]["url"].endswith(f"/dsar/jobs/{DSAR_JOB}")
 
 
 def test_dsar_job_poll_other_users_job_forbidden(fake):
-    fake.body = {"job_id": "job-1", "user_id": "victim", "status": "completed", "result": {"identity": "..."}}
-    r = client.get(f"{GDPR_PREFIX}/dsar/jobs/job-1", headers={"Authorization": "Bearer x"})
+    fake.body = {"job_id": DSAR_JOB, "user_id": "victim", "status": "completed", "result": {"identity": "..."}}
+    r = client.get(f"{GDPR_PREFIX}/dsar/jobs/{DSAR_JOB}", headers={"Authorization": "Bearer x"})
     assert r.status_code == 403
 
 
 def test_dsar_job_poll_admin_may_read_any_job(fake):
     _as_admin()
-    fake.body = {"job_id": "job-1", "user_id": "victim", "status": "completed"}
-    r = client.get(f"{GDPR_PREFIX}/dsar/jobs/job-1", headers={"Authorization": "Bearer x"})
+    fake.body = {"job_id": DSAR_JOB, "user_id": "victim", "status": "completed"}
+    r = client.get(f"{GDPR_PREFIX}/dsar/jobs/{DSAR_JOB}", headers={"Authorization": "Bearer x"})
     assert r.status_code == 200
 
 

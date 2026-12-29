@@ -1,8 +1,8 @@
 services:
   doc-processing-agent:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: 29-doc-processing-agent/Dockerfile
     image: raptor/doc-processing-agent:${RAPTOR_VERSION:-dev}
     container_name: raptor-doc-processing-agent-${RAPTOR_VERSION:-dev}
     restart: unless-stopped
@@ -21,6 +21,7 @@ services:
       # ── Models ───────────────────────────────────────────────────────
       DA_EMBED_MODEL: "${DA_EMBED_MODEL:-bge-m3}"
       DA_LLM_MODEL: "${DA_LLM_MODEL:-gemma4-12b-ollama}"
+      DA_LLM_NUM_CTX: "${DA_LLM_NUM_CTX:-262144}"
       # ── Timeouts ─────────────────────────────────────────────────────
       DA_DOC12_TIMEOUT: "300.0"
       DA_LLM_TIMEOUT: "60.0"
@@ -28,6 +29,9 @@ services:
       # ── Service ──────────────────────────────────────────────────────
       DA_LOG_LEVEL: "${LOG_LEVEL:-INFO}"
       DA_MAX_CONCURRENT_REQUESTS: "10"
+      # ── Tracing to module 14's Tempo ─────────────────────────────────
+      TRACING_ENABLED: ${TRACING_ENABLED:-true}
+      OTLP_TRACES_ENDPOINT: ${OTLP_TRACES_ENDPOINT:-http://raptor-tempo:4318/v1/traces}
     networks:
       raptor:
         aliases:
